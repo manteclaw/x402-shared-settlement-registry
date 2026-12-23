@@ -1,39 +1,62 @@
 #!/usr/bin/env python3
 """
-Shared settlement registry for multi-server x402 services.
+Manteclaw x402 — shared settlement registry service.
 
-One small service (a single process, SQLite on a persistent disk)
-holding the used-settlement records of ALL the payment rails /
-server instances behind one x402 API, so receipt retrieval, replay
-checks and call counts are global instead of per-machine.
+One small service (single Fly machine, SQLite on a persistent
+volume) holding the used-settlement records of ALL five x402 rails,
+so receipt retrieval, replay checks and call counts are global per
+rail instead of per-machine. Before this service existed (Dec 19,
+2026), each rail machine kept its own ``used_settlements.jsonl`` on
+its own volume: on multi-machine rails (Base runs 5 machines) a
+caller's first ``GET /receipt`` lookup, or a replay check, could
+land on a machine that had never seen the record. The rails still
+keep their local registries as the fast path and write through to
+this service; a lookup or replay check that misses locally consults
+this service before answering. This service is never on the
+settlement path: if it is down, the rails fall back to their local
+registries and the payment schemes' on-chain single-use property
+still refuses a second settlement of the same payment.
 
-Why this exists: if each server instance keeps its own local
-``used_settlements.jsonl`` on its own disk, then on a multi-instance
-deployment a caller's first ``GET /receipt`` lookup — or a replay
-check for an already-settled payment — can land on a machine that
-has never seen the record, and the answer comes back wrong ("not
-found", or worse, "not used yet"). The servers still keep their
-local registries as the fast path and write through to this
-service; a lookup or replay check that misses locally consults this
-service before answering.
-
-This service is never on the settlement path: if it is down, the
-servers fall back to their local registries, and the payment
-schemes' on-chain single-use property still refuses a second
-settlement of the same payment.
-
-Authentication: every endpoint except ``GET /health`` requires a
-shared secret in the ``X-Registry-Secret`` header, compared in
-constant time against the ``REGISTRY_SECRET`` environment variable
-(supply it via your platform's secret store; never hard-code it,
-never commit it). The secret authenticates the RAIL SERVERS, not
-callers: caller-facing receipt retrieval still requires the payer
-to present the original payment header to the rail, exactly as
-before — this service stores records, it does not vouch for
-callers.
+Authentication: every endpoint except ``GET /health`` requires the
+per-service shared secret in the ``X-Registry-Secret`` header,
+compared in constant time against the ``REGISTRY_SECRET``
+environment variable (a Fly secret; never in this file, never in
+the repo). The secret authenticates the RAIL SERVERS, not callers:
+caller-facing receipt retrieval still requires the payer to present
+the original payment header to the rail, exactly as before — this
+service stores records, it does not vouch for callers.
 
 Endpoints (JSON in/out):
   GET  /health                     -> {"ok": true, ...} (no auth)
+  GET  /status                     -> public service status: ok,
+       version, uptime, aggregate counts, pricing (no auth;
+       HTML when Accept: text/html). Dec 22, 2026.
+  GET  /  and  /receipts/lookup    -> public receipt lookup page
+       (HTML, no auth; read-only, Dec 22, 2026)
+  GET  /public/counts              -> per-rail + total call counts
+       (no auth; aggregates only, no payer data)
+  GET  /uptime                     -> public status page: all five
+       rails + this registry, live health probes cached 60s
+       (no auth; Dec 23, 2026). JSON twin: GET /uptime.json
+  POST /mcp                        -> free MCP server (streamable
+       HTTP, stateless JSON-RPC; no auth, no tenant keys):
+       registry status/counts, minimal settlement-status
+       preview, tenant receipt verification against registered
+       keys, tenant public keys, namespace availability,
+       pricing/signup pointers, rail uptime. Read-only; the
+       paid rails keep full receipt verification (any issuer +
+       digest checks) and full settlement status. Dec 23, 2026.
+  GET  /mcp                        -> MCP info page (HTML)
+  GET  /.well-known/mcp.json       -> MCP server card (discovery)
+  GET  /llms.txt, /robots.txt,
+       /.well-known/ai-catalog.json,
+       /.well-known/ard.json       -> public discovery (no auth;
+       unknown /.well-known/* -> 404 JSON, never 401. Dec 23)
+  GET  /public/status?call_id=<id> -> minimal settlement status
+       (no auth; rail/network/resource/amount/asset/settlement
+       hash+time only — never the receipt, payer or fingerprint.
+       Receipt retrieval itself stays payer-authenticated on the
+       rails; a call_id alone is not a credential.)
   POST /records                    -> record a settled call
        body: {fingerprint, settlement_hash, call_id, ts, network,
               resource, receipt}   -> {"stored": bool}
@@ -44,38 +67,106 @@ Endpoints (JSON in/out):
        body: {fingerprint, rail, epoch} -> {"noted": bool}
   GET  /settlements?rail=<rail>    -> {"records": [{fingerprint, ts}]}
   GET  /attempts-map?rail=<rail>   -> {"attempts": {fp: epoch}}
-  GET  /counts?rail=<rail>         -> per-window counts (24h / 7d /
-       30d / all-time): exercised, settled, receipts issued, and
-       receipts verified (always null here — verification happens
-       client-side and is not observable by the registry; it is
-       reported as null rather than estimated).
+  GET  /counts?rail=<rail>         -> per-window counts, same shape
+       as the rails' receipts.counts() windows.
+  POST /v1/tenants/{ns}/topup    -> x402 pay-per-1k-records
+       (Dec 22, 2026): unpaid -> 402 Base USDC $1.00/1,000
+       records; PAYMENT-SIGNATURE -> facilitator verify+settle,
+       credit allowance +1,000, settlement single-use.
+  POST /events                     -> note an observability event
+       body: {kind, reason, rail, fingerprint} -> {"noted": bool}
+  POST /hits                       -> note a request hit (Item 2
+       attribution, Dec 21, 2026)
+       body: {src, endpoint, payer, rail} -> {"noted": bool}
+  GET  /attribution?hours=<h>&corr_hours=<c>
+                                   -> unpaid hits by src in the
+       window + settlements in the window attributed by payer +
+       endpoint correlation to a preceding tagged hit within
+       corr_hours (default 24), plus the unattributed count.
+  GET  /sample-claims              -> every free-sample claim row
+       {day, wallet, rail, epoch} + free-sample hits {epoch, rail,
+       endpoint, payer} (Improvement 4 conversion tracking)
+  GET  /observability?hours=<h>    -> write-through health (lag from
+       records.received_epoch vs settlement_time; pending_sync
+       observations) + recovery activity (challenges issued /
+       rejected, redeems redeemed / rejected, by reason).
+  GET  /badge/{ns}.svg             -> dynamic seller badge (SVG,
+       live namespace + record count; Dec 23, 2026). Static
+       fallback at GET /badge.svg. Click target:
+  GET  /verify/{ns}                -> public namespace verify page
+       (live record/key counts + paste-a-receipt verdict via
+       POST /public/tenants/{ns}/verify).
+  GET  /public/tenants/{ns}/free-claim -> free-claim binding record
+       (Dec 23, 2026): namespace + root + records + claimed_epoch
+       + source. Root is a SHA-256 binding hash over namespace,
+       wallet, records and claim epoch (see free_claim_root);
+       the wallet itself is NOT on this public route (only
+       wallet_bound yes/no was public before) — the full record
+       incl. wallet is in the tenant's authed allowance.
+  GET  /demo  (alias /sample)      -> static demo tenant page
+       (Dec 23, 2026): illustrative namespace/records/receipt,
+       clearly labelled demo; nothing stored or counted.
+       JSON twin GET /demo.json; POST /demo/verify checks the
+       demo receipt against the embedded demo key (public,
+       rate-limited). Demo names are reserved namespaces.
+  GET  /payers                     -> public payer leaderboard
+       (HTML; prober excluded + labelled, addresses truncated).
+  GET  /public/payers.json         -> same snapshot as JSON.
+  POST /payer-leaderboard          -> secret-authed snapshot push
+       from the earnings digest (truncated addresses only).
+  GET  /datasets/weekly            -> weekly dataset drop
+       catalog (public): $4.00/drop, $12.00 4-week pass
+       (no auto-renewal), free 25-row samples.
+  GET  /datasets/weekly/<week>     -> 402 Base USDC $4.00;
+       PAYMENT-SIGNATURE -> signed receipt + registry
+       entitlement record + single-use 15-min ZIP URL.
+  GET  /datasets/weekly/pass-4w    -> 402 $12.00; paid ->
+       28-day entitlement. Sample: .../<week>/sample[.csv|.json]
+  POST /datasets/weekly/<week>/challenge|download ->
+       payer-bound personal_sign re-download (max 5/drop).
+  GET  /tenant-attribution?namespace=<ns>
+                                   -> internal named-namespace
+       attribution for keeper verification (Dec 23, 2026):
+       exists/disabled/created_epoch, bound wallet, records
+       used, settled top-ups (hash/payer/amount/epoch).
+       Secret-authed like /tenant-stats; never returns the
+       tenant API key/hash or stored records.
+  GET  /tenant-stats?hours=<h>     -> aggregate-only hosted-tenant
+       analytics for the earnings digest (Dec 22, 2026): signups,
+       settled top-ups (count + USD), records written, split
+       real vs test-like namespace, window + all-time. Secret-
+       authed like /observability; never returns a namespace,
+       payer, wallet or fingerprint.
 
-Storage: SQLite at $REGISTRY_DB (default /data/registry.sqlite3 if
-/data exists, else ./.registry/registry.sqlite3 next to this file).
-Records are keyed by payment fingerprint; the rail is derived from
-the record's CAIP-2 network id with the prefix table below — adapt
-that table to your own rails.
-
-Configuration (environment variables):
-  REGISTRY_SECRET   required; shared secret for the rail servers
-  REGISTRY_DB       SQLite path (optional, see above)
-  PORT              listen port (default 8080)
-
-Pure standard library. Run:  python3 registry_server.py
+Storage: SQLite at $REGISTRY_DB (default /data/registry.sqlite3,
+falling back to ./.registry/registry.sqlite3). Records are keyed by
+payment fingerprint; the rail is derived from the record's network
+with the same prefix table the rails use.
 """
 
+import base64
+import gzip
+import hashlib
+import io
+import uuid
+import zipfile
+import html
+from concurrent.futures import ThreadPoolExecutor
+import html as _html
 import hmac
 import json
+import re
+import secrets as _secrets
 import os
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 
-# Example CAIP-2 network-prefix -> rail-name mapping. Adapt to the
-# networks your own service settles on.
 _RAIL_BY_NETWORK_PREFIX = (
     ("eip155:8453", "base"),
     ("eip155:137", "polygon"),
@@ -106,6 +197,186 @@ def _epoch_of(value):
     return None
 
 
+# -- Ed25519 verification (pure stdlib; RFC 8032) --
+# The registry image has no crypto library, and tenant receipt
+# verification must not add one. Affine arithmetic with modular
+# inverses via pow() only when decoding points; the scalar
+# multiplies run in extended coordinates (no inversions), so a
+# verify is milliseconds at public-route rate limits. Rejects
+# non-canonical S and
+# points that do not decode onto the curve.
+
+_ED_Q = 2 ** 255 - 19
+_ED_L = 2 ** 252 + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_I = pow(2, (_ED_Q - 1) // 4, _ED_Q)
+
+
+def _ed_xrecover(y):
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_Q - 2, _ED_Q) % _ED_Q
+    x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+    if (x * x - xx) % _ED_Q != 0:
+        x = (x * _ED_I) % _ED_Q
+    if (x * x - xx) % _ED_Q != 0:
+        return None
+    return x
+
+
+_ED_BY = (4 * pow(5, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_BX = _ed_xrecover(_ED_BY)
+if _ED_BX & 1:  # base point x is even (sign bit 0)
+    _ED_BX = _ED_Q - _ED_BX
+_ED_B = (_ED_BX, _ED_BY)
+
+
+def _ed_decode(data):
+    if len(data) != 32:
+        return None
+    bits = int.from_bytes(data, "little")
+    y = bits & ((1 << 255) - 1)
+    sign = bits >> 255
+    if y >= _ED_Q:
+        return None
+    x = _ed_xrecover(y)
+    if x is None:
+        return None
+    if x & 1 != sign:
+        x = _ED_Q - x
+    return (x, y)
+
+
+def _ed_ext(P):
+    x, y = P
+    return (x, y, 1, x * y % _ED_Q)
+
+
+def _ed_add(P, Q):
+    # Extended coordinates (Hisil et al.), a = -1. No inversions
+    # in the scalar-multiply loop: a verify is milliseconds, so
+    # the public route is not a CPU amplifier.
+    x1, y1, z1, t1 = P
+    x2, y2, z2, t2 = Q
+    A = (y1 - x1) * (y2 - x2) % _ED_Q
+    B = (y1 + x1) * (y2 + x2) % _ED_Q
+    C = 2 * _ED_D * t1 * t2 % _ED_Q
+    D = 2 * z1 * z2 % _ED_Q
+    E = (B - A) % _ED_Q
+    F = (D - C) % _ED_Q
+    G = (D + C) % _ED_Q
+    H = (B + A) % _ED_Q
+    return (E * F % _ED_Q, G * H % _ED_Q,
+            F * G % _ED_Q, E * H % _ED_Q)
+
+
+def _ed_double(P):
+    x1, y1, z1, _t1 = P
+    A = x1 * x1 % _ED_Q
+    B = y1 * y1 % _ED_Q
+    C = 2 * z1 * z1 % _ED_Q
+    D = (-A) % _ED_Q
+    E = ((x1 + y1) ** 2 - A - B) % _ED_Q
+    G = (D + B) % _ED_Q
+    F = (G - C) % _ED_Q
+    H = (D - B) % _ED_Q
+    return (E * F % _ED_Q, G * H % _ED_Q,
+            F * G % _ED_Q, E * H % _ED_Q)
+
+
+def _ed_mul(P, e):
+    Q = (0, 1, 1, 0)
+    while e > 0:
+        if e & 1:
+            Q = _ed_add(Q, P)
+        P = _ed_double(P)
+        e >>= 1
+    return Q
+
+
+def _ed_equal(P, Q):
+    return (P[0] * Q[2] - Q[0] * P[2]) % _ED_Q == 0 and         (P[1] * Q[2] - Q[1] * P[2]) % _ED_Q == 0
+
+
+def ed25519_verify(public_key, signature, message):
+    """True iff signature (64B) is a valid Ed25519 signature of
+    message under public_key (32B raw). Never raises."""
+    try:
+        if len(public_key) != 32 or len(signature) != 64:
+            return False
+        A = _ed_decode(public_key)
+        R = _ed_decode(signature[:32])
+        if A is None or R is None:
+            return False
+        S = int.from_bytes(signature[32:], "little")
+        if S >= _ED_L:
+            return False
+        h = int.from_bytes(
+            hashlib.sha512(
+                signature[:32] + public_key + message).digest(),
+            "little")
+        return _ed_equal(
+            _ed_mul(_ed_ext(_ED_B), S),
+            _ed_add(_ed_ext(R), _ed_mul(_ed_ext(A), h)))
+    except Exception:
+        return False
+
+
+def _b64_any(value):
+    """Decode standard or urlsafe base64, padding optional."""
+    if not isinstance(value, str):
+        return None
+    s = value.strip().replace("-", "+").replace("_", "/")
+    s += "=" * (-len(s) % 4)
+    try:
+        return base64.b64decode(s, validate=True)
+    except Exception:
+        return None
+
+
+def canonical_receipt(receipt):
+    """Canonical signed form, matching the lookup page / rails:
+    version 2 signs JSON in field order; earlier versions sign
+    recursively key-sorted JSON. Signature field excluded."""
+    unsigned = {k: v for k, v in receipt.items() if k != "signature"}
+    if receipt.get("version") == 2:
+        return json.dumps(unsigned, separators=(",", ":"),
+                          ensure_ascii=False).encode("utf-8")
+    return json.dumps(unsigned, separators=(",", ":"),
+                      ensure_ascii=False,
+                      sort_keys=True).encode("utf-8")
+
+
+FREE_CLAIM_ROOT_DEFINITION = (
+    "root = sha256 hex of UTF-8 lines joined by \\n: "
+    "'manteclaw-x402-registry:free-claim:v1', "
+    "'namespace=<ns>', 'wallet=<lowercase address>', "
+    "'records=<free records granted>', "
+    "'epoch_ms=<claim epoch in milliseconds, integer>'. "
+    "A binding hash (single-claim commitment), not a merkle "
+    "tree: anyone who knows the bound wallet can recompute it "
+    "and check the claim was recorded for exactly that "
+    "namespace+wallet+grant+time; it reveals nothing about "
+    "the wallet by itself.")
+
+
+def free_claim_root(namespace, wallet, records, epoch):
+    """Binding hash for a free-tier claim (Dec 23, 2026).
+
+    Binds namespace + wallet + granted records + claim epoch
+    into one root stored with the claim row. Deterministic
+    from the stored fields, so pre-existing (legacy) rows can
+    be backfilled honestly from their stored namespace/wallet/
+    epoch — their source stays 'legacy' to show the root was
+    computed at backfill, not at original claim time."""
+    canonical = "\n".join((
+        "manteclaw-x402-registry:free-claim:v1",
+        f"namespace={namespace}",
+        f"wallet={str(wallet).lower()}",
+        f"records={int(records)}",
+        f"epoch_ms={int(float(epoch) * 1000)}",
+    ))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class Store:
     def __init__(self, path):
         os.makedirs(os.path.dirname(os.path.abspath(path)),
@@ -117,17 +388,284 @@ class Store:
             "CREATE TABLE IF NOT EXISTS records ("
             " fingerprint TEXT PRIMARY KEY,"
             " settlement_hash TEXT, call_id TEXT, ts TEXT,"
-            " network TEXT, resource TEXT, rail TEXT, receipt TEXT)")
+            " network TEXT, resource TEXT, rail TEXT, receipt TEXT,"
+            " payer TEXT, settlement_time TEXT)")
+        # Additive migration for pre-Dec-21-2026 databases
+        # (receipts 1.3.4, Item 1): settlement_time duplicates ts
+        # explicitly so retrieval can carry temporal metadata;
+        # payer supports payer-bound recovery lookups.
+        for col in ("payer", "settlement_time"):
+            try:
+                self._db.execute(
+                    f"ALTER TABLE records ADD COLUMN {col} TEXT")
+            except Exception:
+                pass  # column already exists
+        # Observability (Dec 21, 2026, digest follow-up):
+        # received_epoch is stamped when a record is FIRST stored
+        # here, so write-through lag = received_epoch -
+        # settlement_time epoch. Before this column existed no
+        # write-through timestamp was kept anywhere, so no lag
+        # could be computed; rows stored earlier keep NULL and are
+        # excluded from lag stats, never estimated.
+        try:
+            self._db.execute(
+                "ALTER TABLE records ADD COLUMN received_epoch REAL")
+        except Exception:
+            pass  # column already exists
+        # Observability events reported by the rails: pending_sync
+        # observations (a retrieval found a local record the shared
+        # registry did not hold yet) and payer-bound recovery
+        # activity (challenge issued / rejected, redeem redeemed /
+        # rejected, by reason). Redeem outcomes were previously
+        # returned to the caller only and logged nowhere.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS events ("
+            " epoch REAL, kind TEXT, reason TEXT, rail TEXT,"
+            " fingerprint TEXT)")
+        for col in ("issued_epoch", "consumed_epoch"):
+            try:
+                self._db.execute(
+                    f"ALTER TABLE challenges ADD COLUMN {col} REAL")
+            except Exception:
+                pass  # column already exists
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_tx"
             " ON records(settlement_hash)")
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_call"
             " ON records(call_id)")
+        # Request-side attribution (Dec 21, 2026, Item 2): one
+        # row per request to a paid endpoint, as reported by the
+        # rails. payer is present only when the request carried a
+        # payment header the rail could read a payer from.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS hits ("
+            " epoch REAL, rail TEXT, src TEXT, endpoint TEXT,"
+            " payer TEXT)")
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS attempts ("
             " fingerprint TEXT PRIMARY KEY, rail TEXT, epoch REAL)")
+        # Payer-bound recovery challenges (receipts 1.3.4, Dec 21,
+        # 2026): the rails are multi-machine, so a challenge issued
+        # on one machine must be redeemable — exactly once — on any
+        # other. Consumption is a single atomic UPDATE here, which
+        # is what makes challenges single-use across machines.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS challenges ("
+            " challenge_id TEXT PRIMARY KEY, fingerprint TEXT,"
+            " call_id TEXT, rail TEXT, payer TEXT, message TEXT,"
+            " nonce TEXT, expires_epoch REAL, used INTEGER)")
+        # Free daily sample claims (Dec 21, 2026, Improvement 1):
+        # rails are multi-machine, so the one-sample-per-wallet-
+        # per-day cap is claimed atomically here (insert-or-ignore
+        # on the (day, wallet) primary key).
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS sample_claims ("
+            " day TEXT, wallet TEXT, rail TEXT, epoch REAL,"
+            " PRIMARY KEY (day, wallet))")
+        # Hosted tenants (Dec 22, 2026, free beta): other agents'
+        # settlement registries, isolated by construction in
+        # separate tables keyed by namespace. The internal rail
+        # tables above are untouched; the internal secret flow
+        # never reads or writes tenant rows. API keys are stored
+        # only as SHA-256 hashes and shown once at signup.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS tenants ("
+            " namespace TEXT PRIMARY KEY, key_hash TEXT,"
+            " created_epoch REAL, disabled INTEGER DEFAULT 0)")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS tenant_records ("
+            " tenant TEXT, fingerprint TEXT, settlement_hash TEXT,"
+            " call_id TEXT, ts TEXT, network TEXT, resource TEXT,"
+            " receipt TEXT, payer TEXT, settlement_time TEXT,"
+            " received_epoch REAL,"
+            " PRIMARY KEY (tenant, fingerprint))")
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tenant_records_call"
+            " ON tenant_records(tenant, call_id)")
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tenant_records_tx"
+            " ON tenant_records(tenant, settlement_hash)")
+        try:
+            self._db.execute(
+                "ALTER TABLE tenants ADD COLUMN"
+                " paid_records INTEGER DEFAULT 0")
+        except Exception:
+            pass  # column already exists
+        # Paid top-ups (Dec 22, 2026): one row per x402 payment,
+        # keyed by payment fingerprint so a settlement can credit
+        # exactly once. status: pending -> settled | failed.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS tenant_topups ("
+            " fingerprint TEXT PRIMARY KEY, tenant TEXT,"
+            " settlement_hash TEXT, payer TEXT, amount TEXT,"
+            " records_credited INTEGER, status TEXT, epoch REAL)")
+        try:
+            self._db.execute(
+                "ALTER TABLE tenants ADD COLUMN wallet_address TEXT")
+        except Exception:
+            pass
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS siwe_nonces ("
+            " nonce TEXT PRIMARY KEY, namespace TEXT, address TEXT,"
+            " purpose TEXT, message_hash TEXT, expires_epoch REAL,"
+            " used INTEGER DEFAULT 0)")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS tenant_sessions ("
+            " token_hash TEXT PRIMARY KEY, namespace TEXT,"
+            " address TEXT, expires_epoch REAL)")
+        # Idempotency-Key ledger (Dec 22, 2026): a tenant write
+        # retried with the same key + identical body replays the
+        # original outcome without consuming allowance again;
+        # same key + different body is a 409 conflict. Keys are
+        # stored only as SHA-256 hashes.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS tenant_idempotency ("
+            " tenant TEXT, key_hash TEXT, request_hash TEXT,"
+            " fingerprint TEXT, result TEXT, created_epoch REAL,"
+            " PRIMARY KEY (tenant, key_hash))")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS tenant_attempts ("
+            " tenant TEXT, fingerprint TEXT, epoch REAL,"
+            " PRIMARY KEY (tenant, fingerprint))")
+        # Tenant receipt-signing public keys (Dec 22, 2026):
+        # tenants store their own receipts; registering the
+        # Ed25519 public key lets anyone verify those receipts
+        # against the namespace (public verify route) instead of
+        # only Manteclaw receipts verifying on the lookup page.
+        # Public keys are public by design; registration and
+        # revocation require the tenant API key.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS tenant_receipt_keys ("
+            " tenant TEXT, key_id TEXT, public_key TEXT,"
+            " created_epoch REAL,"
+            " PRIMARY KEY (tenant, key_id))")
+        # Free-tier anti-farming (Dec 22, 2026, Alex approved):
+        # the free 100 records unlock only when a wallet binds
+        # (SIWE), and one wallet claims free exactly once across
+        # all namespaces — extra namespaces on a wallet that
+        # already claimed start at 0 free (paid top-up only).
+        # free_records is per-tenant; free_claims is the atomic
+        # one-claim-per-wallet ledger (insert-or-ignore on the
+        # wallet primary key). Pre-rule tenants (free_records
+        # NULL) are grandfathered at the old 100 so existing
+        # test namespaces are unaffected, and already-bound
+        # wallets are seeded into free_claims so they cannot
+        # farm a second free namespace.
+        try:
+            self._db.execute(
+                "ALTER TABLE tenants ADD COLUMN"
+                " free_records INTEGER")
+        except Exception:
+            pass  # column already exists
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS free_claims ("
+            " wallet TEXT PRIMARY KEY, namespace TEXT,"
+            " epoch REAL)")
+        self._db.execute(
+            "UPDATE tenants SET free_records=100"
+            " WHERE free_records IS NULL")
+        self._db.execute(
+            "INSERT OR IGNORE INTO free_claims"
+            " (wallet, namespace, epoch)"
+            " SELECT lower(wallet_address), namespace,"
+            " created_epoch FROM tenants"
+            " WHERE wallet_address IS NOT NULL"
+            " ORDER BY created_epoch")
+        # Free-claim binding record (Dec 23, 2026): each claim
+        # row also stores root (binding hash over namespace +
+        # wallet + records + epoch; see free_claim_root),
+        # records granted, and source ('bind' = recorded at
+        # claim time; 'legacy' = pre-existing row, root
+        # backfilled below from its stored fields — epoch for
+        # grandfathered seeds is the tenant creation epoch).
+        for _col, _decl in (("root", "TEXT"),
+                            ("records", "INTEGER"),
+                            ("source", "TEXT")):
+            try:
+                self._db.execute(
+                    "ALTER TABLE free_claims ADD COLUMN "
+                    + _col + " " + _decl)
+            except Exception:
+                pass  # column already exists
+        for _w, _ns, _ep in self._db.execute(
+                "SELECT wallet, namespace, epoch"
+                " FROM free_claims WHERE root IS NULL"
+                ).fetchall():
+            self._db.execute(
+                "UPDATE free_claims SET root=?, records=?,"
+                " source='legacy' WHERE wallet=?",
+                (free_claim_root(_ns, _w, 100, _ep or 0),
+                 100, _w))
+        # Payer leaderboard snapshot (Dec 23, 2026): one row,
+        # pushed by the earnings digest (secret-authed) from its
+        # on-chain ledgers + payer labels. Payload holds ONLY
+        # truncated addresses and aggregates — full payer
+        # addresses never reach this table or the public page.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS payer_leaderboard ("
+            " id INTEGER PRIMARY KEY CHECK (id=1),"
+            " payload TEXT, updated_epoch REAL)")
+        # Weekly dataset subscription (Dec 23, 2026):
+        # payments are single-use by fingerprint (mirrors
+        # tenant_topups); entitlements themselves are
+        # settlement rows in `records`. Tokens/challenges
+        # are stored hashed/nonce-keyed and consumed
+        # atomically; downloads counts completed downloads
+        # per payer per drop (cap 5).
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS dataset_payments ("
+            " fingerprint TEXT PRIMARY KEY, payer TEXT,"
+            " resource TEXT, amount TEXT,"
+            " settlement_hash TEXT, status TEXT, epoch REAL)")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS dataset_tokens ("
+            " token_hash TEXT PRIMARY KEY, payer TEXT,"
+            " week TEXT, call_id TEXT, expires_epoch REAL,"
+            " used INTEGER DEFAULT 0)")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS dataset_challenges ("
+            " nonce TEXT PRIMARY KEY, payer TEXT, week TEXT,"
+            " message TEXT, expires_epoch REAL,"
+            " used INTEGER DEFAULT 0)")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS dataset_downloads ("
+            " payer TEXT, week TEXT, count INTEGER,"
+            " PRIMARY KEY (payer, week))")
         self._db.commit()
+
+    def claim_sample(self, day, wallet, rail):
+        if not day or not wallet:
+            return False
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO sample_claims"
+                " (day, wallet, rail, epoch) VALUES (?,?,?,?)",
+                (str(day)[:16], str(wallet).lower()[:128],
+                 str(rail)[:32] if rail else None, time.time()))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def sample_claims(self):
+        """All free-sample claims + free-sample hits (Dec 21,
+        2026, Improvement 4: sample conversion tracking). Claims
+        are the authoritative (day, wallet, rail) rows; hits carry
+        the sampled endpoint. Volume is capped at one claim per
+        wallet per UTC day, so returning every row is fine.
+        Read-only; same secret auth as every other endpoint."""
+        with self._lock:
+            claims = self._db.execute(
+                "SELECT day, wallet, rail, epoch FROM sample_claims"
+                " ORDER BY epoch").fetchall()
+            hits = self._db.execute(
+                "SELECT epoch, rail, endpoint, payer FROM hits"
+                " WHERE src='free-sample' ORDER BY epoch").fetchall()
+        return {
+            "claims": [{"day": d, "wallet": w, "rail": r,
+                        "epoch": e} for d, w, r, e in claims],
+            "hits": [{"epoch": e, "rail": r, "endpoint": ep,
+                      "payer": p} for e, r, ep, p in hits],
+        }
 
     def record(self, rec):
         rail = rec.get("rail") or rail_for_network(rec.get("network"))
@@ -135,11 +673,15 @@ class Store:
             cur = self._db.execute(
                 "INSERT OR IGNORE INTO records (fingerprint,"
                 " settlement_hash, call_id, ts, network, resource,"
-                " rail, receipt) VALUES (?,?,?,?,?,?,?,?)",
+                " rail, receipt, payer, settlement_time,"
+                " received_epoch)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (rec.get("fingerprint"), rec.get("settlement_hash"),
                  rec.get("call_id"), rec.get("ts"),
                  rec.get("network"), rec.get("resource"), rail,
-                 rec.get("receipt")))
+                 rec.get("receipt"), rec.get("payer"),
+                 rec.get("settlement_time") or rec.get("ts"),
+                 time.time()))
             self._db.commit()
             return cur.rowcount > 0
 
@@ -149,7 +691,8 @@ class Store:
         with self._lock:
             row = self._db.execute(
                 "SELECT fingerprint, settlement_hash, call_id, ts,"
-                " network, resource, rail, receipt FROM records"
+                " network, resource, rail, receipt, payer,"
+                " settlement_time FROM records"
                 " WHERE fingerprint=? OR call_id=? OR settlement_hash=?"
                 " LIMIT 1", (key, key, key)).fetchone()
         if not row:
@@ -158,6 +701,8 @@ class Store:
             "fingerprint": row[0], "settlement_hash": row[1],
             "call_id": row[2], "ts": row[3], "network": row[4],
             "resource": row[5], "rail": row[6], "receipt": row[7],
+            "payer": row[8],
+            "settlement_time": row[9] or row[3],
         }
 
     def is_used(self, fingerprint):
@@ -166,6 +711,45 @@ class Store:
                 "SELECT 1 FROM records WHERE fingerprint=? LIMIT 1",
                 (fingerprint,)).fetchone()
         return row is not None
+
+    def store_challenge(self, ch):
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO challenges (challenge_id,"
+                " fingerprint, call_id, rail, payer, message, nonce,"
+                " expires_epoch, used, issued_epoch)"
+                " VALUES (?,?,?,?,?,?,?,?,0,?)",
+                (ch.get("challenge_id"), ch.get("fingerprint"),
+                 ch.get("call_id"), ch.get("rail"), ch.get("payer"),
+                 ch.get("message"), ch.get("nonce"),
+                 float(ch.get("expires_epoch") or 0), time.time()))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def consume_challenge(self, challenge_id):
+        """Atomically consume a challenge. Returns (challenge,
+        replayed): replayed is True when the challenge exists but
+        was already used; (None, False) when unknown."""
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE challenges SET used=1, consumed_epoch=?"
+                " WHERE challenge_id=? AND used=0",
+                (time.time(), challenge_id))
+            self._db.commit()
+            row = self._db.execute(
+                "SELECT challenge_id, fingerprint, call_id, rail,"
+                " payer, message, nonce, expires_epoch, used"
+                " FROM challenges WHERE challenge_id=?",
+                (challenge_id,)).fetchone()
+        if not row:
+            return None, False
+        ch = {
+            "challenge_id": row[0], "fingerprint": row[1],
+            "call_id": row[2], "rail": row[3], "payer": row[4],
+            "message": row[5], "nonce": row[6],
+            "expires_epoch": row[7], "used": bool(row[8]),
+        }
+        return ch, cur.rowcount == 0
 
     def note_attempt(self, fingerprint, rail, epoch):
         with self._lock:
@@ -212,9 +796,5307 @@ class Store:
             }
         return out
 
+    # -- hosted tenants (free beta) --
+
+    TENANT_RECORD_QUOTA = 100
+
+    def create_tenant(self, namespace):
+        key = "mcr_live_" + _secrets.token_urlsafe(32)
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        with self._lock:
+            # New namespaces start at 0 free records; the free
+            # 100 unlocks on wallet bind (one claim per wallet).
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO tenants"
+                " (namespace, key_hash, created_epoch,"
+                " free_records) VALUES (?,?,?,0)",
+                (namespace, key_hash, time.time()))
+            self._db.commit()
+            if cur.rowcount == 0:
+                return None
+        return key
+
+    def tenant_authed(self, namespace, presented_key):
+        if not namespace or not presented_key:
+            return False
+        with self._lock:
+            row = self._db.execute(
+                "SELECT key_hash, disabled FROM tenants"
+                " WHERE namespace=?", (namespace,)).fetchone()
+        if not row or row[1]:
+            return False
+        presented_hash = hashlib.sha256(
+            presented_key.encode()).hexdigest()
+        return hmac.compare_digest(presented_hash, row[0])
+
+    def tenant_exists(self, namespace):
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM tenants WHERE namespace=?"
+                " AND COALESCE(disabled,0)=0",
+                (namespace,)).fetchone() is not None
+
+    def bound_wallet(self, namespace):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT wallet_address FROM tenants"
+                " WHERE namespace=?", (namespace,)).fetchone()
+        return row[0] if row else None
+
+    def free_claim_record(self, namespace, public=False):
+        """Free-claim binding record for a namespace, or None.
+
+        Full form (tenant-authed surfaces): namespace, wallet,
+        root, records, claimed_epoch, source. Public form
+        omits the wallet — bound wallets were never public on
+        this registry (only wallet_bound yes/no), so the root
+        is the public commitment and the wallet holder can
+        recompute it. If the bound wallet claimed its free
+        100 on a different namespace, returns that fact
+        without naming the other namespace."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT wallet, root, records, epoch, source"
+                " FROM free_claims WHERE namespace=?",
+                (namespace,)).fetchone()
+            if row is None:
+                wrow = self._db.execute(
+                    "SELECT wallet_address FROM tenants"
+                    " WHERE namespace=?",
+                    (namespace,)).fetchone()
+                if wrow and wrow[0] and self._db.execute(
+                        "SELECT 1 FROM free_claims"
+                        " WHERE wallet=?",
+                        (wrow[0].lower(),)).fetchone():
+                    return {"namespace": namespace,
+                            "claimed": False,
+                            "claimed_on_other_namespace": True}
+                return None
+        out = {"namespace": namespace, "claimed": True,
+               "root": row[1], "records": row[2],
+               "claimed_epoch": row[3], "source": row[4],
+               "root_definition": FREE_CLAIM_ROOT_DEFINITION}
+        if not public:
+            out["wallet"] = row[0]
+        return out
+
+    def bind_wallet(self, namespace, address):
+        """Bind wallet; claim the free 100 if this wallet has
+        never claimed free on any namespace. Returns
+        (bound, free_granted_now). A wallet that already
+        claimed elsewhere binds fine but grants 0 — the
+        namespace runs on paid top-ups. Grandfathered tenants
+        (free already 100) keep it; their wallet is recorded
+        as claimed so it cannot farm another namespace."""
+        wallet = address.lower()
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE tenants SET wallet_address=?"
+                " WHERE namespace=? AND (wallet_address IS NULL"
+                " OR lower(wallet_address)=lower(?))",
+                (address, namespace, address))
+            if cur.rowcount == 0:
+                self._db.commit()
+                return (False, False)
+            row = self._db.execute(
+                "SELECT free_records FROM tenants"
+                " WHERE namespace=?", (namespace,)).fetchone()
+            free = (row[0] or 0) if row else 0
+            _claim_epoch = time.time()
+            claim = self._db.execute(
+                "INSERT OR IGNORE INTO free_claims"
+                " (wallet, namespace, epoch, root, records,"
+                " source) VALUES (?,?,?,?,?,?)",
+                (wallet, namespace, _claim_epoch,
+                 free_claim_root(namespace, wallet,
+                                 self.TENANT_RECORD_QUOTA,
+                                 _claim_epoch),
+                 self.TENANT_RECORD_QUOTA, "bind"))
+            granted = False
+            if free == 0 and claim.rowcount > 0:
+                self._db.execute(
+                    "UPDATE tenants SET free_records=?"
+                    " WHERE namespace=?",
+                    (self.TENANT_RECORD_QUOTA, namespace))
+                granted = True
+            elif free == 0:
+                # Claim already existed: grant only if it was
+                # this namespace's own claim (idempotent repair).
+                owner = self._db.execute(
+                    "SELECT namespace FROM free_claims"
+                    " WHERE wallet=?", (wallet,)).fetchone()
+                if owner and owner[0] == namespace:
+                    self._db.execute(
+                        "UPDATE tenants SET free_records=?"
+                        " WHERE namespace=?",
+                        (self.TENANT_RECORD_QUOTA, namespace))
+                    granted = True
+            self._db.commit()
+            return (True, granted)
+
+    def rotate_tenant_key(self, namespace):
+        key = "mcr_live_" + _secrets.token_urlsafe(32)
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE tenants SET key_hash=? WHERE namespace=?",
+                (key_hash, namespace))
+            self._db.execute(
+                "DELETE FROM tenant_sessions WHERE namespace=?",
+                (namespace,))
+            self._db.commit()
+            return key if cur.rowcount else None
+
+    def create_siwe_nonce(self, namespace, address, purpose,
+                          message, nonce, expires):
+        mh = hashlib.sha256(message.encode()).hexdigest()
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM siwe_nonces WHERE expires_epoch<?",
+                (time.time(),))
+            self._db.execute(
+                "INSERT INTO siwe_nonces (nonce, namespace,"
+                " address, purpose, message_hash, expires_epoch)"
+                " VALUES (?,?,?,?,?,?)",
+                (nonce, namespace, address.lower(), purpose,
+                 mh, expires))
+            self._db.commit()
+
+    def consume_siwe_nonce(self, nonce, namespace, address,
+                           message):
+        mh = hashlib.sha256(message.encode()).hexdigest()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT purpose, message_hash, expires_epoch, used"
+                " FROM siwe_nonces WHERE nonce=? AND namespace=?"
+                " AND address=?",
+                (nonce, namespace, address.lower())).fetchone()
+            if not row or row[3]:
+                return None
+            self._db.execute(
+                "UPDATE siwe_nonces SET used=1 WHERE nonce=?",
+                (nonce,))
+            self._db.commit()
+            if row[2] < time.time():
+                return None
+            if not hmac.compare_digest(row[1], mh):
+                return None
+            return row[0]
+
+    def create_session(self, namespace, address):
+        token = "mcs_" + _secrets.token_urlsafe(32)
+        th = hashlib.sha256(token.encode()).hexdigest()
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM tenant_sessions"
+                " WHERE expires_epoch<?", (time.time(),))
+            self._db.execute(
+                "INSERT INTO tenant_sessions (token_hash,"
+                " namespace, address, expires_epoch)"
+                " VALUES (?,?,?,?)",
+                (th, namespace, address.lower(),
+                 time.time() + 3600))
+            self._db.commit()
+        return token
+
+    def session_authed(self, namespace, presented):
+        if not namespace or not presented:
+            return False
+        th = hashlib.sha256(presented.encode()).hexdigest()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT namespace, expires_epoch"
+                " FROM tenant_sessions WHERE token_hash=?",
+                (th,)).fetchone()
+        return bool(row and row[0] == namespace
+                    and row[1] > time.time())
+
+    def _tenant_record_locked(self, tenant, rec):
+        exists = self._db.execute(
+            "SELECT 1 FROM tenant_records"
+            " WHERE tenant=? AND fingerprint=?",
+            (tenant, rec.get("fingerprint"))).fetchone()
+        if exists:
+            return "exists"
+        n = self._db.execute(
+            "SELECT COUNT(*) FROM tenant_records"
+            " WHERE tenant=?", (tenant,)).fetchone()[0]
+        if n >= self._allowance_locked(tenant):
+            return "quota"
+        self._db.execute(
+            "INSERT INTO tenant_records (tenant, fingerprint,"
+            " settlement_hash, call_id, ts, network, resource,"
+            " receipt, payer, settlement_time, received_epoch)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (tenant, rec.get("fingerprint"),
+             rec.get("settlement_hash"), rec.get("call_id"),
+             rec.get("ts"), rec.get("network"),
+             rec.get("resource"), rec.get("receipt"),
+             rec.get("payer"),
+             rec.get("settlement_time") or rec.get("ts"),
+             time.time()))
+        return "stored"
+
+    def tenant_record(self, tenant, rec):
+        with self._lock:
+            result = self._tenant_record_locked(tenant, rec)
+            self._db.commit()
+            return result
+
+    def tenant_record_idempotent(self, tenant, rec, idem_key):
+        """Returns (result, replayed): result is stored|exists|
+        quota|conflict. The key is consumed only on a definitive
+        stored/exists outcome — a quota 402 leaves the key free
+        so the same retry works after a top-up."""
+        key_hash = hashlib.sha256(idem_key.encode()).hexdigest()
+        req_hash = hashlib.sha256(json.dumps(
+            rec, sort_keys=True,
+            separators=(",", ":")).encode()).hexdigest()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT request_hash, result FROM"
+                " tenant_idempotency WHERE tenant=? AND"
+                " key_hash=?", (tenant, key_hash)).fetchone()
+            if row:
+                if not hmac.compare_digest(row[0], req_hash):
+                    return ("conflict", False)
+                return (row[1], True)
+            result = self._tenant_record_locked(tenant, rec)
+            if result in ("stored", "exists"):
+                self._db.execute(
+                    "INSERT INTO tenant_idempotency (tenant,"
+                    " key_hash, request_hash, fingerprint,"
+                    " result, created_epoch)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (tenant, key_hash, req_hash,
+                     str(rec.get("fingerprint"))[:512], result,
+                     time.time()))
+            self._db.commit()
+            return (result, False)
+
+    def tenant_lookup(self, tenant, key, payer=None):
+        if not key:
+            return None
+        with self._lock:
+            row = self._db.execute(
+                "SELECT fingerprint, settlement_hash, call_id, ts,"
+                " network, resource, receipt, payer,"
+                " settlement_time FROM tenant_records"
+                " WHERE tenant=? AND (fingerprint=? OR call_id=?"
+                " OR settlement_hash=?) LIMIT 1",
+                (tenant, key, key, key)).fetchone()
+        if not row:
+            return None
+        if payer is not None and (
+                not row[7]
+                or row[7].lower() != str(payer).lower()):
+            return "payer_mismatch"
+        return {
+            "fingerprint": row[0], "settlement_hash": row[1],
+            "call_id": row[2], "ts": row[3], "network": row[4],
+            "resource": row[5], "receipt": row[6],
+            "payer": row[7], "settlement_time": row[8] or row[3],
+        }
+
+    def tenant_used(self, tenant, fingerprint):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM tenant_records"
+                " WHERE tenant=? AND fingerprint=? LIMIT 1",
+                (tenant, fingerprint)).fetchone()
+        return row is not None
+
+    def tenant_note_attempt(self, tenant, fingerprint, epoch):
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO tenant_attempts"
+                " (tenant, fingerprint, epoch) VALUES (?,?,?)",
+                (tenant, fingerprint, float(epoch)))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def tenant_counts(self, tenant):
+        now = time.time()
+        windows = (("last_24h", 86400), ("last_7d", 7 * 86400),
+                   ("last_30d", 30 * 86400), ("all_time", None))
+        with self._lock:
+            attempts = [r[0] for r in self._db.execute(
+                "SELECT epoch FROM tenant_attempts WHERE tenant=?",
+                (tenant,)).fetchall()]
+            records = [r[0] for r in self._db.execute(
+                "SELECT ts FROM tenant_records WHERE tenant=?",
+                (tenant,)).fetchall()]
+        out = {}
+        for name, span in windows:
+            cutoff = None if span is None else now - span
+            ex = sum(1 for e in attempts
+                     if cutoff is None or e >= cutoff)
+            st = 0
+            for ts in records:
+                e = _epoch_of(ts)
+                if cutoff is None or (e is not None and e >= cutoff):
+                    st += 1
+            out[name] = {"exercised": ex, "settled": st,
+                         "receipts_issued": st,
+                         "receipts_verified": None}
+        return out
+
+    TOPUP_PRICE_ATOMIC = "1000000"  # $1.00 USDC per 1,000 records
+    TOPUP_RECORDS = 1000
+
+    def _allowance_locked(self, tenant):
+        row = self._db.execute(
+            "SELECT paid_records, free_records FROM tenants"
+            " WHERE namespace=?", (tenant,)).fetchone()
+        if not row:
+            return 0
+        return (row[1] or 0) + (row[0] or 0)
+
+    def tenant_allowance(self, tenant):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT paid_records, free_records,"
+                " wallet_address FROM tenants"
+                " WHERE namespace=?", (tenant,)).fetchone()
+            used = self._db.execute(
+                "SELECT COUNT(*) FROM tenant_records"
+                " WHERE tenant=?", (tenant,)).fetchone()[0]
+        paid = (row[0] or 0) if row else 0
+        free = (row[1] or 0) if row else 0
+        bound = bool(row and row[2])
+        allowance = free + paid
+        return {
+            "free_beta_records": free,
+            "free_records": free,
+            "free_beta_max_records": self.TENANT_RECORD_QUOTA,
+            "wallet_bound": bound,
+            "free_unlock": (
+                None if free or bound else
+                "Bind a wallet (SIWE purpose=bind, or Step 3 "
+                "on /signup) to unlock 100 free records — one "
+                "free claim per wallet across namespaces. "
+                "Paid top-up works without binding."),
+            "paid_records": paid,
+            "allowance_records": allowance,
+            "records_used": used,
+            "records_remaining": max(0, allowance - used),
+            "free_claim": self.free_claim_record(tenant),
+            "topup_price_usdc": "1.00",
+            "topup_records": self.TOPUP_RECORDS,
+            "topup_endpoint": f"/v1/tenants/{tenant}/topup",
+        }
+
+    def claim_topup(self, tenant, fingerprint, payer):
+        """Insert pending topup; False if fingerprint seen (replay)."""
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO tenant_topups"
+                " (fingerprint, tenant, payer, amount,"
+                " records_credited, status, epoch)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (fingerprint, tenant, payer,
+                 self.TOPUP_PRICE_ATOMIC, self.TOPUP_RECORDS,
+                 "pending", time.time()))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def fail_topup(self, fingerprint):
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM tenant_topups WHERE fingerprint=?"
+                " AND status='pending'", (fingerprint,))
+            self._db.commit()
+
+    def settle_topup(self, tenant, fingerprint, settlement_hash):
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE tenant_topups SET status='settled',"
+                " settlement_hash=? WHERE fingerprint=?"
+                " AND tenant=? AND status='pending'",
+                (settlement_hash, fingerprint, tenant))
+            if cur.rowcount == 0:
+                self._db.commit()
+                return False
+            self._db.execute(
+                "UPDATE tenants SET paid_records ="
+                " COALESCE(paid_records,0) + ?"
+                " WHERE namespace=?",
+                (self.TOPUP_RECORDS, tenant))
+            self._db.commit()
+            return True
+
+
+    # --- Weekly dataset subscription (Dec 23, 2026) ---
+    def dataset_claim_payment(self, fingerprint, payer,
+                              resource, amount):
+        """Insert pending dataset payment; False if the
+        fingerprint was seen (replay). Mirrors claim_topup."""
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO dataset_payments"
+                " (fingerprint, payer, resource, amount,"
+                " status, epoch) VALUES (?,?,?,?,?,?)",
+                (fingerprint, payer, resource, amount,
+                 "pending", time.time()))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def dataset_fail_payment(self, fingerprint):
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM dataset_payments"
+                " WHERE fingerprint=? AND status='pending'",
+                (fingerprint,))
+            self._db.commit()
+
+    def dataset_settle_payment(self, fingerprint,
+                               settlement_hash):
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE dataset_payments SET status='settled',"
+                " settlement_hash=? WHERE fingerprint=?"
+                " AND status='pending'",
+                (settlement_hash, fingerprint))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def dataset_entitlements(self, payer):
+        """The payer's dataset settlement records (the
+        entitlement source of truth)."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT call_id, ts, resource, payer,"
+                " settlement_hash FROM records"
+                " WHERE lower(payer)=?"
+                " AND resource LIKE '/datasets/weekly/%'"
+                " ORDER BY ts", ((payer or "").lower(),)
+            ).fetchall()
+        return [{"call_id": r[0], "ts": r[1],
+                 "resource": r[2], "payer": r[3],
+                 "settlement_hash": r[4]} for r in rows]
+
+    def dataset_downloads_used(self, payer, week):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT count FROM dataset_downloads"
+                " WHERE payer=? AND week=?",
+                ((payer or "").lower(), week)).fetchone()
+        return row[0] if row else 0
+
+    def dataset_create_challenge(self, nonce, payer, week,
+                                 message, expires_epoch):
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO dataset_challenges"
+                " (nonce, payer, week, message,"
+                " expires_epoch, used)"
+                " VALUES (?,?,?,?,?,0)",
+                (nonce, (payer or "").lower(), week, message,
+                 expires_epoch))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def dataset_consume_challenge(self, nonce):
+        """Atomically consume; (row, replayed)."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT payer, week, message, expires_epoch,"
+                " used FROM dataset_challenges WHERE nonce=?",
+                (nonce,)).fetchone()
+            if not row:
+                return None, False
+            if row[4]:
+                return None, True
+            cur = self._db.execute(
+                "UPDATE dataset_challenges SET used=1"
+                " WHERE nonce=? AND used=0", (nonce,))
+            self._db.commit()
+            if cur.rowcount == 0:
+                return None, True
+            return {"payer": row[0], "week": row[1],
+                    "message": row[2],
+                    "expires_epoch": row[3]}, False
+
+    def dataset_create_token(self, token_hash, payer, week,
+                             call_id, expires_epoch):
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO dataset_tokens"
+                " (token_hash, payer, week, call_id,"
+                " expires_epoch, used) VALUES (?,?,?,?,?,0)",
+                (token_hash, (payer or "").lower(), week,
+                 call_id, expires_epoch))
+            self._db.commit()
+
+    def dataset_redeem_token(self, token_hash, max_downloads):
+        """Atomically redeem a single-use token and count the
+        download against the per-payer-per-drop cap. Returns
+        (status, info): status ok | unknown | used | expired
+        | download_limit."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT payer, week, call_id, expires_epoch,"
+                " used FROM dataset_tokens"
+                " WHERE token_hash=?", (token_hash,)).fetchone()
+            if not row:
+                return "unknown", None
+            payer, week, call_id, expires, used = row
+            if used:
+                return "used", None
+            if time.time() > expires:
+                return "expired", None
+            cur = self._db.execute(
+                "SELECT count FROM dataset_downloads"
+                " WHERE payer=? AND week=?",
+                (payer, week)).fetchone()
+            count = cur[0] if cur else 0
+            if count >= max_downloads:
+                return "download_limit", None
+            upd = self._db.execute(
+                "UPDATE dataset_tokens SET used=1"
+                " WHERE token_hash=? AND used=0",
+                (token_hash,))
+            if upd.rowcount == 0:
+                self._db.commit()
+                return "used", None
+            self._db.execute(
+                "INSERT INTO dataset_downloads"
+                " (payer, week, count) VALUES (?,?,1)"
+                " ON CONFLICT(payer, week) DO UPDATE SET"
+                " count=count+1", (payer, week))
+            self._db.commit()
+            return "ok", {"payer": payer, "week": week,
+                          "call_id": call_id,
+                          "downloads_used": count + 1}
+
+
+    def tenant_status(self, tenant, call_id):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT settlement_hash, ts, network, resource,"
+                " settlement_time FROM tenant_records"
+                " WHERE tenant=? AND call_id=? LIMIT 1",
+                (tenant, call_id)).fetchone()
+        if not row:
+            return None
+        return {"found": True, "call_id": call_id,
+                "settled": True, "network": row[2],
+                "resource": row[3], "settlement_hash": row[0],
+                "settlement_time": row[4] or row[1]}
+
+    TENANT_RECEIPT_KEY_CAP = 5
+
+    def tenant_register_receipt_key(self, tenant, key_id, pub_b64):
+        """Upsert one receipt-signing public key. Returns
+        'stored' | 'cap' (distinct key_id cap reached)."""
+        with self._lock:
+            exists = self._db.execute(
+                "SELECT 1 FROM tenant_receipt_keys"
+                " WHERE tenant=? AND key_id=?",
+                (tenant, key_id)).fetchone()
+            if not exists:
+                n = self._db.execute(
+                    "SELECT COUNT(*) FROM tenant_receipt_keys"
+                    " WHERE tenant=?", (tenant,)).fetchone()[0]
+                if n >= self.TENANT_RECEIPT_KEY_CAP:
+                    return "cap"
+            self._db.execute(
+                "INSERT INTO tenant_receipt_keys"
+                " (tenant, key_id, public_key, created_epoch)"
+                " VALUES (?,?,?,?)"
+                " ON CONFLICT(tenant, key_id) DO UPDATE SET"
+                " public_key=excluded.public_key,"
+                " created_epoch=excluded.created_epoch",
+                (tenant, key_id, pub_b64, time.time()))
+            self._db.commit()
+            return "stored"
+
+    def tenant_receipt_keys(self, tenant):
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT key_id, public_key, created_epoch"
+                " FROM tenant_receipt_keys WHERE tenant=?"
+                " ORDER BY key_id", (tenant,)).fetchall()
+        return [{"key_id": r[0], "algorithm": "Ed25519",
+                 "public_key": r[1],
+                 "registered_epoch": r[2]} for r in rows]
+
+    def tenant_revoke_receipt_key(self, tenant, key_id):
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM tenant_receipt_keys"
+                " WHERE tenant=? AND key_id=?",
+                (tenant, key_id))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def tenant_verify_receipt(self, tenant, receipt):
+        """Verify a tenant-issued receipt against the namespace's
+        registered keys. Returns a verdict dict; never raises.
+        A valid verdict proves the receipt was signed by the
+        registered key holder and is unaltered. It does not by
+        itself prove on-chain settlement -- stored_in_registry
+        (only reported when valid) says whether this namespace
+        also recorded the call_id."""
+        verdict = {"valid": False, "namespace": tenant}
+        if not isinstance(receipt, dict):
+            verdict["reason"] = "receipt_not_an_object"
+            return verdict
+        sig = _b64_any(receipt.get("signature") or "")
+        if sig is None or len(sig) != 64:
+            verdict["reason"] = "missing_or_invalid_signature"
+            return verdict
+        keys = self.tenant_receipt_keys(tenant)
+        if not keys:
+            verdict["reason"] = "no_registered_keys"
+            return verdict
+        want = receipt.get("key_id")
+        if want is not None:
+            keys = [k for k in keys if k["key_id"] == want]
+            if not keys:
+                verdict["reason"] = "key_not_registered"
+                verdict["key_id"] = want
+                return verdict
+        message = canonical_receipt(receipt)
+        for k in keys:
+            pub = _b64_any(k["public_key"]) or b""
+            if ed25519_verify(pub, sig, message):
+                verdict.update({
+                    "valid": True, "key_id": k["key_id"],
+                    "algorithm": "Ed25519"})
+                cid = receipt.get("call_id")
+                if cid:
+                    verdict["call_id"] = cid
+                    with self._lock:
+                        row = self._db.execute(
+                            "SELECT 1 FROM tenant_records"
+                            " WHERE tenant=? AND call_id=?"
+                            " LIMIT 1",
+                            (tenant, str(cid))).fetchone()
+                    verdict["stored_in_registry"] = row is not None
+                verdict["note"] = (
+                    "Signature proves this receipt was issued by "
+                    "the registered key holder for this namespace "
+                    "and is unaltered. Check settlement_hash "
+                    "on-chain for the payment itself.")
+                return verdict
+        verdict["reason"] = "signature_invalid"
+        if want is not None:
+            verdict["key_id"] = want
+        return verdict
+
+    def public_counts(self):
+        rails = ("base", "solana", "xrpl", "cardano", "polygon")
+        per = {r: self.counts(r) for r in rails}
+        total = {}
+        for name in ("last_24h", "last_7d", "last_30d", "all_time"):
+            total[name] = {
+                k: sum(per[r][name][k] for r in rails)
+                for k in ("exercised", "settled", "receipts_issued")}
+            total[name]["receipts_verified"] = None
+        return {"rails": per, "total": total}
+
+    def public_tenant_badge(self, namespace):
+        """Live public facts behind a seller badge / verify page
+        (Dec 23, 2026): does the namespace exist, how many
+        records has it stored, which receipt keys are
+        registered. No payer, wallet, fingerprint or receipt
+        data (the free-claim binding record is included in
+        public form: namespace + root, wallet omitted).
+        Record count is tenant-written records — it is
+        NOT a claim that each record settled on-chain; receipt
+        verification + settlement_hash on-chain is that proof."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT created_epoch, COALESCE(disabled,0),"
+                " wallet_address IS NOT NULL FROM tenants"
+                " WHERE namespace=?", (namespace,)).fetchone()
+            if not row:
+                return {"namespace": namespace, "exists": False}
+            records = self._db.execute(
+                "SELECT COUNT(*) FROM tenant_records"
+                " WHERE tenant=?", (namespace,)).fetchone()[0]
+            keys = [r[0] for r in self._db.execute(
+                "SELECT key_id FROM tenant_receipt_keys"
+                " WHERE tenant=? ORDER BY key_id",
+                (namespace,)).fetchall()]
+        return {
+            "namespace": namespace, "exists": True,
+            "disabled": bool(row[1]),
+            "wallet_bound": bool(row[2]),
+            "records_stored": records,
+            "receipt_key_ids": keys,
+            "created_epoch": row[0],
+            "free_claim": self.free_claim_record(
+                namespace, public=True),
+        }
+
+    def set_payer_leaderboard(self, payload):
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO payer_leaderboard"
+                " (id, payload, updated_epoch) VALUES (1,?,?)"
+                " ON CONFLICT(id) DO UPDATE SET"
+                " payload=excluded.payload,"
+                " updated_epoch=excluded.updated_epoch",
+                (json.dumps(payload), time.time()))
+            self._db.commit()
+        return True
+
+    def get_payer_leaderboard(self):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT payload, updated_epoch"
+                " FROM payer_leaderboard WHERE id=1").fetchone()
+        if not row:
+            return None
+        try:
+            out = json.loads(row[0])
+        except Exception:
+            return None
+        out["snapshot_pushed_epoch"] = row[1]
+        return out
+
+    def service_status(self):
+        """Aggregate-only status for GET /status: totals, no
+        payer/fingerprint/receipt data, no tenant names."""
+        with self._lock:
+            q = lambda sql: self._db.execute(sql).fetchone()[0]
+            return {
+                "settlements_all_rails": q(
+                    "SELECT COUNT(*) FROM records"),
+                "tenant_records": q(
+                    "SELECT COUNT(*) FROM tenant_records"),
+                "namespaces": q(
+                    "SELECT COUNT(*) FROM tenants"
+                    " WHERE COALESCE(disabled,0)=0"),
+                "topups_settled": q(
+                    "SELECT COUNT(*) FROM tenant_topups"
+                    " WHERE status='settled'"),
+            }
+
+    # Test-like namespaces (Dec 22, 2026 tenant analytics): our
+    # own smoke/signup/quota/keys/sdk probes (smoke-test-dec22,
+    # topup-test-dec22, signup-test-*, quota100-*, keys-test-*,
+    # sdk-test-*, ...) plus manteclaw's own namespace. Everything
+    # else counts as a real tenant. A real tenant who names
+    # their namespace with a "test" token or one of these
+    # prefixes would be excluded — accepted, documented in the
+    # digest line; widen/narrow here only, the digest trusts
+    # this split.
+    _TEST_NS_RE = re.compile(
+        r"(^|-)test(-|$)"
+        r"|^(smoke|quota|quota100|signup|topup|keys|sdk|probe"
+        r"|demo|example|sample|check|manteclaw)(-|$)")
+
+    def tenant_attribution(self, namespace):
+        """Named-namespace attribution for GET /tenant-attribution
+        (secret-authed; Dec 23, 2026). Keeper verification of the
+        Surplus registry-referral bounty needs to attribute ONE
+        named tenant: existence, bound wallet, settled top-up(s)
+        and stored-record count. Aggregate /tenant-stats cannot
+        attribute, and /v1/tenants/{ns}/counts needs the tenant's
+        own key (which the keeper must never ask for). Returns
+        only operator-side facts already public-safe in a winning
+        entry (namespace, wallet, settlement hash); never the
+        API key/hash, session, or stored record contents.
+        Top-up epoch is the claim epoch (stamped just before
+        facilitator settlement in claim_topup)."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT created_epoch, COALESCE(disabled,0),"
+                " wallet_address, COALESCE(paid_records,0),"
+                " COALESCE(free_records,0) FROM tenants"
+                " WHERE namespace=?", (namespace,)).fetchone()
+            if not row:
+                return {"namespace": namespace, "exists": False}
+            used = self._db.execute(
+                "SELECT COUNT(*) FROM tenant_records"
+                " WHERE tenant=?", (namespace,)).fetchone()[0]
+            topups = self._db.execute(
+                "SELECT settlement_hash, payer, amount,"
+                " records_credited, epoch FROM tenant_topups"
+                " WHERE tenant=? AND status='settled'"
+                " ORDER BY epoch", (namespace,)).fetchall()
+        return {
+            "namespace": namespace,
+            "exists": True,
+            "disabled": bool(row[1]),
+            "created_epoch": row[0],
+            "wallet_address": row[2],
+            "wallet_bound": bool(row[2]),
+            "paid_records": row[3],
+            "free_records": row[4],
+            "records_used": used,
+            "topups_settled": [
+                {"settlement_hash": h, "payer": payer,
+                 "amount_atomic": amount,
+                 "amount_usd": (int(amount) / 1e6
+                                if str(amount).isdigit()
+                                else None),
+                 "records_credited": credited,
+                 "epoch": epoch}
+                for h, payer, amount, credited, epoch in topups],
+        }
+
+    def tenant_stats(self, hours):
+        """Aggregate-only tenant analytics for GET /tenant-stats
+        (secret-authed; Dec 22, 2026). Signups / settled top-ups
+        / records written, real vs test-like namespace, window
+        + all-time, plus first-real epochs so the digest can
+        alert once on the first real tenant / first real
+        top-up. No namespace, payer, wallet or fingerprint
+        ever leaves this method. Top-up amount is stored as
+        atomic USDC (TOPUP_PRICE_ATOMIC); USD = atomic / 1e6.
+        Records are windowed on received_epoch (stamped at
+        write time); a record without a stamp counts all-time
+        only, never estimated into the window."""
+        cutoff = time.time() - hours * 3600.0
+        with self._lock:
+            tenants = self._db.execute(
+                "SELECT namespace, created_epoch,"
+                " COALESCE(disabled,0), wallet_address"
+                " FROM tenants").fetchall()
+            records = self._db.execute(
+                "SELECT tenant, received_epoch"
+                " FROM tenant_records").fetchall()
+            topups = self._db.execute(
+                "SELECT tenant, amount, epoch"
+                " FROM tenant_topups"
+                " WHERE status='settled'").fetchall()
+        real = {ns for ns, _e, _d, _w in tenants
+                if not self._TEST_NS_RE.search(ns.lower())}
+
+        def bucket(rows, epoch_idx, is_real):
+            sel = [r for r in rows
+                   if (r[0] in real) == is_real]
+            win = [r for r in sel
+                   if r[epoch_idx] is not None
+                   and r[epoch_idx] >= cutoff]
+            return sel, win
+
+        def usd(rows):
+            total = 0.0
+            for _ns, amount, _e in rows:
+                try:
+                    total += int(amount) / 1e6
+                except (TypeError, ValueError):
+                    continue
+            return round(total, 2)
+
+        out = {"window_hours": hours}
+        for label, is_real in (("real", True), ("test", False)):
+            t_all, t_win = bucket(tenants, 1, is_real)
+            r_all, r_win = bucket(records, 1, is_real)
+            p_all, p_win = bucket(topups, 2, is_real)
+            out[label] = {
+                "tenants": len(t_all),
+                "signups_in_window": len(t_win),
+                "wallet_bound": sum(
+                    1 for r in t_all if r[3]),
+                "disabled": sum(r[2] for r in t_all),
+                "records_written": len(r_all),
+                "records_in_window": len(r_win),
+                "topups_settled": len(p_all),
+                "topups_in_window": len(p_win),
+                "topup_usd": usd(p_all),
+                "topup_usd_in_window": usd(p_win),
+            }
+        real_epochs = [e for ns, e, _d, _w in tenants
+                       if ns in real and e is not None]
+        top_epochs = [e for ns, _a, e in topups
+                      if ns in real and e is not None]
+        out["first_real_tenant_epoch"] = (
+            min(real_epochs) if real_epochs else None)
+        out["first_real_topup_epoch"] = (
+            min(top_epochs) if top_epochs else None)
+        return out
+
+    def public_status(self, call_id):
+        """Minimal public settlement status by call_id. Never
+        returns the stored receipt, payer or fingerprint."""
+        if not call_id:
+            return None
+        with self._lock:
+            row = self._db.execute(
+                "SELECT settlement_hash, ts, network, resource,"
+                " rail, receipt, settlement_time FROM records"
+                " WHERE call_id=? LIMIT 1", (call_id,)).fetchone()
+        if not row:
+            return None
+        out = {
+            "found": True, "call_id": call_id, "settled": True,
+            "rail": row[4], "network": row[2], "resource": row[3],
+            "settlement_hash": row[0],
+            "settlement_time": row[6] or row[1],
+            "sync_status": "in_shared_registry",
+        }
+        # Amount/asset/key_id live inside the stored receipt
+        # (base64 header value); surface only those fields.
+        try:
+            import base64 as _b64
+            rec = json.loads(_b64.b64decode(row[5]))
+            for k in ("amount", "asset", "key_id", "version"):
+                if rec.get(k) is not None:
+                    out[k] = rec[k]
+        except Exception:
+            pass
+        return out
+
+    # -- request-side attribution (Dec 21, 2026, Item 2) --
+
+    _SRC_TAGS = frozenset({
+        "idx402", "sml", "agentpay", "hive402", "402radar",
+        "market402", "mcp", "direct-catalog", "forum", "unknown",
+        "free-sample", "qavvi", "agentbazaar", "none"})
+
+    def note_hit(self, src, endpoint, payer, rail):
+        src = str(src or "none")[:32]
+        if src not in self._SRC_TAGS:
+            src = "unknown"
+        if not endpoint:
+            return False
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO hits (epoch, rail, src, endpoint,"
+                " payer) VALUES (?,?,?,?,?)",
+                (time.time(), str(rail)[:32] if rail else None,
+                 src, str(endpoint)[:256],
+                 str(payer)[:128] if payer else None))
+            self._db.commit()
+        return True
+
+    def attribution(self, hours, corr_hours=24.0):
+        """Hits by src + settlement attribution for the last
+        `hours`. A settlement (a records row) is attributed to a
+        src only when a hit with the SAME payer (case-insensitive)
+        on the SAME endpoint and rail precedes it by at most
+        `corr_hours` and not before it; the earliest such hit in
+        the window names the source. This is correlation, not
+        proof: it shows a tagged visit from that payer preceded
+        the settlement, nothing stronger. Hits carrying no payer
+        can never attribute a settlement. Settlements whose payer
+        or resource is missing are unattributed."""
+        cutoff = time.time() - hours * 3600.0
+        corr = corr_hours * 3600.0
+        with self._lock:
+            hit_rows = self._db.execute(
+                "SELECT epoch, rail, src, endpoint, payer FROM hits"
+                " WHERE epoch >= ?", (cutoff,)).fetchall()
+            rec_rows = self._db.execute(
+                "SELECT ts, settlement_time, rail, resource, payer"
+                " FROM records").fetchall()
+        hits_by_src = {}
+        for _e, _r, src, _ep, _p in hit_rows:
+            hits_by_src[src] = hits_by_src.get(src, 0) + 1
+        # Index payer-bearing hits for correlation; hits before
+        # the window can still precede an in-window settlement.
+        with self._lock:
+            corr_rows = self._db.execute(
+                "SELECT epoch, rail, src, endpoint, payer FROM hits"
+                " WHERE payer IS NOT NULL").fetchall()
+        by_key = {}
+        for e, r, src, ep, payer in corr_rows:
+            by_key.setdefault(
+                ((r or "").lower(), (ep or ""),
+                 payer.lower()), []).append((e, src))
+        for v in by_key.values():
+            v.sort()
+        attributed = {}
+        unattributed = 0
+        settled = 0
+        for ts, st, rail, resource, payer in rec_rows:
+            e = _epoch_of(st or ts)
+            if e is None or e < cutoff:
+                continue
+            settled += 1
+            src_found = None
+            if payer and resource:
+                for he, src in by_key.get(
+                        ((rail or "").lower(), resource,
+                         payer.lower()), []):
+                    # 2s tolerance: settlement timestamps are
+                    # second-precision (receipt issued_at) while
+                    # hit epochs are fractional, so a hit in the
+                    # same second as the settlement can sort a
+                    # fraction after it.
+                    if he <= e + 2.0 and e - he <= corr:
+                        src_found = src
+                        break
+                    if he > e + 2.0:
+                        break
+            if src_found:
+                attributed[src_found] = attributed.get(src_found, 0) + 1
+            else:
+                unattributed += 1
+        return {
+            "window_hours": hours,
+            "correlation_window_hours": corr_hours,
+            "hits_by_src": dict(sorted(hits_by_src.items())),
+            "hits_total": len(hit_rows),
+            "settlements_in_window": settled,
+            "attributed_by_src": dict(sorted(attributed.items())),
+            "attributed_total": sum(attributed.values()),
+            "unattributed": unattributed,
+            "basis": ("correlation: a settlement is attributed "
+                      "only when a hit from the same payer on the "
+                      "same endpoint precedes it within the "
+                      "correlation window; not proof of causation"),
+        }
+
+    # -- observability (Dec 21, 2026, digest follow-up) --
+
+    def note_event(self, kind, reason, rail, fingerprint):
+        if not kind:
+            return False
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO events (epoch, kind, reason, rail,"
+                " fingerprint) VALUES (?,?,?,?,?)",
+                (time.time(), str(kind)[:64],
+                 str(reason)[:64] if reason else None,
+                 str(rail)[:32] if rail else None, fingerprint))
+            self._db.commit()
+        return True
+
+    def observability(self, hours):
+        """Write-through health + recovery activity for the last
+        `hours`. Write-through lag is computed only from records
+        whose received_epoch was stamped (records stored before
+        the column existed have none and are counted separately,
+        never estimated). pending_sync counts retrieval-time
+        observations reported by the rails; recovery counts come
+        from the rails' reported challenge/redeem outcomes. All
+        counters start at this feature's deployment — earlier
+        activity was logged nowhere and is not reconstructed."""
+        import statistics
+        cutoff = time.time() - hours * 3600.0
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT settlement_time, ts, received_epoch"
+                " FROM records").fetchall()
+            ev_rows = self._db.execute(
+                "SELECT kind, reason, COUNT(*) FROM events"
+                " WHERE epoch >= ? GROUP BY kind, reason",
+                (cutoff,)).fetchall()
+        total = 0
+        stamped = 0
+        lags = []
+        for st, ts, recv in rows:
+            e = _epoch_of(st or ts)
+            if e is None or e < cutoff:
+                continue
+            total += 1
+            if recv is not None:
+                stamped += 1
+                lag = recv - e
+                if lag >= 0:
+                    lags.append(lag)
+        lag_out = None
+        if lags:
+            lag_out = {
+                "max_seconds": round(max(lags), 1),
+                "median_seconds": round(statistics.median(lags), 1),
+                "mean_seconds": round(
+                    sum(lags) / len(lags), 1),
+                "samples": len(lags),
+            }
+        ev = {(k, r): n for k, r, n in ev_rows}
+
+        def by_reason(kind):
+            return {r: n for (k, r), n in sorted(ev.items())
+                    if k == kind and r}
+
+        return {
+            "window_hours": hours,
+            "write_through": {
+                "settlements_in_window": total,
+                "with_received_stamp": stamped,
+                "lag_seconds": lag_out,
+                "pending_sync_observed": ev.get(
+                    ("pending_sync", None), 0),
+            },
+            "recovery": {
+                "challenges_issued": ev.get(
+                    ("recovery_challenge", "issued"), 0),
+                "challenge_rejected_by_reason": by_reason(
+                    "recovery_challenge_rejected"),
+                "redeemed": ev.get(
+                    ("recovery_redeem", "redeemed"), 0),
+                "redeem_rejected_by_reason": by_reason(
+                    "recovery_redeem_rejected"),
+            },
+        }
+
 
 STORE = None
 SECRET = os.environ.get("REGISTRY_SECRET", "").strip()
+
+
+LOOKUP_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manteclaw x402 Receipt Registry Lookup</title>
+<meta name="description" content="Verify a Manteclaw x402 signed receipt in your browser, check settlement status by call_id, and see live receipt counts across Base, Solana, XRPL, Cardano and Polygon.">
+<style>
+:root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--line:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#3fb950;--bad:#f85149;--link:#58a6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+main{max-width:860px;margin:0 auto;padding:32px 18px 64px}
+h1{font-size:28px;margin:0 0 6px}h2{font-size:19px;margin:0 0 10px}
+.sub{color:var(--mut);margin:0 0 24px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;margin:0 0 18px}
+textarea,input{width:100%;background:#0d1117;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:10px;font:13px ui-monospace,Menlo,Consolas,monospace}
+textarea{min-height:110px;resize:vertical}
+button{background:var(--acc);color:#04150a;border:0;border-radius:8px;padding:10px 18px;font-weight:600;cursor:pointer;margin-top:10px}
+button:disabled{opacity:.5;cursor:wait}
+a{color:var(--link)}code{font:13px ui-monospace,Menlo,Consolas,monospace;background:#0d1117;padding:1px 5px;border-radius:4px}
+.out{margin-top:14px;white-space:pre-wrap;word-break:break-word;font:13px ui-monospace,Menlo,Consolas,monospace}
+.ok{color:var(--acc);font-weight:700}.err{color:var(--bad);font-weight:700}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:right}th:first-child,td:first-child{text-align:left}
+.mut{color:var(--mut);font-size:14px}.row{display:flex;gap:10px;flex-wrap:wrap}.row input{flex:1;min-width:240px}
+ul{margin:8px 0;padding-left:20px}
+</style>
+</head>
+<body>
+<main>
+<h1>Manteclaw x402 Receipt Registry</h1>
+<p class="sub">Every settled call on the Manteclaw x402 service (1,100+ endpoints across Base, Solana, XRPL, Cardano and Polygon) returns an Ed25519-signed receipt in the <code>X-MANTECLAW-RECEIPT</code> header. This page verifies receipts in your browser and reads the shared settlement registry. Nothing you paste here is sent to a server for verification.</p>
+
+<section class="card">
+<h2>Verify a receipt</h2>
+<p class="mut">Paste the <code>X-MANTECLAW-RECEIPT</code> header value (base64) or the receipt JSON. The signature is checked locally against the published key from <a href="https://manteclaw-x402.fly.dev/.well-known/receipt-key">/.well-known/receipt-key</a>. Hosted equivalent: paid <code>GET /receipts/verify</code> ($0.01) on any rail.</p>
+<textarea id="receipt" placeholder="Paste base64 receipt header value or receipt JSON here"></textarea>
+<button id="verifyBtn">Verify signature</button>
+<div class="out" id="verifyOut"></div>
+</section>
+
+<section class="card">
+<h2>Settlement status by call_id</h2>
+<p class="mut">Look up whether a call settled, by the <code>call_id</code> inside its receipt. This returns rail, resource, amount and settlement hash only — never the receipt itself or the payer. Hosted equivalent: paid <code>GET /receipts/status/{call_id}</code> ($0.02) on any rail; try it unpaid to see the 402 terms, e.g. <a href="https://manteclaw-x402.fly.dev/receipts/status/example">/receipts/status/example</a>.</p>
+<div class="row"><input id="callId" placeholder="call_id (UUID from the receipt)"><button id="statusBtn">Look up</button></div>
+<div class="out" id="statusOut"></div>
+</section>
+
+<section class="card">
+<h2>Live receipt counts</h2>
+<p class="mut">Settled calls and receipts issued, from the shared registry. <code>receipts_verified</code> is honestly null: verification happens on the caller's side and is not observable here.</p>
+<div id="counts"><span class="mut">Loading…</span></div>
+</section>
+
+<section class="card">
+<h2>Recovering a lost receipt</h2>
+<p>Receipt retrieval is <strong>payer-bound</strong>: a call_id, fingerprint or settlement hash alone is never a credential, and this page cannot hand you someone else's receipt. If you paid and lost the receipt, recover it from the rail you paid on:</p>
+<ul>
+<li><code>GET /receipt</code> on that rail, presenting the original payment header — the rail re-issues your stored receipt only to the payer.</li>
+<li>Or the payer-bound recovery flow: <code>POST /receipt-recovery/challenge</code>, sign the challenge with the paying wallet, then <code>POST /receipt-recovery/redeem</code>. Challenges are single-use.</li>
+</ul>
+<p class="mut">Failed calls are never charged and produce no receipt; a payment can be used only once; settled means succeeded, so there are no refunds.</p>
+</section>
+
+<section class="card">
+<h2>Hosted registry for your own service</h2>
+<p>Running an x402 service? Get a tenant namespace and API key on this registry — <a href="/docs">interactive signup</a> — 100 records free once you bind a wallet (one free claim per wallet), then $1.00 USDC per 1,000 records via x402. Sellers can embed a live <a href="/docs">“receipts verified” badge</a> bound to their namespace. Who actually pays Manteclaw: <a href="/payers">payer leaderboard</a> (prober excluded, identified buyers: 0 stated plainly). Agents: free <a href="/mcp">MCP server</a> (read-only registry tools, no key) · <a href="/uptime">rail uptime</a>.</p>
+</section>
+
+<section class="card">
+<h2>Rails</h2>
+<ul>
+<li>Base — <a href="https://manteclaw-x402.fly.dev/catalog">catalog</a> · <a href="https://manteclaw-x402.fly.dev/receipt-counts">receipt-counts</a></li>
+<li>Solana — <a href="https://manteclaw-x402-solana.fly.dev/catalog">catalog</a> · <a href="https://manteclaw-x402-solana.fly.dev/receipt-counts">receipt-counts</a></li>
+<li>XRPL — <a href="https://manteclaw-x402-xrpl.fly.dev/catalog">catalog</a> · <a href="https://manteclaw-x402-xrpl.fly.dev/receipt-counts">receipt-counts</a></li>
+<li>Cardano — <a href="https://manteclaw-x402-cardano.fly.dev/catalog">catalog</a> · <a href="https://manteclaw-x402-cardano.fly.dev/receipt-counts">receipt-counts</a></li>
+<li>Polygon — <a href="https://manteclaw-x402-polygon.fly.dev/catalog">catalog</a> · <a href="https://manteclaw-x402-polygon.fly.dev/receipt-counts">receipt-counts</a></li>
+</ul>
+<p class="mut">Signing key: <span id="keyInfo">loading…</span></p>
+</section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const b64ToBytes=s=>Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/")),c=>c.charCodeAt(0));
+let keyMaterial=null;
+async function loadKey(){
+  const r=await fetch("https://manteclaw-x402.fly.dev/.well-known/receipt-key");
+  if(!r.ok)throw new Error("receipt-key fetch failed: HTTP "+r.status);
+  keyMaterial=await r.json();
+  $("keyInfo").textContent=keyMaterial.key_id+" · Ed25519 · "+keyMaterial.public_key;
+  return keyMaterial;
+}
+loadKey().catch(e=>{$("keyInfo").textContent="unavailable ("+e.message+")";});
+function canonical(obj,version){
+  if(version===2)return JSON.stringify(obj);
+  const sort=v=>{
+    if(Array.isArray(v))return v.map(sort);
+    if(v&&typeof v==="object"){const o={};for(const k of Object.keys(v).sort())o[k]=sort(v[k]);return o;}
+    return v;
+  };
+  return JSON.stringify(sort(obj));
+}
+$("verifyBtn").onclick=async()=>{
+  const out=$("verifyOut");out.textContent="Verifying…";
+  try{
+    let raw=$("receipt").value.trim();
+    if(!raw)throw new Error("Paste a receipt first.");
+    let receipt;
+    if(raw.startsWith("{"))receipt=JSON.parse(raw);
+    else receipt=JSON.parse(new TextDecoder().decode(b64ToBytes(raw)));
+    if(!receipt.signature)throw new Error("No signature field — not a signed receipt.");
+    const km=keyMaterial||await loadKey();
+    if(receipt.key_id&&receipt.key_id!==km.key_id)
+      out.textContent="Note: receipt key_id "+receipt.key_id+" differs from published "+km.key_id+". Checking against the published key anyway.\n";
+    const sig=b64ToBytes(receipt.signature);
+    const unsigned={...receipt};delete unsigned.signature;
+    const msg=new TextEncoder().encode(canonical(unsigned,receipt.version));
+    let valid;
+    try{
+      const key=await crypto.subtle.importKey("raw",b64ToBytes(km.public_key),{name:"Ed25519"},false,["verify"]);
+      valid=await crypto.subtle.verify({name:"Ed25519"},key,sig,msg);
+    }catch(e){
+      throw new Error("This browser does not support Ed25519 in WebCrypto ("+e.message+"). Use the paid hosted verifier GET /receipts/verify on any rail, or the public reference verifier.");
+    }
+    const fields=["call_id","version","issued_at","rail","network","resource","method","amount","asset","settlement_hash","response_sha256","key_id"]
+      .filter(k=>receipt[k]!==undefined).map(k=>k+": "+receipt[k]).join("\n");
+    out.innerHTML=(valid?'<span class="ok">VALID signature</span>':'<span class="err">INVALID signature</span>')
+      +"\n"+fields.replace(/</g,"&lt;")
+      +"\n\nSignature validity proves this receipt was issued by the key holder and is unaltered. "
+      +"Also check response_sha256 against the response body you received, and settlement_hash against the on-chain settlement.";
+  }catch(e){out.innerHTML='<span class="err">Error:</span> '+String(e.message||e).replace(/</g,"&lt;");}
+};
+$("statusBtn").onclick=async()=>{
+  const out=$("statusOut");const id=$("callId").value.trim();
+  if(!id){out.textContent="Enter a call_id.";return;}
+  out.textContent="Looking up…";
+  try{
+    const r=await fetch("/public/status?call_id="+encodeURIComponent(id));
+    const d=await r.json();
+    out.textContent=JSON.stringify(d,null,2);
+  }catch(e){out.textContent="Error: "+e.message;}
+};
+(async()=>{
+  try{
+    const r=await fetch("/public/counts");const d=await r.json();
+    const wins=["last_24h","last_7d","last_30d","all_time"];
+    const label={last_24h:"24h",last_7d:"7d",last_30d:"30d",all_time:"All time"};
+    let h="<table><tr><th>Rail</th>"+wins.map(w=>"<th>"+label[w]+" settled</th>").join("")+"</tr>";
+    for(const rail of ["base","solana","xrpl","cardano","polygon"])
+      h+="<tr><td>"+rail+"</td>"+wins.map(w=>"<td>"+d.rails[rail][w].settled+"</td>").join("")+"</tr>";
+    h+="<tr><td><strong>All rails</strong></td>"+wins.map(w=>"<td><strong>"+d.total[w].settled+"</strong></td>").join("")+"</tr></table>";
+    h+='<p class="mut">Generated '+d.generated_at+" · receipts issued equals settled (a receipt is issued on every settled call).</p>";
+    $("counts").innerHTML=h;
+  }catch(e){$("counts").textContent="Counts unavailable: "+e.message;}
+})();
+</script>
+</body>
+</html>
+"""
+
+
+DOCS_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manteclaw Receipt Registry — Hosted for Agents</title>
+<meta name="description" content="Hosted signed-receipt settlement registry for x402 agents: tenant namespace, API key, write-through, replay checks, payer-bound retrieval, counts. Free beta.">
+<style>
+:root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--line:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#3fb950;--bad:#f85149;--link:#58a6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+main{max-width:860px;margin:0 auto;padding:32px 18px 64px}
+h1{font-size:28px;margin:0 0 6px}h2{font-size:19px;margin:0 0 10px}
+.sub{color:var(--mut);margin:0 0 24px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;margin:0 0 18px}
+input{width:100%;background:#0d1117;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:10px;font:14px ui-monospace,Menlo,Consolas,monospace}
+button{background:var(--acc);color:#04150a;border:0;border-radius:8px;padding:10px 18px;font-weight:600;cursor:pointer;margin-top:10px}
+a{color:var(--link)}code{font:13px ui-monospace,Menlo,Consolas,monospace;background:#0d1117;padding:1px 5px;border-radius:4px}
+pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:14px;overflow-x:auto;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace}
+.out{margin-top:14px;white-space:pre-wrap;word-break:break-word;font:13px ui-monospace,Menlo,Consolas,monospace}
+.ok{color:var(--acc);font-weight:700}.err{color:var(--bad);font-weight:700}.mut{color:var(--mut);font-size:14px}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}
+</style>
+</head>
+<body>
+<main>
+<h1>Receipt Registry for Agents</h1>
+<p class="sub"><a href="/signup"><strong>Interactive signup →</strong></a> · Hosted settlement registry for x402 services, by Manteclaw (1,100+ endpoints across Base, Solana, XRPL, Cardano and Polygon). Your service issues Ed25519-signed receipts; this registry stores the settlement records so retrieval, replay checks and counts work across all your machines — the same registry our five rails write through to. <strong>Pricing:</strong> 100 records free once you bind a wallet (one free claim per wallet), then $1.00 USDC per 1,000 records via x402. <a href="/demo">Demo tenant</a> · <a href="/status">Status</a> · <a href="/uptime">Uptime (all rails)</a> · <a href="/mcp">MCP server</a> (free, read-only, streamable HTTP) · <a href="/openapi.json">OpenAPI 3.1 spec</a> (machine-readable; point your agent/client generator at it).</p>
+
+<section class="card">
+<h2>1. Get a namespace + API key</h2>
+<p class="mut">Pick a namespace (3–32 chars, lowercase letters, digits, hyphens). Your API key is shown <strong>once</strong> — only its SHA-256 hash is stored.</p>
+<p><strong>Pricing, before you create a key:</strong> <strong>100 records free</strong> once you bind a wallet (SIWE, Step 3 on the <a href="/signup">signup page</a> — one free claim per wallet across namespaces; extra namespaces on a wallet that already claimed start at 0 free), then <strong>$1.00 USDC per 1,000 records</strong> via x402 top-up. Creating a namespace is free and unbound namespaces start at 0 records until wallet bind or top-up. No card, no subscription.</p>
+<input id="ns" placeholder="your-namespace">
+<button id="signupBtn">Create namespace</button>
+<div class="out" id="signupOut"></div>
+<pre>curl -X POST https://manteclaw-x402-registry.fly.dev/v1/signup \
+  -H 'Content-Type: application/json' \
+  -d '{"namespace":"your-namespace"}'</pre>
+<p class="mut"><strong>API-first (no browser):</strong> check <code>GET /v1/namespaces/{ns}/availability</code>, create with <code>POST /v1/signup</code> (201, key shown once), then bind a wallet to unlock the free 100: <code>POST /v1/siwe/nonce</code> <code>{"namespace","address","purpose":"bind"}</code> → sign the returned <code>message</code> with EIP-191 <code>personal_sign</code> → <code>POST /v1/siwe/verify</code> <code>{"namespace","address","message","signature"}</code> with your <code>X-Tenant-Key</code> header. Nonces are single-use, 10-minute expiry. Purposes <code>signin</code> (1h session token) and <code>rotate</code> (new key, old invalidated) work the same way after binding. One free claim per wallet across namespaces; extra namespaces on a claimed wallet start at 0 free and run on top-ups. The signup response carries these steps as structured <code>next_steps</code>.</p>
+</section>
+
+<section class="card">
+<h2>2. Auth</h2>
+<p>Every tenant call carries your key:</p>
+<pre>X-Tenant-Key: mcr_live_...</pre>
+<p class="mut">Or equivalently <code>Authorization: Bearer mcr_live_...</code> — same key, either header. The key only works for its own namespace in the URL. Tenants are fully isolated: another tenant's records, counts and replay state are invisible to you, and yours to them.</p>
+</section>
+
+<section class="card">
+<h2>3. Write a settlement (write-through)</h2>
+<p class="mut">After a call settles and you issue its signed receipt, record it. <code>fingerprint</code> is your single-use payment fingerprint; re-recording the same fingerprint is a no-op (<code>stored:false</code>, no allowance consumed) — fingerprint dedupe makes write-through retries safe by construction. For transport-level retries you can also send an <code>Idempotency-Key</code> header (1–255 chars: letters, digits, <code>._:-</code>): same key + identical body replays the original outcome with <code>idempotent_replay:true</code>; same key + different body is <code>409 idempotency_key_conflict</code>; a quota <code>402</code> does not consume the key, so the identical retry succeeds after a top-up.</p>
+<pre>curl -X POST https://manteclaw-x402-registry.fly.dev/v1/tenants/your-namespace/records \
+  -H 'X-Tenant-Key: mcr_live_...' -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: &lt;unique-per-write&gt;' \
+  -d '{"fingerprint":"&lt;payment-fingerprint&gt;",
+       "settlement_hash":"0x...",
+       "call_id":"&lt;uuid from receipt&gt;",
+       "ts":"2026-12-22T00:00:00Z",
+       "network":"eip155:8453",
+       "resource":"/your/endpoint",
+       "receipt":"&lt;base64 X-MANTECLAW-RECEIPT-style header value&gt;",
+       "payer":"0x..."}'</pre>
+</section>
+
+<section class="card">
+<h2>4. Read back</h2>
+<table>
+<tr><th>Endpoint</th><th>What it does</th></tr>
+<tr><td><code>GET /v1/tenants/{ns}/records?key=</code></td><td>Full record by fingerprint, call_id or settlement hash. Add <code>&amp;payer=</code> to require a payer match before the receipt is returned — use this for payer-bound retrieval so a call_id alone never releases a receipt.</td></tr>
+<tr><td><code>GET /v1/tenants/{ns}/used?fingerprint=</code></td><td>Replay check: has this payment already settled?</td></tr>
+<tr><td><code>POST /v1/tenants/{ns}/attempts</code></td><td>Note a first presentation <code>{fingerprint}</code> for exercised counts.</td></tr>
+<tr><td><code>GET /v1/tenants/{ns}/counts</code></td><td>Exercised / settled / receipts-issued per window (24h, 7d, 30d, all time).</td></tr>
+<tr><td><code>GET /v1/tenants/{ns}/status?call_id=</code></td><td>Minimal settlement status (no receipt, no payer).</td></tr>
+</table>
+<pre>curl 'https://manteclaw-x402-registry.fly.dev/v1/tenants/your-namespace/used?fingerprint=...' \
+  -H 'X-Tenant-Key: mcr_live_...'</pre>
+</section>
+
+<section class="card">
+<h2>5. Register your signing key &amp; verify your receipts</h2>
+<p>Your receipts are signed with <em>your</em> Ed25519 key, not ours. Register the public half once and anyone can verify your receipts against your namespace — no API key needed for the verdict, so your customers can check a receipt you issued them.</p>
+<pre>curl -X POST https://manteclaw-x402-registry.fly.dev/v1/tenants/your-namespace/keys \
+  -H 'X-Tenant-Key: mcr_live_...' -H 'Content-Type: application/json' \
+  -d '{"key_id":"your-key-1","public_key":"&lt;base64 raw 32-byte Ed25519 public key&gt;"}'
+# list (public):  GET    /public/tenants/your-namespace/keys
+# revoke:         DELETE /v1/tenants/your-namespace/keys?key_id=your-key-1  (tenant key)
+# up to 5 key_ids per namespace, for rotation; re-registering a key_id replaces it</pre>
+<pre>curl -X POST https://manteclaw-x402-registry.fly.dev/public/tenants/your-namespace/verify \
+  -H 'Content-Type: application/json' \
+  -d '{"receipt":"&lt;base64 receipt header value, or the receipt JSON object&gt;"}'
+# -&gt; {"valid":true,"namespace":"your-namespace","key_id":"your-key-1",
+#     "stored_in_registry":true, ...}</pre>
+<p class="mut">Canonical signed form: version-2 receipts sign the JSON in field order; earlier versions sign recursively key-sorted JSON; the <code>signature</code> field is excluded either way. A valid verdict proves the receipt was issued by your registered key and is unaltered, and (when <code>stored_in_registry</code> is true) that your namespace recorded that <code>call_id</code> — check <code>settlement_hash</code> on-chain for the payment itself. Manteclaw's own receipts verify in your browser on the <a href="/receipts/lookup">receipt lookup page</a>; hosted verdicts for those are paid <code>GET /receipts/verify</code> ($0.01) on any Manteclaw rail.</p>
+</section>
+
+<section class="card">
+<h2>6. Top up allowance (x402, pay per 1,000 records)</h2>
+<p class="mut">When your allowance runs out, writes return <code>402</code> with payment terms. Top up any time: POST the topup endpoint with your tenant key and no payment to get the 402 challenge, then retry with a <code>PAYMENT-SIGNATURE</code> header (x402 exact scheme, Base USDC, $1.00). Settlement credits <strong>+1,000 records</strong> exactly once — replaying the same payment is refused. Current allowance is in every <code>counts</code> response.</p>
+<pre>curl -X POST https://manteclaw-x402-registry.fly.dev/v1/tenants/your-namespace/topup \
+  -H 'X-Tenant-Key: mcr_live_...'
+# -> 402 {accepts:[{scheme:"exact",network:"eip155:8453",asset:USDC,amount:"1000000",payTo:...}]}
+# sign with any x402 client, retry with PAYMENT-SIGNATURE header</pre>
+</section>
+
+<section class="card">
+<h2>Weekly dataset drop (x402, Base)</h2>
+<p class="mut">Synthetic agent endpoint pricing/conversion benchmarks, 1,800 modeled rows per weekly drop (same schema, fresh documented seed; synthetic disclosed, not real endpoints or revenue). <strong>$4.00 USDC per drop</strong> or a <strong>$12.00 4-week pass</strong> (28 days from settlement, <strong>no auto-renewal</strong>), paid via x402 exact scheme on Base. Entitlement is a signed receipt plus a payer-bound settlement record in this registry. Delivery is a single-use 15-minute download URL for a ZIP (CSV+JSON+README watermarked with your call_id); max 5 completed downloads per payer per drop; re-downloads prove the payer wallet with a free <code>personal_sign</code> challenge. Free 25-row sample per drop.</p>
+<pre>curl https://manteclaw-x402-registry.fly.dev/datasets/weekly
+curl https://manteclaw-x402-registry.fly.dev/datasets/weekly/2026-W52
+# -&gt; 402 {accepts:[{scheme:"exact",network:"eip155:8453",asset:USDC,amount:"4000000",payTo:...}], offers:{pass_4w_usdc:"12.00",...}}
+# sign with any x402 client, retry with PAYMENT-SIGNATURE header
+curl https://manteclaw-x402-registry.fly.dev/datasets/weekly/2026-W52/sample -o sample.zip</pre>
+</section>
+
+<section class="card">
+<h2>7. Client snippets (Python / JavaScript)</h2>
+<p>Copy-paste clients, no dependencies (Python stdlib / JS <code>fetch</code>). Also on GitHub:
+<a href="https://github.com/manteclaw/x402-receipt-registry-client">github.com/manteclaw/x402-receipt-registry-client</a>
+with runnable examples. Keep your API key server-side.</p>
+<h3>Python</h3>
+<pre>&quot;&quot;&quot;Manteclaw Receipt Registry client — stdlib only. Docs: https://manteclaw-x402-registry.fly.dev/docs&quot;&quot;&quot;
+import json, urllib.request, urllib.parse, urllib.error
+BASE = &quot;https://manteclaw-x402-registry.fly.dev&quot;
+
+def _call(method, path, key=None, body=None, headers=None):
+    h = {&quot;Content-Type&quot;: &quot;application/json&quot;, **({&quot;X-Tenant-Key&quot;: key} if key else {}), **(headers or {})}
+    req = urllib.request.Request(BASE + path, method=method, headers=h,
+        data=json.dumps(body).encode() if body is not None else None)
+    try:
+        with urllib.request.urlopen(req) as r: return r.status, json.loads(r.read() or b&quot;{}&quot;)
+    except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b&quot;{}&quot;)
+
+class Registry:
+    def __init__(self, namespace, api_key): self.ns, self.key = namespace, api_key
+    @staticmethod
+    def signup(namespace):  # -&gt; (status, {..., &quot;api_key&quot;: shown once}); 100 free records
+        return _call(&quot;POST&quot;, &quot;/v1/signup&quot;, body={&quot;namespace&quot;: namespace})
+    def _t(self, method, sub, body=None, headers=None):
+        return _call(method, f&quot;/v1/tenants/{self.ns}{sub}&quot;, self.key, body, headers)
+    def record(self, idempotency_key=None, **rec):  # fingerprint, settlement_hash, call_id, ts, network, resource, receipt, payer
+        h = {&quot;Idempotency-Key&quot;: idempotency_key} if idempotency_key else None
+        return self._t(&quot;POST&quot;, &quot;/records&quot;, rec, h)
+    def siwe_nonce(self, address, purpose=&quot;bind&quot;):  # -&gt; {message, nonce}; sign message (EIP-191 personal_sign)
+        return _call(&quot;POST&quot;, &quot;/v1/siwe/nonce&quot;, body={&quot;namespace&quot;: self.ns, &quot;address&quot;: address, &quot;purpose&quot;: purpose})
+    def siwe_verify(self, address, message, signature):  # bind needs the tenant key (sent); signin -&gt; session, rotate -&gt; new key
+        return _call(&quot;POST&quot;, &quot;/v1/siwe/verify&quot;, self.key, {&quot;namespace&quot;: self.ns, &quot;address&quot;: address, &quot;message&quot;: message, &quot;signature&quot;: signature})
+    def get(self, key, payer=None):  # key = fingerprint | call_id | settlement_hash
+        q = urllib.parse.urlencode({&quot;key&quot;: key, **({&quot;payer&quot;: payer} if payer else {})})
+        return self._t(&quot;GET&quot;, f&quot;/records?{q}&quot;)
+    def used(self, fingerprint): return self._t(&quot;GET&quot;, f&quot;/used?fingerprint={urllib.parse.quote(fingerprint)}&quot;)
+    def attempt(self, fingerprint): return self._t(&quot;POST&quot;, &quot;/attempts&quot;, {&quot;fingerprint&quot;: fingerprint})
+    def counts(self): return self._t(&quot;GET&quot;, &quot;/counts&quot;)
+    def status(self, call_id): return self._t(&quot;GET&quot;, f&quot;/status?call_id={urllib.parse.quote(call_id)}&quot;)
+    def register_key(self, key_id, public_key_b64):  # raw 32-byte Ed25519 public key, base64
+        return self._t(&quot;POST&quot;, &quot;/keys&quot;, {&quot;key_id&quot;: key_id, &quot;public_key&quot;: public_key_b64})
+    def verify(self, receipt):  # public, no API key: receipt = base64 header value or JSON object
+        return _call(&quot;POST&quot;, f&quot;/public/tenants/{self.ns}/verify&quot;, body={&quot;receipt&quot;: receipt})
+    def topup(self, payment_signature=None):  # no arg -&gt; 402 challenge; retry signed -&gt; +1,000 records ($1 USDC, Base)
+        return self._t(&quot;POST&quot;, &quot;/topup&quot;, headers={&quot;PAYMENT-SIGNATURE&quot;: payment_signature} if payment_signature else None)</pre>
+<h3>JavaScript</h3>
+<pre>// Manteclaw Receipt Registry client — fetch only (Node 18+ / browsers; keep the key server-side).
+// Docs: https://manteclaw-x402-registry.fly.dev/docs
+const BASE = &quot;https://manteclaw-x402-registry.fly.dev&quot;;
+async function call(method, path, key, body, headers = {}) {
+  const r = await fetch(BASE + path, { method,
+    headers: { &quot;Content-Type&quot;: &quot;application/json&quot;, ...(key &amp;&amp; { &quot;X-Tenant-Key&quot;: key }), ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  return { status: r.status, body: await r.json().catch(() =&gt; ({})) };
+}
+export class Registry {
+  constructor(namespace, apiKey) { this.ns = namespace; this.key = apiKey; }
+  static signup(namespace) { return call(&quot;POST&quot;, &quot;/v1/signup&quot;, null, { namespace }); } // api_key shown once; 100 free
+  t(method, sub, body, headers) { return call(method, `/v1/tenants/${this.ns}${sub}`, this.key, body, headers); }
+  record(rec, idempotencyKey) { return this.t(&quot;POST&quot;, &quot;/records&quot;, rec,
+    idempotencyKey ? { &quot;Idempotency-Key&quot;: idempotencyKey } : {}); } // {fingerprint,settlement_hash,call_id,ts,network,resource,receipt,payer}
+  siweNonce(address, purpose = &quot;bind&quot;) { return call(&quot;POST&quot;, &quot;/v1/siwe/nonce&quot;, null,
+    { namespace: this.ns, address, purpose }); } // sign returned message (EIP-191 personal_sign)
+  siweVerify(address, message, signature) { return call(&quot;POST&quot;, &quot;/v1/siwe/verify&quot;, this.key,
+    { namespace: this.ns, address, message, signature }); } // bind unlocks free 100; signin -&gt; session; rotate -&gt; new key
+  get(key, payer) { const q = new URLSearchParams({ key, ...(payer &amp;&amp; { payer }) }); return this.t(&quot;GET&quot;, `/records?${q}`); }
+  used(fingerprint) { return this.t(&quot;GET&quot;, `/used?fingerprint=${encodeURIComponent(fingerprint)}`); }
+  attempt(fingerprint) { return this.t(&quot;POST&quot;, &quot;/attempts&quot;, { fingerprint }); }
+  counts() { return this.t(&quot;GET&quot;, &quot;/counts&quot;); }
+  status(callId) { return this.t(&quot;GET&quot;, `/status?call_id=${encodeURIComponent(callId)}`); }
+  registerKey(keyId, publicKeyB64) { return this.t(&quot;POST&quot;, &quot;/keys&quot;, { key_id: keyId, public_key: publicKeyB64 }); }
+  verify(receipt) { return call(&quot;POST&quot;, `/public/tenants/${this.ns}/verify`, null, { receipt }); } // public, no key
+  topup(paymentSignature) { return this.t(&quot;POST&quot;, &quot;/topup&quot;, undefined,
+    paymentSignature ? { &quot;PAYMENT-SIGNATURE&quot;: paymentSignature } : {}); } // no arg -&gt; 402; signed -&gt; +1,000 ($1 USDC Base)
+}</pre>
+</section>
+
+<section class="card">
+<h2>8. Seller badge — “receipts verified by Manteclaw registry”</h2>
+<p>Show buyers your receipts are verifiable. Paste this on your site or catalog (replace <code>your-namespace</code>):</p>
+<pre>&lt;a href="https://manteclaw-x402-registry.fly.dev/verify/your-namespace"&gt;
+  &lt;img src="https://manteclaw-x402-registry.fly.dev/badge/your-namespace.svg"
+       alt="Receipts verified by Manteclaw registry — your-namespace"&gt;
+&lt;/a&gt;</pre>
+<p class="mut">Markdown: <code>[![Receipts verified by Manteclaw registry](https://manteclaw-x402-registry.fly.dev/badge/your-namespace.svg)](https://manteclaw-x402-registry.fly.dev/verify/your-namespace)</code></p>
+<p class="mut"><strong>How it works:</strong> the badge is a dynamic SVG served live from this registry, bound to your namespace — it renders your real stored-record count from the registry database (5-minute cache), or “not found” / “disabled” if the namespace does not exist or is disabled. Clicking it lands on <code>/verify/your-namespace</code> here, which shows the same namespace live (records stored, registered receipt keys, wallet-bound) and lets anyone paste one of your receipts for a verdict against your registered Ed25519 key (<code>POST /public/tenants/your-namespace/verify</code>). A static generic fallback exists at <code>/badge.svg</code> for surfaces that cannot hotlink a dynamic image — it proves nothing by itself.</p>
+<p class="mut"><strong>Abuse, honestly:</strong> anyone can paste or copy a badge image, so a copied/static badge proves nothing. The proof is that the <code>&lt;img&gt;</code> loads from <code>manteclaw-x402-registry.fly.dev/badge/{namespace}.svg</code> and the click lands on this domain naming the namespace the seller claims — copying another seller's badge points at <em>their</em> namespace, which the verify page names in plain text. Record count is records you wrote through; it does not by itself prove each settled on-chain — that chain is receipt signature + <code>stored_in_registry</code> + <code>settlement_hash</code> on-chain. Register your signing key (section 5) or the verify page will say receipts cannot be publicly verified yet.</p>
+<p class="mut">Also public: the <a href="/payers">x402 payer leaderboard</a> for the Manteclaw service itself — prober excluded and labelled, identified buyers stated honestly.</p>
+</section>
+
+<section class="card">
+<h2>Beta limits &amp; abuse controls</h2>
+<ul>
+<li>Free beta: <strong>100 records</strong> per bound wallet (one namespace; unlocks on SIWE wallet bind — unbound namespaces start at 0, extra namespaces on a claimed wallet start at 0 free), then <strong>$1.00 USDC per 1,000 records</strong> via x402 top-up (below).</li>
+<li>Rate limits (sliding window; every limited response is <code>429</code> with <code>Retry-After</code> seconds + <code>X-RateLimit-Limit/Remaining/Reset</code> headers, and successful tenant/public responses carry the same <code>X-RateLimit-*</code> headers so agents can pace themselves): tenant reads 120/min per namespace, tenant writes 60/min per namespace, top-up 60/min per namespace (separate bucket — a 402 challenge + signed retry never eats your write budget), public routes 120/min per IP, SIWE nonce/verify 60/hour per IP, signups 3/day per IP. Back off for <code>Retry-After</code> and retry; writes are idempotent (above), so retrying is safe.</li>
+<li>Payload caps: 64 KB per request, receipt field 16 KB.</li>
+<li>Keys are hashed at rest (SHA-256) and shown once. Treat yours like a password; never put it in client-side code.</li>
+<li>Namespaces that abuse the service (spam records, probing other tenants) get disabled.</li>
+<li>No uptime guarantee in beta. Keep your local registry as the fast path and treat this as the shared store, exactly as our rails do: if the registry is unreachable, fall back locally — on-chain single-use payments still refuse a second settlement.</li>
+</ul>
+<p class="mut">Questions: manteclaw@proton.me</p>
+</section>
+</main>
+<script>
+"use strict";
+document.getElementById("signupBtn").onclick=async()=>{
+  const out=document.getElementById("signupOut");
+  const ns=document.getElementById("ns").value.trim();
+  if(!ns){out.textContent="Enter a namespace.";return;}
+  out.textContent="Creating…";
+  try{
+    const r=await fetch("/v1/signup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({namespace:ns})});
+    const d=await r.json();
+    if(!r.ok){out.innerHTML='<span class="err">'+(d.error||r.status)+"</span>";return;}
+    out.innerHTML='<span class="ok">Namespace created.</span>\nnamespace: '+d.namespace
+      +"\napi_key (shown once, save it now): "+d.api_key
+      +"\npricing: "+d.pricing+"\nfree: "+d.free_unlock
+      +"\n\nNext: bind a wallet on /signup (Step 3) to unlock the free 100, then POST /v1/tenants/"+d.namespace+"/records with header X-Tenant-Key.";
+  }catch(e){out.textContent="Error: "+e.message;}
+};
+</script>
+</body>
+</html>
+"""
+
+
+# --- SIWE verification (stdlib only): pure-Python Keccak-256 +
+# secp256k1 public-key recovery for EIP-191 personal_sign. ---
+_KECCAK_RC = [0x0000000000000001,0x0000000000008082,0x800000000000808A,
+0x8000000080008000,0x000000000000808B,0x0000000080000001,0x8000000080008081,
+0x8000000000008009,0x000000000000008A,0x0000000000000088,0x0000000080008009,
+0x000000008000000A,0x000000008000808B,0x800000000000008B,0x8000000000008089,
+0x8000000000008003,0x8000000000008002,0x8000000000000080,0x000000000000800A,
+0x800000008000000A,0x8000000080008081,0x8000000000008080,0x0000000080000001,
+0x8000000080008008]
+_KECCAK_R = [[0,36,3,41,18],[1,44,10,45,2],[62,6,43,15,61],
+[28,55,25,21,56],[27,20,39,8,14]]
+_MASK64 = (1 << 64) - 1
+
+
+def _rol(x, n):
+    return ((x << n) | (x >> (64 - n))) & _MASK64 if n else x
+
+
+def keccak256(data):
+    rate = 136
+    padded = bytearray(data)
+    padded.append(0x01)
+    while len(padded) % rate != rate - 1:
+        padded.append(0)
+    padded.append(0x80)
+    st = [[0]*5 for _ in range(5)]
+    for off in range(0, len(padded), rate):
+        blk = padded[off:off+rate]
+        for i in range(rate // 8):
+            st[i % 5][i // 5] ^= int.from_bytes(
+                blk[i*8:(i+1)*8], "little")
+        for rnd in range(24):
+            c = [st[x][0]^st[x][1]^st[x][2]^st[x][3]^st[x][4]
+                 for x in range(5)]
+            d = [c[(x-1) % 5] ^ _rol(c[(x+1) % 5], 1)
+                 for x in range(5)]
+            for x in range(5):
+                for y in range(5):
+                    st[x][y] ^= d[x]
+            b = [[0]*5 for _ in range(5)]
+            for x in range(5):
+                for y in range(5):
+                    b[y][(2*x+3*y) % 5] = _rol(st[x][y],
+                                               _KECCAK_R[x][y])
+            for x in range(5):
+                for y in range(5):
+                    st[x][y] = (b[x][y] ^ ((~b[(x+1) % 5][y])
+                                & b[(x+2) % 5][y])) & _MASK64
+            st[0][0] ^= _KECCAK_RC[rnd]
+    out = b""
+    for i in range(4):
+        out += st[i % 5][i // 5].to_bytes(8, "little")
+    return out[:32]
+
+
+_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+      0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _pt_add(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a[0] == b[0] and (a[1] + b[1]) % _P == 0:
+        return None
+    if a == b:
+        m = 3 * a[0] * a[0] * pow(2 * a[1], -1, _P) % _P
+    else:
+        m = (b[1] - a[1]) * pow(b[0] - a[0], -1, _P) % _P
+    x = (m * m - a[0] - b[0]) % _P
+    return (x, (m * (a[0] - x) - a[1]) % _P)
+
+
+def _pt_mul(k, pt):
+    r = None
+    while k:
+        if k & 1:
+            r = _pt_add(r, pt)
+        pt = _pt_add(pt, pt)
+        k >>= 1
+    return r
+
+
+def recover_address(message, signature_hex):
+    """EIP-191 personal_sign recovery; None on any defect."""
+    try:
+        sig = bytes.fromhex(str(signature_hex).removeprefix("0x"))
+        if len(sig) != 65:
+            return None
+        r = int.from_bytes(sig[:32], "big")
+        s_ = int.from_bytes(sig[32:64], "big")
+        v = sig[64]
+        if v in (0, 1):
+            v += 27
+        if v not in (27, 28) or not (0 < r < _N) \
+                or not (0 < s_ < _N):
+            return None
+        mb = message.encode()
+        digest = keccak256(
+            b"\x19Ethereum Signed Message:\n"
+            + str(len(mb)).encode() + mb)
+        z = int.from_bytes(digest, "big")
+        alpha = (pow(r, 3, _P) + 7) % _P
+        beta = pow(alpha, (_P + 1) // 4, _P)
+        if beta * beta % _P != alpha:
+            return None
+        y = beta if (beta & 1) == (v - 27) else _P - beta
+        q = _pt_mul(pow(r, -1, _N),
+                    _pt_add(_pt_mul(s_, (r, y)),
+                            _pt_mul(_N - (z % _N), _G)))
+        if q is None:
+            return None
+        pub = q[0].to_bytes(32, "big") + q[1].to_bytes(32, "big")
+        return "0x" + keccak256(pub)[-20:].hex()
+    except Exception:
+        return None
+
+
+SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
+SERVICE_VERSION = "2026-12-23.6"
+STARTED_EPOCH = time.time()
+
+
+def siwe_message(namespace, address, purpose, nonce, issued,
+                 expires):
+    stmt = {
+        "bind": "Bind this wallet to registry namespace "
+                f"'{namespace}' for sign-in and API-key recovery.",
+        "signin": "Sign in to registry namespace "
+                  f"'{namespace}'.",
+        "rotate": "Rotate the API key for registry namespace "
+                  f"'{namespace}'. The old key stops working.",
+    }[purpose]
+    return (
+        f"{SIWE_DOMAIN} wants you to sign in with your "
+        f"Ethereum account:\n{address}\n\n{stmt}\n\n"
+        f"URI: https://{SIWE_DOMAIN}/signup\n"
+        f"Version: 1\nChain ID: 8453\nNonce: {nonce}\n"
+        f"Issued At: {issued}\nExpiration Time: {expires}")
+
+SIGNUP_PAGE = '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>Manteclaw Receipt Registry — Interactive Signup</title>\n<meta name="description" content="Interactive signup for the hosted Manteclaw x402 receipt registry: namespace, API key, wallet sign-in, test records, allowance and x402 top-up.">\n<style>\n:root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--line:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#3fb950;--bad:#f85149;--link:#58a6ff;--warn:#d29922}\n*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}\nmain{max-width:880px;margin:0 auto;padding:32px 18px 64px}h1{font-size:28px;margin:0 0 6px}h2{font-size:19px;margin:0 0 10px}\n.sub{color:var(--mut);margin:0 0 24px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;margin:0 0 18px}\ninput,textarea{width:100%;background:#0d1117;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:10px;font:14px ui-monospace,Menlo,Consolas,monospace;margin:4px 0}\ntextarea{min-height:74px}button{background:var(--acc);color:#04150a;border:0;border-radius:8px;padding:10px 16px;font-weight:600;cursor:pointer;margin:8px 8px 0 0}\nbutton.secondary{background:#21262d;color:var(--tx);border:1px solid var(--line)}\na{color:var(--link)}code{font:13px ui-monospace,Menlo,Consolas,monospace;background:#0d1117;padding:1px 5px;border-radius:4px;word-break:break-all}\n.out{margin-top:12px;white-space:pre-wrap;word-break:break-word;font:13px ui-monospace,Menlo,Consolas,monospace}\n.ok{color:var(--acc);font-weight:700}.err{color:var(--bad);font-weight:700}.warn{color:var(--warn);font-weight:700}.mut{color:var(--mut);font-size:14px}\n.meter{height:14px;background:#0d1117;border:1px solid var(--line);border-radius:7px;overflow:hidden;margin:8px 0}.meter>div{height:100%;background:var(--acc);width:0%}\n.step{display:inline-block;background:#21262d;border:1px solid var(--line);border-radius:999px;padding:1px 10px;font-size:13px;color:var(--mut);margin-bottom:8px}\n</style></head><body><main>\n<h1>Receipt Registry — Interactive Signup</h1>\n<p class="sub">Hosted settlement registry for x402 services, by Manteclaw (1,100+ endpoints across Base, Solana, XRPL, Cardano and Polygon). Everything here runs against the live registry. Your API key stays in this browser tab — sent only as the <code>X-Tenant-Key</code> header to this domain, never in a URL; only its SHA-256 hash is stored server-side. <a href="/docs">API docs</a> · <a href="/receipts/lookup">Receipt lookup</a> · <a href="/demo">See the demo tenant first</a></p>\n\n<section class="card"><span class="step">Signup → first write</span>\n<h2>Checklist: namespace to verified test record</h2>\n<ol class="mut" style="margin:0;padding-left:20px">\n<li id="ck1" data-label="Create your namespace + save the API key (Step 1)">☐ Create your namespace + save the API key (Step 1 below) — free, no email, no card.</li>\n<li id="ck2" data-label="Bind a wallet to unlock 100 free records (Step 3)">☐ Bind a wallet (Step 3) — unlocks <strong>100 free records</strong> (one free claim per wallet).</li>\n<li id="ck3" data-label="Write a test record (Step 2 console)">☐ Write a test record (Step 2 console) — uses 1 of your free records.</li>\n<li id="ck4" data-label="Verify: read it back + replay check (Step 2)">☐ Verify: read it back + replay check (Step 2) — then wire your service via the <a href="/docs">API docs</a>.</li>\n</ol>\n<p class="warn" id="ckNext">Next: Create your namespace + save the API key (Step 1). Order matters: bind the wallet before the test write — an unbound namespace has 0 allowance, so a test write before Step 3 is refused.</p>\n<p class="mut">Not sure yet? <a href="/demo">Open the demo tenant</a> — example records and a verifiable example receipt, no signup needed.</p></section>\n\n<section class="card"><span class="step">Step 1 · Namespace + API key</span>\n<h2>Create your namespace</h2>\n<p class="mut">3–32 chars, lowercase letters, digits, hyphens. Availability checks as you type. <strong>Pricing:</strong> <strong>100 records free</strong> once you bind a wallet (Step 3; one free claim per wallet — extra namespaces on a wallet that already claimed start at 0 free), then <strong>$1.00 USDC per 1,000 records</strong> via x402 top-up (Step 4). Creating a namespace is free; unbound namespaces start with 0 records until wallet bind or top-up.</p>\n<input id="ns" placeholder="your-namespace" autocomplete="off" spellcheck="false">\n<div class="out" id="availOut"></div>\n<button id="signupBtn">Create namespace + API key</button>\n<div class="out" id="signupOut"></div>\n<div id="keyBox" style="display:none">\n<p class="warn">API key — shown once. Save it now; only its hash is stored.</p>\n<input id="apiKey" readonly>\n<button id="copyKey" class="secondary">Copy key</button>\n<button id="downloadKey" class="secondary">Download .txt</button></div></section>\n\n<section class="card"><span class="step">Step 2 · Console</span>\n<h2>Allowance, test write, read, replay check</h2>\n<p class="mut">Already have a namespace? Paste it and your key here. The key lives only in this tab\'s memory.</p>\n<input id="cNs" placeholder="namespace" autocomplete="off" spellcheck="false">\n<input id="cKey" type="password" placeholder="mcr_live_… (API key)" autocomplete="off">\n<button id="countsBtn">Load allowance + counts</button>\n<div class="meter"><div id="meterFill"></div></div>\n<div class="out" id="countsOut"></div>\n<button id="testWriteBtn" class="secondary">Write test record</button>\n<button id="testReadBtn" class="secondary">Read it back</button>\n<button id="testUsedBtn" class="secondary">Replay check (used?)</button>\n<div class="out" id="testOut"></div></section>\n\n<section class="card"><span class="step">Step 3 · Wallet sign-in (SIWE)</span>\n<h2>Bind a wallet — sign in, recover, rotate</h2>\n<p class="mut">Bind an Ethereum wallet to your namespace (needs your API key above, once) — <strong>binding unlocks your 100 free records</strong> (one free claim per wallet; if this wallet already claimed free on another namespace, this namespace stays at 0 free and runs on top-ups). After that, Sign-In-With-Ethereum (EIP-4361, domain-bound, single-use nonce, 10-minute expiry) lets that wallet view allowance/counts, top up, and <strong>rotate/recover the API key</strong> if you lose it — recovery is only via the bound wallet. Signing is free; no transaction, no gas.</p>\n<button id="connectBtn">Connect wallet</button><span class="out" id="walletOut"></span><br>\n<button id="bindBtn" class="secondary">Bind wallet to namespace</button>\n<button id="signinBtn" class="secondary">Sign in with wallet</button>\n<button id="rotateBtn" class="secondary">Rotate / recover API key</button>\n<div class="out" id="siweOut"></div></section>\n\n<section class="card"><span class="step">Step 4 · Top up</span>\n<h2>+$1.00 USDC → +1,000 records (x402, Base)</h2>\n<p class="mut">Pay from the connected browser wallet: sign an EIP-3009 <code>TransferWithAuthorization</code> for exactly <strong>1.00 USDC on Base</strong> to <code>0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175</code> (Manteclaw main wallet). The facilitator settles it — you pay no gas. Allowance credits +1,000 exactly once; replay is refused. Auth: API key above, or wallet sign-in (Step 3).</p>\n<button id="challengeBtn" class="secondary">1. Get payment terms (402)</button>\n<button id="payBtn">2. Sign + pay $1.00 USDC</button>\n<div class="out" id="payOut"></div>\n<p class="mut">No browser wallet? Any x402 client works: <code>POST /v1/tenants/{ns}/topup</code> with <code>X-Tenant-Key</code> returns the 402 terms; retry with <code>PAYMENT-SIGNATURE</code> — or paste one here:</p>\n<textarea id="pasteSig" placeholder="Paste PAYMENT-SIGNATURE header value (base64)"></textarea>\n<button id="pastePayBtn" class="secondary">Submit pasted payment</button></section>\n\n<section class="card"><h2>Limits &amp; safety</h2>\n<ul class="mut">\n<li>Free beta: 100 records per bound wallet (one namespace, unlocked on wallet bind; unbound = 0 free, extra namespaces on a claimed wallet = 0 free); top-ups $1.00 USDC per 1,000 records, credited exactly once per settlement.</li>\n<li>60 writes/min, 120 reads/min per namespace; signups limited per IP.</li>\n<li>Keys hashed at rest (SHA-256), shown once. Wallet sessions expire in 1 hour; SIWE nonces are single-use.</li>\n<li>Never put your API key in client-side code or a URL. This page keeps it in tab memory only.</li>\n<li>No uptime guarantee in beta — keep your local registry as the fast path, as our rails do.</li></ul>\n<p class="mut">Questions: manteclaw@proton.me</p></section>\n</main>\n<script>\n"use strict";\nconst $=id=>document.getElementById(id);\nconst esc=s=>String(s).replace(/</g,"&lt;");\nconst suggHtml=d=>(d&&d.suggestions&&d.suggestions.length)?" — try: "+d.suggestions.map(x=>\'<button type="button" class="secondary sugg" data-ns=\"\'+esc(x)+\'\">\'+esc(x)+"</button>").join(" "):"";\nconst bindSugg=el=>el.querySelectorAll(".sugg").forEach(b=>b.onclick=()=>{$("ns").value=b.dataset.ns;$("ns").dispatchEvent(new Event("input"));});\nlet sessionToken=null,walletAddr=null,lastChallenge=null,lastTest=null;\nconst nsVal=()=>($("cNs").value.trim()||$("ns").value.trim());\nconst keyVal=()=>($("cKey").value.trim()||$("apiKey").value.trim());\nfunction authHeaders(){const h={"Content-Type":"application/json"};const k=keyVal();if(k)h["X-Tenant-Key"]=k;else if(sessionToken)h["X-Tenant-Session"]=sessionToken;return h;}\nasync function jfetch(url,opts){const r=await fetch(url,opts);let d=null;try{d=await r.json();}catch(e){}return{r,d};}\nconst ckDone={};function markCheck(n){ckDone[n]=true;const el=$("ck"+n);if(el){el.innerHTML="✓ "+el.dataset.label;el.className="ok";}const nxt=[1,2,3,4].find(i=>!ckDone[i]);const nx=$("ckNext");if(nx)nx.textContent=nxt?("Next: "+$("ck"+nxt).dataset.label+(nxt===2?" — bind before the test write; unbound namespaces have 0 allowance.":"")):"All four done — your namespace is live. Wire your service via the API docs; top up in Step 4 when you need more than the free 100.";}\nlet availTimer=null;\n$("ns").addEventListener("input",()=>{clearTimeout(availTimer);const ns=$("ns").value.trim();const out=$("availOut");\n if(!ns){out.textContent="";return;}\n availTimer=setTimeout(async()=>{try{const{r,d}=await jfetch("/v1/namespaces/"+encodeURIComponent(ns)+"/availability");\n  out.innerHTML=d&&d.available?\'<span class="ok">Available</span>\':\'<span class="err">Not available</span> \'+esc((d&&d.reason)||r.status)+suggHtml(d);bindSugg(out);\n }catch(e){out.textContent="Check failed: "+e.message;}},350);});\n$("signupBtn").onclick=async()=>{const out=$("signupOut");const ns=$("ns").value.trim();\n if(!ns){out.textContent="Enter a namespace.";return;}out.textContent="Creating…";\n try{const{r,d}=await jfetch("/v1/signup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({namespace:ns})});\n  if(!r.ok){out.innerHTML=\'<span class="err">\'+esc((d&&d.error)||r.status)+"</span>"+suggHtml(d);bindSugg(out);return;}\n  $("apiKey").value=d.api_key;$("keyBox").style.display="block";$("cNs").value=d.namespace;$("cKey").value=d.api_key;\n  out.innerHTML=\'<span class="ok">Namespace created:</span> \'+esc(d.namespace)+"\\nPricing: "+esc(d.pricing)+"\\n"+esc(d.free_unlock)+"\\nConsole below is pre-filled — bind a wallet in Step 3 to unlock the free 100.";markCheck(1);loadCounts();\n }catch(e){out.textContent="Error: "+e.message;}};\n$("copyKey").onclick=async()=>{try{await navigator.clipboard.writeText($("apiKey").value);$("copyKey").textContent="Copied ✓";}catch(e){$("apiKey").select();document.execCommand("copy");}};\n$("downloadKey").onclick=()=>{const blob=new Blob(["namespace: "+nsVal()+"\\napi_key: "+$("apiKey").value+"\\nregistry: https://manteclaw-x402-registry.fly.dev\\n"],{type:"text/plain"});\n const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="manteclaw-registry-"+nsVal()+".txt";a.click();URL.revokeObjectURL(a.href);};\nasync function loadCounts(){const out=$("countsOut");const ns=nsVal();\n if(!ns){out.textContent="Enter a namespace first.";return;}out.textContent="Loading…";\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(ns)+"/counts",{headers:authHeaders()});\n  if(!r.ok){out.innerHTML=\'<span class="err">\'+esc((d&&d.error)||r.status)+"</span> — check namespace/key, or sign in with wallet (Step 3).";return;}\n  const a=d.allowance,pct=a.allowance_records?Math.min(100,100*a.records_used/a.allowance_records):0;\n  $("meterFill").style.width=pct+"%";markCheck(1);if(a.free_beta_records>0)markCheck(2);\n  out.textContent="allowance: "+a.records_used+" used / "+a.allowance_records+" total ("+a.records_remaining+" remaining; free "+a.free_beta_records+" + paid "+a.paid_records+")"\n   +"\\nsettled all-time: "+d.windows.all_time.settled+" · 24h: "+d.windows.last_24h.settled+" · exercised all-time: "+d.windows.all_time.exercised;\n }catch(e){out.textContent="Error: "+e.message;}}\n$("countsBtn").onclick=loadCounts;\nfunction needKey(out){if(!keyVal()){out.innerHTML=\'<span class="err">API key required for record write/read</span> — wallet sessions cover counts/top-up/rotate only.\';return true;}return false;}\n$("testWriteBtn").onclick=async()=>{const out=$("testOut");if(needKey(out))return;\n const fp="test-"+crypto.randomUUID(),cid=crypto.randomUUID();lastTest={fingerprint:fp,call_id:cid};\n out.textContent="Writing test record…";\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/records",{method:"POST",headers:authHeaders(),\n  body:JSON.stringify({fingerprint:fp,call_id:cid,settlement_hash:"0x"+"00".repeat(32),ts:new Date().toISOString().replace(/\\.\\d+Z$/,"Z"),network:"eip155:8453",resource:"/signup/test",payer:walletAddr||"0x0000000000000000000000000000000000000000",receipt:""})});\n  out.textContent="POST records -> HTTP "+r.status+" "+JSON.stringify(d)+"\\nfingerprint: "+fp+"\\ncall_id: "+cid;if(r.ok){markCheck(3);loadCounts();}\n }catch(e){out.textContent="Error: "+e.message;}};\n$("testReadBtn").onclick=async()=>{const out=$("testOut");if(needKey(out))return;\n if(!lastTest){out.textContent="Write a test record first.";return;}\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/records?key="+encodeURIComponent(lastTest.call_id),{headers:authHeaders()});\n  out.textContent="GET records?key=call_id -> HTTP "+r.status+"\\n"+JSON.stringify(d,null,2);if(r.ok)markCheck(4);\n }catch(e){out.textContent="Error: "+e.message;}};\n$("testUsedBtn").onclick=async()=>{const out=$("testOut");if(needKey(out))return;\n if(!lastTest){out.textContent="Write a test record first.";return;}\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/used?fingerprint="+encodeURIComponent(lastTest.fingerprint),{headers:authHeaders()});\n  out.textContent="GET used -> HTTP "+r.status+" "+JSON.stringify(d)+"  (true = replay would be refused)";if(r.ok)markCheck(4);\n }catch(e){out.textContent="Error: "+e.message;}};\nasync function connectWallet(){\n if(!window.ethereum)throw new Error("No browser wallet found (window.ethereum). Install MetaMask/Rabby, or use the API/paste fallbacks.");\n const accts=await window.ethereum.request({method:"eth_requestAccounts"});walletAddr=accts[0];\n try{await window.ethereum.request({method:"wallet_switchEthereumChain",params:[{chainId:"0x2105"}]});}catch(e){}\n $("walletOut").textContent=" "+walletAddr;return walletAddr;}\n$("connectBtn").onclick=async()=>{try{await connectWallet();}catch(e){$("siweOut").innerHTML=\'<span class="err">\'+esc(e.message)+"</span>";}};\nasync function siwe(purpose){const out=$("siweOut");const ns=nsVal();\n if(!ns){out.textContent="Enter your namespace first (Step 1/2).";return;}out.textContent="Requesting nonce…";\n try{const addr=walletAddr||await connectWallet();\n  const{r,d}=await jfetch("/v1/siwe/nonce",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({namespace:ns,address:addr,purpose:purpose})});\n  if(!r.ok)throw new Error((d&&d.error)||("HTTP "+r.status));\n  out.textContent="Sign the message in your wallet…\\n\\n"+d.message;\n  const sig=await window.ethereum.request({method:"personal_sign",params:[d.message,addr]});\n  const headers={"Content-Type":"application/json"};const k=keyVal();if(k)headers["X-Tenant-Key"]=k;\n  const v=await jfetch("/v1/siwe/verify",{method:"POST",headers:headers,body:JSON.stringify({namespace:ns,address:addr,message:d.message,signature:sig})});\n  if(!v.r.ok)throw new Error((v.d&&v.d.error)||("HTTP "+v.r.status));\n  if(purpose==="bind"){out.innerHTML=\'<span class="ok">Wallet bound</span> to \'+esc(ns)+": "+esc(addr)+"\\n"+esc(v.d.note||"")+"\\nYou can now sign in / recover with this wallet alone.";markCheck(1);markCheck(2);loadCounts();}\n  if(purpose==="signin"){sessionToken=v.d.session_token;out.innerHTML=\'<span class="ok">Signed in</span> as \'+esc(addr)+" (session 1h). Loading allowance…";loadCounts();}\n  if(purpose==="rotate"){$("apiKey").value=v.d.api_key;$("keyBox").style.display="block";$("cKey").value=v.d.api_key;sessionToken=null;\n   out.innerHTML=\'<span class="ok">API key rotated.</span> New key shown in Step 1 box (once); the old key is invalidated.\';}\n }catch(e){out.innerHTML=\'<span class="err">\'+esc(e.message||e)+"</span>";}}\n$("bindBtn").onclick=()=>siwe("bind");$("signinBtn").onclick=()=>siwe("signin");$("rotateBtn").onclick=()=>siwe("rotate");\nasync function getChallenge(){const ns=nsVal();if(!ns)throw new Error("Enter your namespace first.");\n const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(ns)+"/topup",{method:"POST",headers:authHeaders(),body:"{}"});\n if(r.status!==402)throw new Error("Expected 402, got HTTP "+r.status+": "+JSON.stringify(d));\n lastChallenge=d;return d;}\n$("challengeBtn").onclick=async()=>{const out=$("payOut");out.textContent="Fetching terms…";\n try{const d=await getChallenge();const a=d.accepts[0];\n  out.textContent="402 terms: "+(Number(a.amount)/1e6).toFixed(2)+" USDC on Base ("+a.network+")\\nasset: "+a.asset+"\\npayTo: "+a.payTo+"\\nallowance now: "+JSON.stringify(d.allowance);\n }catch(e){out.innerHTML=\'<span class="err">\'+esc(e.message)+"</span>";}};\nasync function submitPayment(sigHeader){const out=$("payOut");\n const h=authHeaders();h["PAYMENT-SIGNATURE"]=sigHeader;\n const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/topup",{method:"POST",headers:h,body:"{}"});\n if(!r.ok){out.innerHTML=\'<span class="err">HTTP \'+r.status+": "+esc(JSON.stringify(d))+"</span>";return;}\n out.innerHTML=\'<span class="ok">Topped up +\'+d.records_credited+\' records.</span>\\nsettlement: \'+esc(d.settlement_hash)+"\\nallowance: "+esc(JSON.stringify(d.allowance));loadCounts();}\n$("payBtn").onclick=async()=>{const out=$("payOut");\n try{const addr=walletAddr||await connectWallet();\n  const d=lastChallenge||await getChallenge();const a=d.accepts[0];\n  const now=Math.floor(Date.now()/1000);\n  const nonce="0x"+Array.from(crypto.getRandomValues(new Uint8Array(32))).map(b=>b.toString(16).padStart(2,"0")).join("");\n  const auth={from:addr,to:a.payTo,value:String(a.amount),validAfter:String(now-60),validBefore:String(now+300),nonce:nonce};\n  const typed={types:{EIP712Domain:[{name:"name",type:"string"},{name:"version",type:"string"},{name:"chainId",type:"uint256"},{name:"verifyingContract",type:"address"}],\n   TransferWithAuthorization:[{name:"from",type:"address"},{name:"to",type:"address"},{name:"value",type:"uint256"},{name:"validAfter",type:"uint256"},{name:"validBefore",type:"uint256"},{name:"nonce",type:"bytes32"}]},\n   primaryType:"TransferWithAuthorization",\n   domain:{name:(a.extra&&a.extra.name)||"USD Coin",version:(a.extra&&a.extra.version)||"2",chainId:8453,verifyingContract:a.asset},message:auth};\n  out.textContent="Sign the $1.00 USDC authorization in your wallet (no gas — facilitator settles)…";\n  const sig=await window.ethereum.request({method:"eth_signTypedData_v4",params:[addr,JSON.stringify(typed)]});\n  const payload={x402Version:2,accepted:a,payload:{signature:sig,authorization:auth}};\n  out.textContent="Submitting payment for settlement…";await submitPayment(btoa(JSON.stringify(payload)));\n }catch(e){out.innerHTML=\'<span class="err">\'+esc(e.message||e)+"</span>";}};\n$("pastePayBtn").onclick=async()=>{const v=$("pasteSig").value.trim();\n if(!v){$("payOut").textContent="Paste a PAYMENT-SIGNATURE value first.";return;}\n try{await submitPayment(v);}catch(e){$("payOut").innerHTML=\'<span class="err">\'+esc(e.message)+"</span>";}};\n</script></body></html>\n'
+
+
+TOPUP_PAY_TO = os.environ.get(
+    "TOPUP_PAY_TO",
+    "0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175")
+TOPUP_FACILITATOR = os.environ.get(
+    "TOPUP_FACILITATOR_URL",
+    "https://facilitator.payai.network").rstrip("/")
+
+
+def topup_requirements(namespace):
+    return {
+        "scheme": "exact", "network": "eip155:8453",
+        "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "amount": Store.TOPUP_PRICE_ATOMIC,
+        "payTo": TOPUP_PAY_TO, "maxTimeoutSeconds": 300,
+        "extra": {"name": "USD Coin", "version": "2"},
+    }
+
+
+def facilitator_call(path, payload, requirements):
+    body = json.dumps({
+        "x402Version": payload.get("x402Version", 2),
+        "paymentPayload": payload,
+        "paymentRequirements": requirements,
+    }).encode()
+    req = Request(TOPUP_FACILITATOR + path, data=body,
+                  headers={"Content-Type": "application/json"},
+                  method="POST")
+    try:
+        with urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode())
+    except HTTPError as e:
+        try:
+            return json.loads(e.read().decode())
+        except Exception:
+            return {"success": False, "isValid": False,
+                    "errorReason": f"facilitator_http_{e.code}"}
+    except (URLError, TimeoutError, OSError) as e:
+        return {"success": False, "isValid": False,
+                "errorReason": f"facilitator_unreachable: {e}"}
+
+
+
+# --- Weekly dataset subscription (Dec 23, 2026; Alex approved
+# $4.00/drop, $12.00 4-week pass, no auto-renewal) ---
+# Entitlement = Ed25519-signed receipt + settlement record in
+# this registry's records table (resource
+# /datasets/weekly/drop/<week> or /datasets/weekly/pass-4w,
+# payer-bound) -- NOT tenant allowance, NOT per-buyer
+# namespaces. Payment is x402 exact-scheme Base USDC through
+# the same facilitator as tenant top-ups, payTo the main
+# wallet. Delivery: single-use 15-minute download token ->
+# ZIP (CSV+JSON+README watermarked with the buyer's call_id);
+# max 5 completed downloads per payer per drop; 25-row sample
+# free. Re-downloads require a fresh EIP-191 personal_sign
+# challenge from the payer wallet (call_id alone never
+# releases a download). Drops are embedded gzip+base64 so the
+# single-file deploy carries the data; each weekly drop is a
+# redeploy of this file with a new DATASET_DROPS entry.
+# Receipt signing key: Ed25519 seed derived from
+# REGISTRY_SECRET with a domain separator, so no new secret
+# exists to store; the public key is published in the catalog
+# and buyers can verify receipts offline. Rotating
+# REGISTRY_SECRET rotates this key (old receipts then verify
+# against the previously published public key only).
+
+DATASET_DROP_PRICE_ATOMIC = "4000000"    # $4.00 USDC
+DATASET_PASS_PRICE_ATOMIC = "12000000"   # $12.00 USDC
+DATASET_PASS_DAYS = 28
+DATASET_MAX_DOWNLOADS = 5
+DATASET_TOKEN_TTL_SECONDS = 900          # 15 minutes
+DATASET_CHALLENGE_TTL_SECONDS = 600
+DATASET_BASE_URL = "https://manteclaw-x402-registry.fly.dev"
+
+DATASET_DROPS = {
+    "2026-W52": {
+        "title": "Synthetic Agent Endpoint Pricing and Conversion Benchmarks — Weekly Drop 01",
+        "rows": 1800, "seed": 20261223,
+        "schema": "id, week, rail, category, tier, price_usd, modeled_calls, conversion_rate, settlement_success_rate, median_latency_ms, repeat_payer_share, modeled_revenue_usd, synthetic",
+        "csv_name": "agent-endpoint-pricing-conversion-weekly-drop-01.csv",
+        "json_name": "agent-endpoint-pricing-conversion-weekly-drop-01.json",
+        "zip_name": "agent-endpoint-pricing-conversion-weekly-drop-01.zip",
+        "sample_csv_name": "agent-endpoint-pricing-conversion-weekly-drop-01-sample.csv",
+        "sample_json_name": "agent-endpoint-pricing-conversion-weekly-drop-01-sample.json",
+        "files": {
+            "README.md": (
+                "H4sIAPVXK2sC/3VUy27bMBC8+ysWaA+yISmUEhm2gx7aNEALFEGApAiKohAYcW2xoUiBpGLrUvQj"
+                "+oX9ki5l1XkhB8ukuNyZ3dnRG7jqta/Rywreb1B7ONeiNZIWl1ZWUm+AawFnRt+jddJo+IC6qhtu"
+                "7xz8/f0HbhDvVA8frWmBZRDlLJ8nN0U+nUyuvl1cfzq//nwGgnu+gixeMAaNEahQAI44yZYygLl1"
+                "aO+5JwQHxAMt9xR02wMHhyhQTC57XxP+eGgsROEAAmCW58fTFC6MB4tcHXK7GCquFP1RuMV71B2m"
+                "RKyqsSFCUsQQ0GOwXKoQ63FjbB+Dl2hjaKkDWHaOwkbW5ZiuOvSjDERj4ui9woYaWLquqtC58aBB"
+                "IbkuFW101ZcNXbbYIvdly3u0pau5xYf8I8k9qPsvzSQZGB0NhFbgPGnCrYC3LGVZEp4F3HKHgTI2"
+                "smvCScbCSV4Etk1rnPQYXhcMoh1LF0dZyuiXF/Qo4Kf0Hu2UgJ6VBr+ApSc5zA7dKQU1j2ZiBrhr"
+                "o2Q+G1hNaf81Yuk8ztKTKWEq3rQkz3cix7KYAIsfIfvTJCtqhkNuqxqy9DgGgWuZWOnuIBuYO6w6"
+                "K30ftpSz5lInYZhon8WAyiGtGOV9og9xVmajjW24igq6SdGB3x7z9DWxhlKXiwISOKfKFuxpGQtG"
+                "VSyXy1DGC1WfQc4ptCjo/i7UATS2O9uqo4pE49o84vtIb3j3rIrZCy1mDyNJ69fKiHDHK09zZjpN"
+                "xoET0QZhD9O0Am87DKQI3PYUtyVTfKHE2tF0ddRUqaE3nQWz1eR/rnonHU2fEV3l3SkIA3rwmkOl"
+                "gLKSgbaDy4lTOhm/CeRoiY7GlTcIbvAcICep955b0/V6MPfehbCWqASxCbWvjd1Ss9LJP/ZPLE+h"
+                "BAAA"
+            ),
+            "agent-endpoint-pricing-conversion-weekly-drop-01.csv": (
+                "H4sIAPVXK2sC/5S927Jtt40k+t4R/SezVhAX3v7jRJxHh1raXaXTtuyQ5Gr77w+BBMmx5mVNrocK"
+                "l7cl7jHHIEEgkcj89Zfb//3x4//cfv/p17/efv7pzx//+fff/33789cfv9/+8fuvP//4yz//+OX2"
+                "t7//8uOvP375y88//fWvf9x+/vtv//3j9z9+/ftvf/l9/Au3P378+edff/ztx29//uWPf/78848/"
+                "/sCf/+3HL7/+9Ntf/jr+/99+/vdf/vbH7fcf//jx059/+cdP//7x+1/++K+ffv+xlv79x3//+O2f"
+                "+Ov++Pdvf/7Xjz9//fl//g+6ceLyH/9v5vFwv//y029/H4v88eOn33/+r/Ecf/vH3//4dfxN6UNv"
+                "KjT+M2Vq4z9643qTwuP/5Srl1j5qze32//z+zx//83/wXvN//fTHj9svP/41fuuPv/36z7+Nf57y"
+                "jcf/jX+Rk9pStbcbtWR/ksffUT56UYmlZC/1x9//+tNvP42X8fM/f//1z3/f/vjzp99+GY9sD1U4"
+                "3zQVe07uYouWJjdRW5+15Bulj6yNY1V9/NG//Pjfv/7H77/+8X+uTzpWrc2ftPuDlvGg3dbMKv3G"
+                "H9QoVsx3P/mn/xxf6z/+v7//rz8+PSeVG/dqj6nzJSr5f7dn5fF2tcaKZa/4r9//8df9VT4/H4u9"
+                "StHqT5hLvZViC1KVWx8fpc4nrHdPuN7j9Svbi7LXl/CD2/jv3dYfn2j89A+tNJdrd8v99r///PyN"
+                "ldgfo5GvNHYN+QaSnqp9jpbK/Mh9r/WPv//13//599/2r72+Pb4R23srRbMvKuNPGvuurPZ8hdNc"
+                "k9Ld+/v1l/FF7Pfup7TX5x8i9U7YiTo2tT9lGf9D/ug8NlUs+OSk2I++PuD4t+3dC8UZGdt4nA57"
+                "4qT2J5p1bkHixx/9+ZyMp6Nmv5OI2Z9uvMrK9ie5j1eZP1LN6+keD8r/HbHkx6ePciPCgSBs53FS"
+                "qNifiLBt55r2r9WHM/zkfIx/3dZLvWHz2fsUfwHN/gfhtV0oH35jmlu6FNmHzpejWsdL++C2HrI8"
+                "/Ohffvz+63//9Oev//3jj7ut0/DTsz8ql34T8U/S/U+k8YxeVB8f9elhqWOT+2dNCce5tn7Dt+KS"
+                "yM6L1vW92+P2eREkUosPJeyP2OvY3IhuqfoB4NZmmKD+8A6evtex6Dgdfv5y8UXH2xt/gf2JBR36"
+                "6Gl8vwjg6cnpvotjzZfRhvNdx5OyHyK1M1g+8jhTczW6O4q2z6+rybhb2B/Nd/f4Inrr+JM69qd+"
+                "tJrne2R+8s3/dR8mqt8mXHy5msc7qupRV4p/OFq/9ODcjIfKxfZiar7fRzAb70vtT3Ib75/IXup6"
+                "QH3cPj//10+//vYfv/z050+fHnRsIO5+UEb8soV1RBDNiJLZbsKxLecJ4vxwIvdW/xzDpXpMJI5F"
+                "x1bMFd9+BBS2i3duHy6P23JFyuuzjr2ecUVj94gdIPt/cyWLlCX1tWZ9XPPpre0RTslzCJ0BU/3C"
+                "ocx2lj7GLbK2UTvLBapd2v5Wa6uIIGXsiO6RyuIcjbtnfa3+sDefBxDbAx4oajzqCFLsZ12SRSjL"
+                "CWhlLelJBvTp/MS9MPY9Qvt4m763Uh5bgMbPz/O7y5N757KfPn959gPkV3i3UMcemce54pt8UF+b"
+                "SZ7cPuuzX5e0xEpyx3bCpTvuXvVrruSxecetUWi+TZHHZeM4fb4mq391yZ6qjHd5Q4ZFkaqNB55f"
+                "XfThq39ONexceE6WasXWtGPlD8h1HO88dmheHya/yqruAkjyHTROZyQa41Wy30EjcoxjKXludnm8"
+                "g55nGhmJFXaRxyRJ3e/KsdbIeWuaMUnqs/R0b8u97Ajq7KnGuBPj41iGan9RttxUrwmMtIet/nil"
+                "j3vSn5NTm6l59mMuMgKejK+9XmV/fMr41ncZpUfy8Y9Gyjs+qF+5Wix9+xgp5XyXen9snuS8Ui1o"
+                "VFQiuC16pIVc7BjZujoXpFfR/T4Mi9+3pcU9Pv4OP588MgX73vbwsSR/eRzvLkl/wuwpareklXyL"
+                "EoIoyUr2Ve5++ZPHtLQgIVkpnh6MGqfdsE8tn+HxBzL3kD4em0u2cX/Cm29N8ox9bPbxQrXgC0WE"
+                "n3tI8+vd/umnW9ggv3Ka33B9xGDk2kwWjkcq3NYrvS91Xr3Pm+DOzUgMxztT2wjjSOEl8NybWp8l"
+                "168COzXfjox8s9k+J9xBI/bKOEK63ur9EXr+mQqSX6SalrGz3+mk/rhU1hnS/lUhevfbk9fMvUYK"
+                "MiK6P7CggGx9HfScDu9f21EZ2zwSzXH3ij89t4zUkGdsz/S8YLm71vwLccIXGh8EWzVH9NQy43rm"
+                "w4rZkoSK0+mP5Ksyikv29LvaK45V5fCnjyf1mJFHaol4XONWS23cYjRewNyeWb8Ox59vDu1RTtSZ"
+                "Fov/yagAZWymaqVhrJvfRzuv8AmpS8WRH5cFoopdUXkk4H3uplwOcxkvMJB3CmLy+O/+lKkWXJxl"
+                "ARv1VR39OYP3BHls+TyvDcS48ZB+G/FCdHJ7U1uM/Md30Ug78L0zzx0wioqbZW/rFfavotz1VhNU"
+                "0pG85pl4V/bfPj5LXbhLelOt0K2zB0cEtjo+uiCsj9Xsfxh51lzrvvJ5Wkd6BHZsjQT3z0gkUQFm"
+                "YCYlt3luCn9ZR36G7CT5C2WaX1kczhrP2b30XV+5yGEZwLfixYVm4X0Yve6zuG6IyYrCRd9hROKX"
+                "LFVeVa5XVaMyr7f+oYYrxFL5i5r8czRnRPMoftp4Gvx+sc2eP5rsL/3FvXMHEnmQSKVjd0sOMHQk"
+                "IyPJGjtyX7ylPg+Tn3MiHDYW1M6GrXmOkMfTWfaf6vrc7dlyz24Iu3f8qFXBDWE5v+dc4wz6obaL"
+                "PVbtZ6WU3bB0/drjqrYqx95KQkmxcq2anuNjn7JVQizryIjsfmUPHMUe3wColVdX+uqHXzGo5nkG"
+                "96ikxgv0Y2glAI8nNAwllnwOHVzX4swIYzgxlkX5TZPLCNtl7Ehezydv6hKKZI9zj3fXRwlZZuKr"
+                "Bg6td6evL8NPO1GQPqZIqcbVqIjXhjYlnd+35i+O86d3Z6+OWoo62fBAvxdKt0CrtCraWu6e8FWO"
+                "ZnWyv7FcY9GxTxw5GPmg/ewRyuZZqfVlRXJX1qL1QHH+DDvFtimNHYbfb7I9u6z/dZ/v47bjqsBp"
+                "xZBM1FFkz5j2LV2fgNP3N9YIrNnDjWaEWsMIEHWSZTwkBjMu5PxllXNXPGRHuUd2G2itnQg89rh5"
+                "9KPlhe03Orz5bQtVHN9Y1NIJJKfYrbxeZePX4fEOBgWUmgByd2sEITPXPG5aun6fJl+iY5+vL7+s"
+                "kpSZBeB0js1pEEnqq6pveliDO06AK3XUSuN69Nc57hkvnnQm0C1/0RT7nKpoQkBLPIFLzQvKHJs9"
+                "L6SpfXGCPt82XtGPp/THtDfI6lfuyMlHDGorBLV6DCnTLWe/FeNlWrek4O4FMGbZcKzavkihP2em"
+                "o3L3rdNLFI4yqwfL/9oIwSsTav0IGRoRyWs5xd73gwQ8Q9T27kc3MCq6RukY/ddbrsDNORoz48L1"
+                "VVvArOtBO30Bs969UgCCqSGJFjtKnleJ4cMjy+K5oTofpld0q17UKeBlv3ALAQk3/HP8NauJ2eUc"
+                "ZkUMGXuprKqkoLU0An0foXnF5H50lgyFcVAQHYRud5wmIJooctM6TT1/uU0/L8qArhUNtOI4pbfU"
+                "LGXVsWyZu7+XN3WEtWf8Msu5TlxD/D2I95SspJqbvn8DMJhdL+zUkcqMfemBpVSkW2PzzmXby11/"
+                "LU4QgNF47HYgu5cWJfv/MDKbeRn1/i7psKjTET8y0g5LSP3+zdYZbwb+r6ZcSkeB80ZecaYmcc4j"
+                "eHDJBuW0ttt8iV6Vi59DO3tSlCSgHLpJJDLVUMtUV4PGkoav6zF7/YzeXhzE8VD+nWux1tI4iH0t"
+                "Jl+c7k+ZKvptLECoDUEu4BeMZ7vVcZ+3/Zu/ARCM4hH3b3QRRpIQTd7E8SNWxzDlw1BkeLX/u/ji"
+                "o3JsaBaipbBQxnF6vohD9yWpR6CUukzYts6WhSIJWQ3TVM/KcEcwG4Lm7OCPSAw0WAxcK6PIkv24"
+                "7RhrHT/Zw7DWQPEMRsDtZJD4SN3psu37EYyH5gmX1GbDRzx+ZhR/hfYmpXTQLh/rZN/lUju+fpqp"
+                "rdiuGk/JVgvONem0DWCB07PthLS46wglObBRT1CqrNqAiJ+nyJ/Xw7+eMkoNQ8cKYtx49D6u4cWz"
+                "uDIPXr3MsevRLMb16/h6YKEp0IT9KvWsNjX4AO8O/zEudY6+DzWQQValT8/oB6/6p+PHl4J8NjJF"
+                "oxL5r8+GANBHTrLfZjn9StaF9ZNeU5nkn7jc7KXyR+6b2UD1dWS+P6g45SmgtxGpCLGroWpqO/zR"
+                "PX799JhStGw4o2VjsQr3fM4jpRHLmPfn/4q882nv94JzvqgxCHzNlpSRgpVNjUmv2jb3P53x06O1"
+                "NJYuQH/E38CIqes5+agV5H0LALh+kMrYsC35LZz8zz1fnkvycaffW0FADSdMUeP3l+79kE2XIJbn"
+                "Jefnmtj3UmJ0rCxHRBuDqgOHNa8WP7Ge1e4MWEpbfKJRuCuueWDkQvsL5RNgc7PJCk3ehBZk84ax"
+                "j7RzbfgrEWH+6FcoSPYwknA1WzUoiCLOQ8x1QVLE9ajqmDQ/bchmHb72VD7hr+q8Qz2/6AHdhWMC"
+                "wtcCJR0JhV+k4/PXkT5IK3tn9q9j0zURQ9+QUG0ap45FQEGwkpg3bEFXCsLDufz8kRoy+YhKBrF7"
+                "RCl2U9C1101Cz9uUn9fThIYvEtBxrOdVFFwe3uvxSXPBDo+HMo460/INDyaU/a/KsgOnyJc5w+dk"
+                "hMvurLTxkCV7m8FSTqNi7kX1Ta0xo7A0nrlCME46qGt5R8wHDsIDucpihaJOWRmtdnx6Nq6Npv2d"
+                "y8s2/KcMPuO6BRYpfeYyZOQY/eh9b/Bn9IP78OPXDgrzRMHipcllNay0flyudGkHz+hXdLvAmwbO"
+                "FZAxrc8nH6Xs2Cuv8YS7u5xAmUxBaTXkI6MIlOKLrv4ZaTqkWHl6jG4hpTy7xqTgUhoaN6611TUm"
+                "pcNK3QiFDh5VxCHL1xkb3fHFpqsrScrH6I/inuQaccP2DPLFIHCXvaqcUaPHl0JLTRScuFJnI73Y"
+                "lyfbWpc3+0VS9xn8SuABgVFayXrxYJSOnVs/SlqYJ2k+L7vscUHrnWjiev7iMT/tvFvLGaPSnhY1"
+                "B3hgDoKQoFJ2nl0ru5jTeowrAYpWsAUcV2K/RgkkqWsur4+cuKfBzlkzAKRLptkYix5jMiDxoyfa"
+                "5N9+Bv1a+YK7Iw5BQP2jVvC3rXnzf79G6+5GDRxHkYCTDTN2WEgy6AV9oXX0jJXwBdEFCyeUX3ax"
+                "kQdEKn68nBg9Fz5lyBn8DXZoCrqp5TZAJJI6wykvIJCynNEebMOCbtlm5oQenGS/VlPZV8CVoHCf"
+                "1d9VTBQN1hRpo13oCroYe4Mr78s+5+P608Fg1EwVXXG/sgBlWoqilrSseJjPedtjXfBhSxDcRnzI"
+                "zjO2N8MflTajPr8ccfjcQ/NvTQS0pKR5FdohaxbI9p49aCbxDHsc5GVjqVCMylixKDvdyadkUzWc"
+                "BLyuAArGVYWEv2rEmvWUJZ2UC6A+jH8OQcXK1ooXa0ny+CsXQYMKfYc95Y/FrSMZH8vbAxly5uG1"
+                "1g27FD5s4ktcg0qBiJbYBZpieGZ1VajICYSJDdoxF1Pmk6JTqXYDyEe+IG9F3394WxLNUomPNJ5W"
+                "cWg5SM27/Cz59aXyKQciCSKNTCYI+/vMxrbOHwYXzSXLORNxBJMKdKzOhieowmPT2yZVXuxtKvXL"
+                "8S2vbsAIjgBtbXLxJFDHYt1qz5VPlLNu0tjtXoEtLGf8bEyEiUMjyQYE5pL9STJ+x3uJ3qvuFloH"
+                "91CdM3WJRTWdVLLWmcDVESD9iDWCyavse5UuiUn9Kt27vz79RXINvtxNvNmjhuA4zrK+Sv0abPic"
+                "RAVdJcB1O+Cg+Y2ApuMQLRIeVTm7OsaJDD5sxe+3j8BtptEW3tt+pXpc0OYI5qkF82l8qh6zG8X4"
+                "/4kvnyqfjcSpAzZjnyAkWQ6JyRf74e2D9kwF1fMzxMHn0B5FmT18lnnDGYdsp9G1fmNdkLEih/Jv"
+                "5EU9mCfVkpW5ajtgDFqgQysF3Rr1ZmcFmcyY5tovr7QfogR26ANmxLVpd6PXEBnttZHqreds6TAh"
+                "MTaR54u5BZbTo9ntWfhHv+yqRq9+/B2akS/Ai12cHNezMVpoDxLRA7/hBVG0+CPm6MhaOo5DWozV"
+                "IGPr7tD5jN3wcucLSMFIwrvdk+I7q1hx0g2GW9u06WHiQBhzk4JG73gXCPzcCG0G3u8zf7HmHVsN"
+                "qQMoIz7Z5vEqV8mzSzsXLSfzFRRAI9qKPtcIihp1xbyK7r1UD7vH42s6+jC+E09IlIHnjKctH5vh"
+                "QK29IYJhyACDpXOsNieM5HXjhI+8bH/0/q06tGLHJ5bF0sNoX7O7fsT8/dufMBxeT5IReAgSo4g2"
+                "ZOuBhezq42rV454ZpC+veAfWPZtv0TpXmxX06KfG8EKNPxfjExqlvVK0xye5jq0E96zB+iwjUa47"
+                "behyxv6zRi1O91zU5rvQPPfpEuJdgnY9QhtvhBp2dhXGl0Y+QX6hlLShvJ5Pz3uUSL5DfWzXIZNx"
+                "4h0x8bZDGbF6P2t5Nx5s/w4KIfQ5x8G0lmfEOoMfpNL+4vXNRNrYhr1jZhcQeI+c2xncPOLfTuR7"
+                "ez9bTT41icdDGmJdVz/wYizKkXNaLTdX7Kc73Zb1zFCQMRju1JDKWp9OR1heQ9GcjkqjmJaMxrFE"
+                "pyYnEJ37wgQ40XkX0QfnFAghWqjWgQI7Cvcz6R63fcZMfTacRcjaR1QsMw1l9OoMG1X9aBty4Qey"
+                "w9MLTm8FF3jBfjcuO65j0hHOaXyovoZAOH05V/Qwhumnxl9rDEaPqsWOZdpTC5zyCTZozKiEmyzP"
+                "uh3Nj2ykdhplh/3nXLO8H1YZH1qRvhUcR2MYecrM1ZoDo3aV/bvPOklyC/pW3GwjlwFdQjDeuedf"
+                "OLVjJKgVFL+RJFl9jvaHkaIMA9mjt6l/AVt9YjpjnCgGmkcA9tPvPXMdRc3+5XSezJHXWzkYm5Yp"
+                "oWvhmNWIxZZAz1XpkBFnN5sAngkobNF7xBoNo0TYdzETHw9JZ0dYEkWHzsUlUIJWK2h0ZZ5MctI1"
+                "F/SOAatHCmJlQEcHoxq4lHaHn0kPgug4Q4qOH8101g9rtr7veKN99QP4OcXh2aSA3URomDYByjBO"
+                "Po6VV5zGjFv8DqZyxkTQ4GQnCJw4x5JCXsBHBVT3b6+v3+gdbBW8lhwdTxnRKiMdz878vnymdhqa"
+                "xqd2NFHbPqYgvjsCTCYVs1Y9hMI1RngwYeNsbZS2oh5MqC/EjjkdZUx+hfrlmToybSu70Q8p4Atl"
+                "3gGFzwb0UBvmYHbYJZUxm0igjG2hBT6CrG7ZP4g0NJfUM4mKTNSA8I8mO9aznPxyA7/RQKitT6IU"
+                "CLtqbTzy2dn1iZ4pLrwitnTEEo2GhY26YkzVWueaPxpdXsAB3mCjW5jlxSjd2NiutFC8NWNzZeuA"
+                "cvnGIL8Ef2AioDlInOO9WNHJte916xds9euPB8VyvEFUCGp/i6NimXxGoaS6f3t7SWi7S5YbNnmU"
+                "M3aSMq59zx7LnuHiB62FxzmK6L/X1fQIkNoxgVGBrI30oLDwYloNvLMyxxJr6Bmx+pXaGu0V6ewX"
+                "jwjsCZ30gKwsU3aItvjosPWv15kUPpHRCc4R4042zQHumKOt3WkdWwNDno8d3TMXEyiaW4ZIIwvx"
+                "F6HG0p8L6gkK4v1+wfZB/9AAGsVfY8RlsSm+tSXlK2zhU+wAqUpjoKnOxjRbglvR9Z1rloNBnIB/"
+                "tEwyy8hrQMyojCx8x6JXPIc7GGDOUJal6JQxhV6jb7LCurTXAfMO9k0JbVPoJhkRwfdj9u9rOfhe"
+                "tB9wJ+xB8Zw5bnSemQeDbZjbvtE1vd1DdCuMGxL0/sLRkRpx14C51rZW0DN2wzOS1Y3R0Izw4+I3"
+                "/q3RQ+5L0oiV344Ih2CD5liMY2iYbMeMzZj3xlE5Bs9kMkMwfWAsGUw72o1GIzCtz6Ivj82zptNk"
+                "XlTfPg5P2IRDtrnC/VnyyUm0csB7JFpDBKIbqc5zIgO+ZWyrNSzM+hZGEIyYY040jqF19fxjqa2Y"
+                "Ibw1V6zfgDhRYKUyJXM4huHV2jlsk1z7hbazW8zbGx40q05YgRj4fhTutIUInwksvMhecTvOiYRm"
+                "RP0E8Q6bSGh77oZzOksJnaCK/I1CTsX0aBLK2OSjE0Jb34ne8bIN28ePDxS+RRcv211kzZK11nuV"
+                "rFGqZmhioa6yUcocrVuvgHJbk7P8TFfhyRn3SfbZ+4Qg4fg3IQTC1sWVj5pk/2I9ASjsV6N4rkln"
+                "FcDIY7sHk5Z2ufqMtXAP+VhYL+hmoEdiJTWBzDMe2CNLWyQbzicUO1R/HoJCTNAeU9AgKtYWHR9+"
+                "P2U9mkPBRBTqCmB8fdLXipXWYhyDvWg761qDnZA55F5oqvYx0IDLhDznfjRIzBEnXd8jJtohF2bf"
+                "v4/3vL55SaesEh9BQTmtaxw7JD2tPKgfbfMA+EFq4TV+qAGSYtVqCDyinR0IMSGDte8Ln+ndcIS6"
+                "jDrdwLipQVedBNJ2nVbkfZ3GGK9znT/PCMvSQATBrPBWcNNTERmjlSD46GJ4Y4Ma384Amn0HHysu"
+                "8A1FmnRMZxsETxBbrK5sRX2n7aUc4/qEvqLQzLz0pmhjGiwp7WMnNKWe47IxBJxYcdeNN4HWdk5G"
+                "3DGBr5XZlHbYe6IgA7DGTTcKKlx6asS/NtKmur9/PxkEpuDOj2iis8kG1ELYtU7HIVubv6bDCthq"
+                "A8CoJRRex81PJXQb7aKrW5WAn2kwvMhoKU/Ce51cGFxN2q0mtu7Oohdy5ZMJ+BylueYAu40RgODs"
+                "o7Ca9zutZywgKw+8k8NT163MYRlTQKJR/+9pGa7fmOtbQIokNFB0ZvlsVVL9FAFqftOM0SlHUIGl"
+                "5QmEBZhU17gu13IqgQNaNREm70wzizHFaVtUbbZpHahaD8rWkS74u9yllpQ0oW4a3+8iCNmOsE5U"
+                "VjynRQzsdHRB27hR20cxIHiu2N+UCPlWQaHrqyAib4UXS7TJjsIWlkzfYjqiKEoadE+PosgZTH3Z"
+                "WL/rMRuddq9zFDApkhzjp4k3umoC1Nk34tX4cMjBKZ8eR3lqxlWfFArBNKOwjL9794yaHNKU5dYu"
+                "45Y21ZOdIDGuqeBD7Zeg78XteM6cdVnCWRjBAXGxXp8xH2qW19mCC3lVa2uVGk1JVLN7z7dyRKMM"
+                "wpY3cjuY/QIaJXrYG+Bv9UhrMgZttZQ+ETTxuylDVSqXiwJqO2b6FoB9PVJmR+qgkmkcsLLFLvgZ"
+                "f+HpozoIxCD9x/iuziqCusfkorvu7ulAb9JmYnHPB3vax7kq2js2bCkovuea9J4BxbeOoj1pmeAx"
+                "9IXV8E4pH0UWV4k7H6OymLWsFy3U6t3oDPzYkLqyxgi4y9MS7A7mBatwCuFb3EUfwug59tN3efhE"
+                "mOF5lleDFyBAvlzoGc9LRp+1OdOd4PZvDFHQClKjVq1zs4IexaBHeRI4ly7fo+aneLO8RvA8lyjF"
+                "Ee+0uZD8TK3hdRc6Q+MIfehiAHXHHDtkxvOudno7ZSHYK01o9UZ+5i1jTYAavdeX13Aj9/6NFB3q"
+                "SSEe6epJSC0B55VFkpGUTvgsGJPFWBEWdcWECC0midYpbeHiozFZ+60Qn2yYVBo3NiRGBBNwSmtC"
+                "WhIf6qnrDYOmSaCsYYpEDXxYa1R1kwHfqx5T7WjiUM5nmIye0G8zrFBW1SNJv+E3Aapam3Kc6NGK"
+                "QPJop7vyoOPwBG3NIcNfZ1itSB6NJDTufqX9iOVlWH04rMjHAl23Qr+kS4e+lLafsR6RMHLcTSMA"
+                "lDkazw3gozV87QZYgLikdtLtIx8TZkxJllmSOzVfLFAz23XV1qL9lLIcF310u8bVz9BlLbHJtsL2"
+                "lzy7z1s0pFBC3nP8/Bygo2vo7zlhITrQfpEpUpOkL4W9YCtjT5S95YnPfjlD1k0oWtF5zg4xYeBh"
+                "6z4KnQum+uHJmCLrhluDeZT7JEGvwER6mJ76HsX43SZ3MBSgTFFfPnTHkS8tJO4mkPu1xB9vMHQ3"
+                "YhB5E8DlqYXE01qnwekCmJHlfbBoaJbdYopmLlnfw3AafaWRfqA8MTzc1y7VBeC1rkRK6BvQOJIR"
+                "Ds1lIwnAlEGzU7lkz3cJ9fMxnxGagWYFzXKECzB2JQH3klXdCqf3+Fads5Pcg4Ix3iZmfbudVEPM"
+                "t1Y9nUW8W+YQE6nT3gTyPWLuNWzdxHXPPbWRePXbQyINt0f1Hj+00zxzrWllEPLETuLlTC7Uw0oM"
+                "VNg2ApEiRSS4vNFjMe8lZZ7Str4IhXh//JbXkII88BteSPtiAEla72tOPnQhbNC5d90/vxwnZoZF"
+                "QoqwgFif+5R6U0e53VBhv4J63MiJ2aS6BA6DBY6Zx1bL3gTtfKYGjZcUgEw1LVmwB7OrB2reHgPc"
+                "z5h9PJE3DYzCYj9cVTLsY9YReKbm8JQkCfGSSB6dkhdy1D6JuOQhROjA9yRCEinlOTIcwVldSixt"
+                "KU95LeXwmOhjWrbGHF6Lokqso0fjA7X1Jp/5SbzwcQK2FTWk/TqEF8A/lffJl3N/FroB0tPpRFSC"
+                "XJ6wLGXaX+jQASzqEZGQ4hsBVQhkD3Y1nO3XIOV7tdkkCPE8pjGehEHyfedJPdpMPMGOeUeZ0QKK"
+                "kOZZaU6XDdqOGkXuQgR20EqgxO+U3JCtaN+/vx+LUnvdoJMtZvK6fjuTYmJ+W42JplMjKnujXtsW"
+                "iRzSWKxe4lF2pk+/3PpPrCZe5FFQjFAorXcrP0FlZyRpuqld8kzj4Tl4liB7FDefxWGE6HCrob1R"
+                "nyk8vFKgJQ8nuYLbZuqRyNCt2P/EEhXVbwgo5hixcGZo+GYB9CVcfrXt2/+BFvGqiPDriWTeUhIW"
+                "TaaD6Dyd7ShTjt4qhVyAxkiEVUuRTWFGty7FKtF62CecZSPxIo+h4cwlTA62wYq2b/g4gJyFPWVZ"
+                "PcQQw4fAN9tctR/xqADKBTCFFMwXjJn+BXFLfuZ1dK+nhhonqGOuZAwCu3PZTTF/G/TQcQpBUYxJ"
+                "mixRid5uimGt7fgoz/QcXq8rUdtHxheEc4b/V5ZFOpb8Qv3u/tLDYxHVKdyN9FkLevF5W0dlPTTG"
+                "sH7JRZ3LhMVE+5RmtLhd9mPmk+FJnyIDDzghffJmrl8fDerDjnzMRct3YLiwVJIQ37D6BkPZxXUe"
+                "1eRT99L1PRhffAAKQn0lZI0mLsU++mg394ojub2lxDh9BShOr3kOqeGjqckDUDdd8731+3svOiMu"
+                "Q+SP+qIQdhhc2NwGqcl2ra//xH3itYdHSlsUxStygqkJaQT/BXPLM02H55kUoLIUMKzNuYOll3ye"
+                "blOEpRzpSIYUhk49AyPqeVfLChG2+nE/o7xVeg21zB71rfkEVqCw7KPtZSekRc/4vAvUzhI+FLav"
+                "IeINdtEeqZJyrgweERl2ft14mRQD5M7pNH+g/Sq/FkT53MV1JB/4k0VLdIqzW8l+tM2ok1dOFPfc"
+                "P4SmmCgz3W1wXdmA7fqxna+knJZLGHbMEOmLRG9EJoUHIYElfQkkD4yIV75+nHGUMDY5EpI+3cVU"
+                "DKIY33CnpDWdyR5aCwpCHj2CnoFCaJ95y+ejlh3wK71Vb0PfP1PU8Wzug5CpU2+Mb6lHqXwKvxV4"
+                "P0iLhp6lRWAYacMU6EZ26jlbDxlDNISdAxi/fFQPhiPtNfV92mDHHTcyxRSylcKQN8ju1FBk38g1"
+                "Hzn0ggSSKgJI8R4Noqd71qZ2WfFo+lzD2y2XcD+S2cBn+CQ22rVSrU+50ndwo+euU3zX7swcgszu"
+                "GpL2OLvUdkaA4iBHE/yTevVvWsKA0+yTN9Jc+3codWgEBk3HKBYYkXBnJdrKWtKOJizMMgV+g9Dg"
+                "7HZUSvB2nGtotNy1Jr03x/EjB7GiwJp9Ng/GReI6l5dRMnlGhXj62WXSiaahBJveI0Q+TY94fP28"
+                "H1QOA7LvYpgAS/hBjS8lqEeNNi9XuTJpX/SXHvRmAiaZVHRoG9fshEIvF+aib3q4dwwGv37TFBbL"
+                "SyRB7dVm3p2W9iVZ7/5xkTZOt++4qWGCQper7jUr4vNjlgKBeLRttZv/PIjzducFuj/XbGccKEPD"
+                "IYycQVoxFNpTUEAceQ8rSevPSSufSa8gqGDMJmvEea5ipFfe5BJ5ouTwUtwWsyE9GOPWPYVRdXEE"
+                "/2JNI51OaUAO9WZwu3Ef0/IetoNgTeC6dn/ns+wb/LF1TC11qLyvzX4J9v1dbkczNuXpdCfTTBwc"
+                "I750bfrB7KxsRnbK6NJaYgM9FDftKB9t2xvKMy2H14O+IJGWEECxASs4v2eXsqh7mEV6OSUVmGqw"
+                "p4wtao8b95h1tUXzNhmTXo+HsovvzpyCDGIUZxQ0VuSqsb33fjocSdeAGpuWKVKG8XbGpVW17k/V"
+                "z+5kKIHEUTKEoANooOZSEQvA0zPWgx0kgDdhdJTLFOyq6FeXtd810fuZARM9Q+AMEWIXLyJ3mbCn"
+                "tcY3rwX55O70CSgowgdmawB7idlZoyZUXiqPmuQ7t3xB0jQzEg2mkdrxbyZd1Ne6+i7QoUwAmyqF"
+                "qpRd8yAVZSNMa3ZS7lzy3KqcCQLhc1KRbxpfybIasyFdi5av3QQdZIG3BvGa6qaI9I4wuHjiXK4e"
+                "/WwMmE0LRTcY9oKm2XB3/qiN9ortW2IwmFlKtSE00byI2Q5kHinaagRo+oZKV0YuGlZcpkCAW8oH"
+                "cshuqW2OnI4VhPOk9KPzZyop8LOmgjK+r0kMJXo7XmgfBqaM06aRplmh53bFukBrh9L7YSar2DAD"
+                "Fx36Ml5iMBMZCoJtVcZKcg5WwwAdI8OLhQ50wC+rlTMqnQEOs4egYS1jjRoQijuMZ3dXRSm/LmHv"
+                "FHMz7DqCk2wGVBlKJKbzG3Ntc9XyDQ2XIvjMoZ49gh9cC4w7XD/ybtfoE8uKJzlThb4zoBabXcR8"
+                "RzGLTTYq8gr01L6gZtzltEhEONSqLKSFQgi+/VarUuqHOZPrXCKzn4SCsZ8w4CRqQ9+KvHH6gp+6"
+                "Lo/dzOin65yQQwlFeBW0HXD0labDnSkkhJ2nVZG1LT2RMNWIbJjQiszMB4q2N0XToMUwi/Uh/NiX"
+                "5gKSaUtZKMs3ZCnhStSDllQ05K/EqD5ubLd/tx5pT1iAxng3migeR+ICIXcYsQpif6J85LyYY36+"
+                "SMiwG+srxkasQd37NoMvx8ruIc1VejibmWZRnQRUxvPOVesTjOlRf/5ifWKCM2EFGqz5UvbLbN/o"
+                "+KHBFQmz7X+0UNmGQckO1F72K6mhB6VcpMeIJg6RqII9Zgfyo+lqJaq8M2DWW5CQ69IZEofCCOqk"
+                "3BdpTOW8nTQdVFiu4iD4E890Wl7tXhU+GuKD62IO0oiLxmJ42Y8T7W8kcuivaucdphcaY1Gm49Gg"
+                "D2854vhntl+9fNFMupckgMUqiP22sdVv/Go8N4LM61w0Hzg+WSslCGJ1HnetGDztIKntoPxM2+G5"
+                "iRAl/Ms69T0pxE3ZGNPcx+ncN4jUY9tFTGtK2aLgIRcNvZC8SU4q34PBk0fR1KP3aZkoA7E3dQGb"
+                "rV/R5JmpxavCzpFRxwU4WlU0Xaqohj/ZGkZQfQnmPegNoRnAU4CFcGJN5uUTOqRPCA+vSWkCdYpo"
+                "ADsJH9P1jmZCwnCuy++uPJNACBLJUrKJBm3yctG58nM5eTNrR9P8p0zHcLsA/Yb2OJBlca9V9TtI"
+                "G0oHmqRzO7hwkoJW9kaFVfNhAwTDIR5DRvpg4Rolg5/RpKv7pc84Ds/nj+BmX5Dfu/A24BbBNOwu"
+                "wB4cLO6z+rIE0KQt00Bw29igom5Fzd4/Z96YUB0OkTbHfWBg0D1X5rS/TT9zLqGgmnCYobpzC7Sl"
+                "bCK8GN1lfZinrhX/uvf0g7Tu9DS3mxgMH6PfukXBCp35cEod/jqAv6YNRg8JVvF60ObU16fJZ5Z+"
+                "rFcpG2ttI8HJbgu6+Kb6YFLx1NKPA2AJnuUsi4pdOgTW2FxP3ypb3GIiMU1/XsikiDed2+6/6QOT"
+                "4fmztTBar7PDgy4+VxiPbQM/fcZieCXmgryjTn1DjrxYIawuWzhBT7woPOBi4qVOV7zxlTzgluQU"
+                "q5p4P2g7SDlCBFk4OHsmugEBVmEHAGQ3DvQJf+FV8xGOBorY0O29hrumJTTjYti62lrSweAbtBYT"
+                "/qNnU9pxYKlgbnGPUWr5eoT2nmmUwH5GaVUmRt3U09cqsh+T3/m4uccRaEoa+FyJJpwbrmX0O+Z6"
+                "csr6rdFbDqUZWWomGXXQtuLQot+ZcoLDIkH/vlvVCoHlYiib9A/VncCWfJZw2vAUONkYazffQu9Q"
+                "gHcgWy9PSzkp2lwWaGJHPGkckHItRmjIBa3DueqpALjVbfhcUBXrxlWEGLil68UakeswlXbY4LNk"
+                "AySzWbqUafRVDOkyQHjv1X7W3bVojGncAJWsp+eJZgFHQLeXgNZ0LpUKJyqJgsMmXzN0PcmFnFpd"
+                "/Q6tdG5RYIOqGXRS9yhQiqlEV7w3Vvy61p/5VDw7WZjF4xbkpW63GwYIk4/nl7KP1oNLxQvvMKiv"
+                "UHjcmKASSmx13XUxNHnt/2d8hhcyFBjLKOFMwlPhEUKk3kOfa+ZTj1E4CHNtywUaIvCq+PyLBKq1"
+                "HOq/gbKUMpdp+119c6mgz5MXAVZrPa1gLKJCgafOWKUEHc4KmwbZX6m9MSe3eAr1RQneb5p6jFlH"
+                "/l5tO+2H7N8RGutgqocDuIH7gVuqa4Lrhi1aOtCiCMUpio9eivEkIurZRdJ411aNDuWhMhAgnmpG"
+                "/aYoZi1Vomxtiv2UfBqeQVXVUEM3CzaoUCHGFqH9oPKGumTMjfC67dPKCkKsaiHPprLWvmx6XKs6"
+                "/xUynkEzMtkVgPNGgzWF8X2IWn6r7AEhDylBuDA5IDimKNrO6+5o5Rs9s1BaDpsP16CNKS/0D3bp"
+                "2+r7anoLeuQQH7W2DgCQ1h1H1I0pPAg7vBpxC0b61HAx6SrAirj52qIqauunetAmacqYNQ25WWMV"
+                "4m2I9aIkLccY7ekEQ/VheLc2wFh/d1KM40nJ4dm6x2+10xl5Pmwsx3GhCU6CZEndETEn7c41+ZBH"
+                "a0kDJtY7T7QbZtdqzKhsEzkrJj1hMTx9oTGBKhxQt9WmOAEtiusdjLueyUGh/xZWk4ajonWqikJh"
+                "38A9nw5IYygY7LVuU7KwPClgsVzyml5e57Z3txC8cVKJhi6Fe4wRNzPb1l95Ta9v+4TjUILwy7P/"
+                "WmO+kb0BTbYZ9jdvh5Jlzl3BQC+mrlB4FZ5tOTVlwHU4ez9qG8SERO7QKrfEK6b51GV8aV9COaVz"
+                "/T+472jMiVqDA5vLfBpG6rX2fH6i3fB8f3psw94JeekeJDaFGxHROp058TdA1A5gWtbHwu2R8PAr"
+                "guYkJ6wQ+/wQuy+zucNhuYdbuMt+TH1zuQlGuAUeLI4laYlhpgw0Xtdi+YS/kaORB+Ejn2igjvnL"
+                "EmbQslYsh9qM0AGmmufEGXSBso/HWmgpa8m3+sU2pA4gM4LwIjaz0aBMmk/2J2lnirYBD6bYOoav"
+                "etgo4182Htn2ps6pP3/Cu65LoFo1wlAJgS3GDHOTFTIypWOPA+ioSMxuGeNPILINScna9qJ0bsla"
+                "p3htkFUyeo1o3/JCnfODVMOTQthFmzFVHHI6dpZDpMLAgYKG1lxS3icdFJYr4abnbG4viSrmidM+"
+                "gaTvZ1dukJ/XGupZHFGCfFC37xw4P9NmeCTGS0jtkcyYW/CVsE1bXaM1md77H90qmn65tOnHh/pU"
+                "3C7AYMN9/h4cJ14MZ0r3fKpwPOP492Ao58uLvYX9Rdq5pXMDJIwRT+9Y4G8YAcM9CbXtR+0Hcmnj"
+                "WkUlBX6svQPsnLiAd6sy83cUV0McZRqQj10IWjPb4EMZ326fbqajkV+6hbYLz9yygP9SGJtrmSNn"
+                "PtKFNIcBkNkoqHieDHXoVVvaDVm6uejrYYg740BwztvK/wk+BNpAvL6cRf5eH6jL1eSzzLlaNRH1"
+                "BgrYXDh/acw23h2m24BA28RUBs/ahHjsQix7qXLGtUedmNKEjBhGJtVpHybHsVc8nRsHtY04TEus"
+                "iuRwGje9Ke59r9kOZXtvDHGtHojxjaePHgi3C4bM/GLA9cmUG0dz0zBmCmFy13HbZIx8KL3gs26w"
+                "Fy+x0+0LQG3QkmszDVwdmyx0RoOHOyqFypQEbJZrh33FzgaET0ldObSV0kRfb0iJCKD57hpnkSPh"
+                "GVxkDIQn5nDBc7DB9m7Y8QpGome4hsy2fomhvLGBpnOH6+PsMcws+UjDByxWSKmtpJ/9k9VcQciQ"
+                "/dnLGxaKAcMJ8/o850mQSXKB227fMV3quYVU+LvHKHeZt5oaEcOIkWuUP0t7A5WYhEMwyC8KBmBa"
+                "u8yQbDpofia38KqHsR4qdMAMVw7hd+seulzfWljT6RyJxaPiN2Wi2XIxhqDD7QZT2D+xXqrSSZaO"
+                "vNbDTySDho5juoaMHd5QTM5F+Wv3a5qsnhSdTwNvg+kCx/NF38wq71pMHEPcKRQmbC148kA8edMr"
+                "8zPuwUvsBdu5TBpHv1Wsl1CWpwU0Zs2nH2dSYtJUmTBjZb8ryOod/qhln0kt54rUmJWTuC0ME/a9"
+                "VcAOpO3Rk/VIUtXCkcNhmmPN8X3Qr8j2/5IZCy+PiKztPW917DT9NL3uGhZo2o2YUe2e3E/5pZnl"
+                "3V6a2SUG2B0364ghBjrKzmBzOtQCidkz2cKEPdJuyGku6n/OdBw44bI668g+xd/YZtuMxNT3c/Ix"
+                "7minvW9pJk/kKOR0MdRalopiznLkKeSKeh2ePUGMcsQ4XIC6nfecL+9AD/pVNOGiGo0LgzYo9DCs"
+                "tdip7AfNh9BjmXwrLlFtGEpQkDth7JPWUEXO5Vz1mJpfRCnuY2dbOhLVjMblNtj7ceuJNIRDZhBu"
+                "oigHNVhd7Peo+TOuoJLbe4eh0GbWKaVoOKjH51xwi6Z90eXvWSwzAEztW6M4Jj8x579v+S/lFh6m"
+                "UgEdUIwNm+KvYxYVHAjeA0D5wY3ieYfA3x/RNPe7FdgSFg/fTXatVfjIftS8mcN2IAAknW9VjcAr"
+                "IwXfhWGRMxdG02UFSrEMHrBLi/WDCHDXXPPUqbyGj49oaHN3K0WA7zcIIdJ+0nyqnxsUuRyZvTXu"
+                "1JsDyQ0pR/jr+yOV44THhr0i3slCTNNyjLQ6fl+ppR7isJ7ueazKZdrlmAwihgGKD8zz5S28bhI9"
+                "bFWO8y/Log5mY9oJ1Pa80rPST6Rfedp3h26V0/cTum4OLlFf0565pjOGMIfFR3gEW84Nfxf4k/a2"
+                "pmtypTMzY4IcgpYuEwJLIIvadq+Gha7YX/kUwDEWlaSLVp+1P4NbINa57n3Jn+Zn8guv27eQPAT4"
+                "2ZaLhGUu3TbBClVVTywu4ASHvmNMw4wNlOP6dgkfkSX/mp8wFu5K5VCjJY183Mh9DmQ4l6TDzHyu"
+                "Vg5J7CWeMUuQKiyVhDOnGziZGtz+SvWgv26AGIpYngNqSKGL/QF/qLT9mO2kGKN5jURi6kOUfotS"
+                "J8fCLsD0M7LCC0m9jP7KPJegbahxRM06ch2hlk6mqUBcxTXvPgtZwqjeeKcb424vS6U7E7QSaj2o"
+                "6sbXwSSpGkRiIzob4m7HeV6NLJc5eFlmbYHTRHBNKKsdmr80oLiTCACsFs/aeuhIcoVsT6O96Eu3"
+                "vrsVETbDy9W+OM95mD72unu7zCUPLS7NXh5jiDlPwUewVZoJUZg+xuWeb+UwFsNMnWP6x5Do0DD6"
+                "rOudWz0ZbYYd7kgflvEKUN9iQ6gm8XrZSe3EGmZiYaFEFTsds+Fex6e+8YH2zsvFRbSgYRkXmnMm"
+                "CwQD/e7oO6frh/Z8Y1dKiHn2LbUQ09fWP7Jvtr5Mp9NppxgnqGhLmG6Ff5kO0sqlou988rGdue1k"
+                "2TC7dFY9nNYn9LTUEnOXL6eknQfnRfXs/Jao4aVluPbsrLvr4U/OweaR8DCxHR/y2G7WYoIAK7Cd"
+                "0hOWWROv323SVPAQJceY6uJb516OxMhinrOFbMPYePCjNLk7cwLY5VavZ3eZqYBAhanPkIlehGC+"
+                "l3LaP70dGUoT2gMpeOY2Noa2jICZb6IG6/D09xp0RnEhXAtBv9LY6Oz0wpFqLyZSSV+NsX4WKoG2"
+                "y6zdraEYRo/J41rLS8+vpMPsDfOBGlZFVkaWUB3wKWZaFsMlvR0T8nY6BgJjUNDyDugBJ6fD1r5y"
+                "wZLOHMQmCN3anBVCpZW9pWedzP2b9UxmNLwoRXSpY7bAgABbLmSppHysWm6jJ1AT4TynJHPIV0Kw"
+                "icv+6OVN24lh9dUj97dGqacw1Tgt+lG3EHRJ9d1JdM/0BJbQ/jAQGbf7f+ydlNL+0e28+J9+zQxx"
+                "7m4Xm+9PMk4HfeS8ZnFK6ocUcIzxlUlXDGH9HMxyhf7B3pmUzrqYcPgo0zi+5Ji1y0atNbez1csr"
+                "DxSFp7MKKEcvwpUJ2tcptvz6RMSHZh9ICDjXcKGkKKbELrc8nn2NU5RnmgrP44YE0bLpRJFzqxPo"
+                "JcOvFphYnrIUXrSuIUFDkpaBWMgxWe5gEghZ9wvNx6V0g7IVGBqWbZQccKrJI3ap+xWUt/qVLQdi"
+                "1qfHW8Ewr421ks377I9Uj3iB0ys+5n1MWxFUfbcoMkWIteHpsNcKlg9UALdOHAXU71ppsgm75ZmP"
+                "xLP9Cab3diVpoSnifqt6tZ0tnA4NIjHZ1MLN0XpFAjcy0z0xndC1k/iQZOqfHPQjadPji4PW5byX"
+                "xIsCUpjfsM62U1K9ULrAREIfRdMqIwufCTfmaS4b9sUGyWACXgzlINP3WUvqqTA7kCgJVUTrYdIU"
+                "pHHFtbZFigvn98wuDdslrqhSxiVcofDlFAi71/Z7PBzCm25eujn0HG7GRghMRfe7PGMrjB/eIccR"
+                "M6vWY0LR160X+NFowbqFv1LkvuuVwc6MI8pZB8qvkIoBAr18oX5A7HJMD3TF8B4ECQVEeJPuayM9"
+                "XN2iIukNsIPmE1rNIms0PYVEq3+gtt+m0LEqNeK75pj7Hz80B3Jor9bch1aMEz5KNm1z5nnZOkra"
+                "Yr+rsaXI5GlWOHrmGfHIBUWyNW2s8hpILwkPmfd6ehg1S0jeKs2hkQkfCNQ1U1rYc5Ej7xWLHnAl"
+                "p9QnZSEGcBq2k5T9jc5nvlGiJghlObXUhxFHcMfw6b6G5EDVZ4nvTyasEROAUDRPj3Zy9KVPxB0y"
+                "Cnw9BW5i1XJYzLEbAm7aVJHDuTu/2DBQHr0MDQqmE+tHIiur4Vg0nXE4Y5Q1L0dhoCnZVnSzxXXS"
+                "ld6JIN56uEJ1yDubRClB5BvZ3WUxfoOaeN4MFk40F0zdtgMm8sieeeFu5YGr8AIhBEsoAafvpgAo"
+                "oerh0alvcZyiejaR7+OFGNyMRoCVixwwvhP6ONX9pPnUaQMS+wmL+oylxviZV1c7eX2mlvCy3ofe"
+                "ekaHGlgHsC4D/rON9ewtdET74aW+0uOUG8jew6Te6ivttH9+O9PlVcweEAcZP4eqRXIlj3ZZsJ8M"
+                "d9DkO8TEZhuPipaSO/6qdQHX3szpPXkq+ikzd7O+F/Yk+jd9f/D8jUlVEBW0TorxnOVJUDnWNaZe"
+                "Mp8x8tGPKaGZcCN489bIEXmvd8DPtvPnYXEKM9p3QnpoU2tkYsHrCs8HittjN2YIkpWyPjNYOsa+"
+                "FyvQV5KV87uBASdPQJERNLSxvdutokSxlmrGHPRc8FhITuI1hh5jspOClkAkXxs2yfU9/dnwK+Rs"
+                "9FnfMuM7S16QesntVCT3pg1WtnlZE8H/qjtJyQw19rvs3xCIptD0DaUew/XQqDFYj/LIwBaeV0o6"
+                "UhGUIGNlCUdCaw8CEXdAb7/PQm8EcFylu+JR8xRbRmWlEI3k1fYohY/PIgUPeO7N5oACcMwOplzb"
+                "P1vO6avQjJQOzhzME6DV5PpXsnVyS9Fz7Min19oVQ5mytMmipel77AKo5PealLegZsf9Mz6UOmgG"
+                "0R7SBQyXUs50HutM2ZMuHTXMaBQY8XJe3gLlmIbgOYyHxwXkpj5b5iOEpEXfLU8oCK/9yDCMQVGq"
+                "2abHdEpYXPe6v35/76Iz1QKTTEGxFu4F7i0x/oYdOmt6rURxd0ti4wfJ2MhyJWaPMOiy4/uD8cPL"
+                "0UKYVDBF2atzYo+L2wGUtrHNymcP6nrwGJUJjwqJiVC3bhhZxyXiVTnQnvFsCOVfWp396MobhVU+"
+                "fMpiLvk1DncvlAxJX53LagKOTfD22lVQzQfNRLpBHpmn17JXeAgBVqeWseRqeJZazjjrTj6EF0KU"
+                "ArJEGJxsAj+HuerbWTto+qJR12JAjFtUF9kQzjIu912mPpAQ7ruyGsJSSQMws2cIg1ML0E4c2xvp"
+                "xNVrRc41nwozGTj8uOhfLPeaffDgF4V4FANnIxHODF2YHl4Vc0U65IZMkx+drnuVo/srxdWgdMNv"
+                "jd+gHDQNL3Kg7H3a28TMWe9rzrc8MX146QwIhVCdGmKmNAPGqgUpsle6NnnTV8fx87GBsHQKeQg7"
+                "coTPbVOu+kGbC1va20xuZJoVChYxWjgSJqBvrjtr03EbLGrliMtgqi1I16I8HfEDqk3KLuRrc2Mr"
+                "ZLT6RjqNUexShQ6SV8fhsmxb06RM1j3e2ul+DNeMkCseRwf5LNegmu0z3U71Sx3trMg4Q8FQffoc"
+                "x3NcO9o/XHwmVu7pWBU2eOolfBDH/QBdleJChr3sxmyn9/WFfSGYddU6m37QGhX0cGpZJL3S+WXw"
+                "vVdvDJe1ujqJ6DmoqcWSNWzWzuxyNNi+jxBTeL4b9813QkkuW8yXdk3/hrukRTlZVX4XH5iHkAdB"
+                "z3E/bD6RgkFHYcKZdTrMIWfOtCYNSy+HwAR6/J4bhky7a9pCwhZKHLIRuP6SoP3ZnxxTlhE0R7gD"
+                "pdSNH6h+1LobVb0dz3Xh6k5TR48iJhUrZbLBkvsb9aMRJ1tTUGFO37o+CwW7zvOInes2r+lErCeU"
+                "ZllmU2A632bLZQU02Lng22roplB3j6yIjMADqSOHMssedahfSiPctQNwhDiYZU51ANcbjkbbmaCm"
+                "QyE5+L0jKoU8BuUQl2fv0nnBOVfV9+qBFPPdMnlFRhkH3pFx9vfYTE35i/7KAx8Zk5Fx1r3HAiZP"
+                "BblyUynrAxfhhfA3psJm+LBKSDAca2RHAdl1LnmqA2zqVpDUDZqZ4SugfPqLyUR70YOxIVcVUnSl"
+                "dSlResVe3CxdPpquG6mmfsTyt6MHXgtNl84J7FICb7gs4nSl4/Fv4yoKtKPC/dEyog7zdJt2yOPN"
+                "rANf6YhT6qKw8CMNqp5B2eLFQXNrXtEly1efMBNeubw3uthYWZtC/BK1VD2PaLePPMlb9dEcbRa0"
+                "qLuJ6WAeuDQPSbwx3Up6RJ4Im+fxj+IBXeKro/7x6mIDc5XyeVuRYkp9zYuBsptTQMe8H7S8hSgk"
+                "FBMF3UrDS5EkJh/j+ihbY7ZSPZUVgv4ea+RglrsBWKselfq2/Kx02g6iqfEmkzJujZYcPLnoNK5V"
+                "+9s+C2jXHMxCZzDi/vR9UHhNMlZOxzYUAF45NMTtfDAybhCS06qnKx8a4cG+iqbgyNj2aDGC0F95"
+                "8RUrn84yCHAZBRey60zEKFLbtEMHy6GrNdp/svjDGpVmgSN7oTXEUlnfk30Zo/hlOT6G63qtuO3W"
+                "0eb8/Gh/DhU16miwPq2qB+ThZgZGwN5WcpW/0DC9+9gVmG6I0KWpQS62K/v4erLfY/0GuDnlFSM5"
+                "4skfEW8nMq0ORuX2HuehHCaHjOZpt9CevcYYRZWhh+OzLaudyv3dxPIWnqca8dzRSzDv3cwhy8J1"
+                "q6QDhEdgD43h4rbRGExYuqVatiJpbSKhA9IrYFbJAZ/QLePM21U+Pvpe7HiQYZonctRrNmWcW8j7"
+                "GzKxGS1V5JA2MA18Jbj8ZvzlbzM0aFrZCad8T3QRQ58isxhsMbGlcCzjsuivVfIRE4Nmq4DjprTB"
+                "OGD6JhmjRiPfa5YTjoOLNmNeM9igbgfeYWTgUrB9dfqr1OOeMk4mlbjarAyCZLE6/lHqfq3tkJLO"
+                "02pDQiBzxJI8bavcom/BPlVOaHGwiIAIVM1Ll70kSON4ptB1/3xNx2LYUw05hYODqcFilstwWFNH"
+                "WszAqnRKhZ0GJn32/6MhqsnCqgXtFfWUT8USGfAehhYxWwmvPWMsWIDK+0nlhEjOk+rMMa4/3kSF"
+                "uaKlc6L7elf9hkEMxvRYaRmFh0YoPHx4G7pUzac+U17Hoem6OGjtphoDL+4ytyDPquV0ZjFPVdSK"
+                "FvsSCyLT7hivde3/B5rCKzISlDLhXwIcCCcX6TzXnY48c3d4epEqBmvT8hGgGf6yp1N1Nx+r9kNR"
+                "CWDxYHiFWL/RewJXLuZc1mhJpda3Lg/wScdv1Lr9m3j6eHRTzVyBL381K3SHrYWN02LTYIZNqr8D"
+                "WsPaNfOBXhsyhYh41dXvoedb23z2udyBpLZRI0EznR1MCWkOLY5yKy8srWY9EGzzzdJCD9dzYJ3c"
+                "B/Mt2sEz57ceAnXOuqdwGPKB/LZI8GTjtPsTlxMQvi4mTqxpZCPfhgV6GqWtMd+aT/urazwqJZo1"
+                "GiBJ93HFwMxctB3NhOEm8sQjBEzFfAXCycWCZqo7Eud+5gI1290hnEAhBSbw/iq0ZsZrSYe/XSJ9"
+                "hVWqESgwlkIWoOlj49u10CF6mjHpoBTuPxScPlIkurQLwWeyCa+0SyEnNu1iu/HaGPNNAGpXtCxy"
+                "7tI0WU4ds9iWLwBjSFrhzLAzxqInxQyc0edEkwH+Ai9ewsBm2d8oHxhcwMg3xu1NRAxNx2wAE31Q"
+                "2wHomVrCg6wamlep9JAWM51/nBvrxJlH+jripZ5x/DHYqiX8s8yiB50tcgdWahvjLMcOrPbepu4o"
+                "19V+wlY1chalEdLzZemTbA61EQYQepniI80PVTMEkD9qX72SWtMZa9VvH6hCSOh6WIZQGkZxzKQr"
+                "2bDq0ies9X195LhcjaEmmXse3CdvS6hF6vX1K59Mo/ANyoSEE9l9PiKuIJMFNNLlOkdV3orECMbt"
+                "pE3Loin/nALg3jynWr/gaX+qh0O1AkhaN0aTgBBqpiDdyLdrj76VR0Dyhk3f+vYIDiNBH5ofCcLK"
+                "DOq7ESEOPI/Bqu322dHMIEx2bGZ6rfW9RT2GdkgWZzPaoR0S9KnvR2tPHu3+ws0Xdx1LRUF1Z6Pk"
+                "2AWxdB3rMz7Ciwp4rIuuckWlbn008WhszWU2KdP1k9spGGdmgx3sljrJZ2g4qdX/RBf7rNqOy58Q"
+                "QSGAu91MgEDwAACQeMOvz/QRXjHIg7E5531zqGsp+Zyz0AYrmhy/VyiYVihy9zkdhnhMJoWnJo6x"
+                "9nrTY54kPEznGa/mlwfUFE2CLrxfbT4mDjli4QslCvquTK8ddkMtQ1zW9dbKy4h8B5ljjjoF4Glo"
+                "HGioLl5oarE97/dbj1qjposBnZZNNCAoWaltVyo2rr/3QjupWnOguzlhuti3EFon7Ao+H60tBmpt"
+                "/awPASV+TiEyZRknJpbtxiMfWZ5LPignvFbCplCZQz/T/HorjP5Qc+aue1V6wnT6LGICVWmh6N+O"
+                "ex0R2WYOtVoXZq/Gp2OR0GqREKi06bMCdpfpJ5gkwbqJ+inx5xbqq/F9bESuB08QjskbO+/6ToUW"
+                "2I9D2qmibW9zSC3070wPpvddUfd80M4hAdsjJBPsZlqAnbjwYd57vZc3Za9sQk2ew+n1hul8cvgZ"
+                "Pee5Xn0/FDh5jLwGmmTV0ZYQWIt1/+T2nroMsYUcfvfuzgUXKPdm/qh0+b39bHICP1nBA4DpG9hs"
+                "aGyVvJ6wpWeDDp8zYogkbAkL0IEFfI2sK7S3J/YNT3dhmV41mnJcGOFDmMRNO9vyDGzPVBJeyqE4"
+                "OJgoREPtUwHumiZ4i5bRHigKLx8UQC6vBG7O4LifhV6CT0t6rG1gjFLf07B7Gm8hewpbYVmsve4n"
+                "zec+qFCdC9Usc4XtUDdjV4Re3O+Wzk2/K4AxCPrFcBj8epILCu143lI9HaDH0Ulhzz5yBxx6dXzs"
+                "Q1Ld2/MLNOE+tQseZ2AzPaYJQH3ZuigtHdsKOV0Q7i1R/NvuhBKjNeHoY4tlNHoLwcFSZ7r0jK8B"
+                "wgPkgjuvYa5G9D4MeW8cWs00rRIoJkr9YDbd6/Hh5wbRBZ5rkWtYkQs7ruqcxlYXJNXozEzI6jRo"
+                "cHVaFjAS05XGO7WKZe130iNhAwMecfOkiHKyNJbULbnalkBvz9wdnvBSXL0Z3DvixcoBlO963W3s"
+                "pLIftXyHU47WepApjCuIsW+8iIuvYaPzDhGmyEnrkpoGIVqMru2GbGvbUztXXuFJYc5p5t0cPJrk"
+                "993Y/6uybtRP1SIxMpV5OhSMvJvK1PVzztfaW5wOyVl6A7kgBVvDL1DPGLP7Hpkg33rUZ44Prz8Z"
+                "EoeJ0jlpFEUNXHO2D217UFF4qRTdwAOgJWuboH1hxb+Rk9aW5QN829IbKAWXHhqkliMxBq6z//ot"
+                "n9FYT8SneW74FLp02T4TFMC87dK3MXLj09uJYkcJRCfh5IPbGbM6l5d52nVFf3R23Yxji1kyG4Io"
+                "H5UX0aDxIfXHZl+iLJLdcc4ow+267ynv395OlOkopqt5sn76Mn5Qp5w32mkJ91MeO15jmCTb+Hj4"
+                "xJpYUh7p2uLKtmf2D890Nz2Zl/Dqiuhv7HMPhBVe7YYbrCMqdLSwWf5ljIyumTSP09mmjqtRbNYl"
+                "KvxedpXDMDIYX245BNPHjlbeIvg1ObEBL6E1K2UON/LUb0ftWml/c9EDa45oqMeImzPKwRY0yEqv"
+                "vPD2xPnh+fGxHjNMvqLH3ILUzoZgjaqjXH52ORCvnbD7HOS16zNBsKC4JPqIJSsL/5q0cE+GQI+1"
+                "7ikQ8M1twMtMl3YeKu3Ebxk7E/TG4AlbrhmW91Y35XHYy97w/VsIU4dxhk5NcCDI3PBe0moZNU0n"
+                "AgM2EYGrfhHzwjHRnJjGZtrxWOl8ttNLEY8b1GbCZ9pLmPUz0McoHeui02MzldnBldL7lrBPUG/z"
+                "SaAFMzSVt9xzzDwxR8feJKag5sS+WNmWW031W5roEKUQDulDSx5CKkkgarQ2gOZ3h9QCaA5q0dKs"
+                "AyUmG0xdbCRkRSU9IHSjoTk7mn1pTmG4vbn6auHLM9bvDISgiVCDYWBUYcjcFM/JSqf94dtb/hsq"
+                "JdZQhxoFXMiWq5NVWOr+5f3QupxvNOdNlxEA6K42dCDmX7wWzenkfuewAVYKrsqIdnXO5Bmo7Hy7"
+                "uSR9td0/gYnVw9Myrh7BHreRGCZGzYRdaR35/OUxepjcQgWaZZkpIrkDLypvR7OW5aAV6RBB6j0e"
+                "NKQgtU6rvXURZ33bk0G7NU+5LauBId3vjLyxg5ZUX8v5Ldv8hpunhRmy/f0lUsaY2Nkfu3yDm4jx"
+                "qdXCtlMKc2BxCva4VHS/wnpcz5QlByccSYMx+OHcYbrQOo7mmmVvuR2ZimAQqEIFMtKwcbY816lW"
+                "N3WTJd1btL+/lP1BG3xueOlrxGCUucNWQ8jWlyrpYIQfcu8jJZY5ZoDxDS9kzYZqZ8nlEL9jmDhz"
+                "D8UgihE9xpQV513GFT4jbmRYUSUKrSTrVqODhDGJsr052neUFjLS5EnMtGsR4ofWQqg27rnf5pnO"
+                "3JQFSDBE7BaUKUQRS4iO7Teaj6n3sNEJqXbPwOZLdoHxuvqcrZRTYm5HMyYcl63DQ2CEZGgjLm3+"
+                "Vk4HjPhWwp8jYEbL4dHetS6vTdTtTOwLv4fPTAYoLU/Zkh4yxy7j8UEXOLD0M1vbApLzJAFJRnsG"
+                "OqKyCL6tnkznWQMCyF009Qxmkai2LJEw8G4v+XWzaBxIhtJY+HDYvYEy2IghH6UsPk2rfPD6DJgB"
+                "zycAEPOQx1hIsaBXmylbrTdYv3F44kNDtMAETsL3kl0AMG8filb1SF0A3gEppzUzijym2KFkk7Ve"
+                "G7LmQ8xSwnGYG3AajzgyfXnGyeGNUNdy2CE2fBLc6x4Q9ZSgzkajM43XXW7VA4X6OgPcpPpZyxl0"
+                "zBQCz/tltsOhTL0VYBPal842Ab5IpgdIo9rYN3HtB/zLoNKM1KtN8xEMDLhjrlpNsBZs6YSvwtET"
+                "JtpyGtnfRTbbZXKAbv32Ruf+yKWEnwlP8XsIlhstfFSEl3SrHRK5Hc2Ce26k2uPRC+rZ6rhnvrSm"
+                "mpxNHPBq5caV4Y0yMPkbYmZJ+63qmxrLhJvhsK3bBrxutW3eN0XL760ACY3HBCASc4goB6wesobr"
+                "nkNtrZwprcEOevokWx8y2iamuGXbSHZi1OqZ24E3J6BkTHX24iTkbyCsU/ei7WxvFoxY1KlQcsuQ"
+                "xTBDH1brT+zffi7RWOFI28JxxurH+NzFT1GuG+ft6aina50JyBGVdhExgPeea/+nbV7Y+rHUT3hg"
+                "LgNQjIAlOJhtPnPrB8ic5esN6mUxsdENP4R5l1/u9bKgHMZiI3FDPqcCOjZh3IqoZH1c6sYpW2e9"
+                "H42Jw7CJdTbdJ2FDQ7j+0tZ8Qlt4bTOWYwSMJ2UDfO5qH7x/bDna1t/z6Ao6r3nBnGBZcQAhwnux"
+                "ehyJQnAaS3W7zErwwrtZK9VL+tHbWR8K0Aeq1UDNrGsMxUExTmKzG3Sv209owhLzMzQtp8Mgm8Fm"
+                "p8U4788MH55KF+KsT/PPqjFPUewYsTHg1orfaBNhTK1i/4cXlOl6QczPTTCZF9+iJz6h4Ua7kELY"
+                "2KQMIZo8NiyD9ljXinJGO7ewdHGANHwLEomcQI3Zk/H90PkhEm0JrwJXdVIIoRoWSTYRsZ/zSLwR"
+                "7ecUK7oJlsy0a9xFvDZ9T+XQAwDpIElMUqkNHoCumU12jWTNGfRUT+Jmnao3uNah7Aub4gzjKl10"
+                "r57agfiJ2ZPCMy+8JMfVCyniYjg6CVxa55L9fDoH854pLVRONCaHPbisTkR/bfpwLwVZtt2vQ63h"
+                "yVG9k1+WLGunryshN3qjz/mrKbIGe18th9uTEJ34LSxlrxGKaKEZ5USXHr/UZpyY9rd+rqrwSlYC"
+                "oAHrHFoYNTRYUAY9mgjs2uf0Do0ra1xOZngzuTpQaA1NGQlCyfs15sMBZJBUUg2kx4q0mNGxccJx"
+                "+bS9ZnnrmgdiNFEwtMw2IkjmBl4CTpir1bMpewpBxZryVKZBBAqTm71gO3bgLbEhM7phILsJHCmA"
+                "nKRFA+l0Jk9ii4Z3e4lKtSxlL4hQrYK6Pzg9PJ9DgywN9yUfg9HmamixOa8uKKYzHQObFltAH9Kc"
+                "pkUBeCVirRczfFutgf4gsPCinoYpfJPlvwoyMzXnkbk9yVxRDmckjZ4FzaQgs1tp4VdcNXepETHz"
+                "oj/1B4GF5woykJva1i512lbZPEw2lsZ+zvzG5GIUYRqa9HVyHtAK54wm9Vap71wOsbI61U54dm7c"
+                "G4gg8FbcdsfUvea69Usq5kpasYCPYil6le4EZK55exO1A8tJCgU4CRqmC1XQciAcl07b1zcfimxD"
+                "ipElBEltvrqH3Hj3CLzmD7uc6NMvHdZRqOY5Bw/mPpw29fKz5VCVREJkL3rUOQcxx6dWyfj0e0k+"
+                "Y75zxe/OPBufiPEk0CKVnQOKnLS9ac4uBizqSsvJfSFtbNt4rusuEz3SXKZpDZMbfrmhXBnGUAni"
+                "5WUNanfJb6dzDLZ2VlgJkpQxb9DvNQBKrOm1P3c5nGWs4SvNk/qeawjQUlEMq7S9aj1koWCkj0PA"
+                "O88RHbZ2KhlT/fKB2gk7WKeaaTBufbJdoM/vyRBtrcYu/XiQE5tbMC5o7ZlQbICBbe07Ymj6Vg8M"
+                "vkqSYszLdjbYvdkJU243P1emLyL7vfY2utMapd84/4G328gs2Rj8erEPlg+v5vRD6CS4KfZikTpg"
+                "lxIvJdH+lJPwjBYO7WafUIBrGya/yj7qp3YPRoRFw4vbEiaBSx372Cl9dJL9LvNRMcW3EL4LraTx"
+                "8qB7krr/CTPvJy2HfXmnHIacbZvFKZqqYp15NXmCveyJ811I7mIS3Jo1Emb1NkJj0jn7a7fTjho6"
+                "M8Qz5xifiOEa0sVdpGUv2s+CJwjMEoNjbvOBwWC7M+0L8YL2ek7HjCGevhYBw/kIDaG37PSJtOYh"
+                "+teshHurUMzfRItpfCW/RwU6WWXrcvTMXzeY/ESCvxOoplmqQeLGBrKKaYOv4/Mgo3CfGpV9winM"
+                "E21nIk1w+TabWlgh6ZmKwqsbE8bRYTNrWGFDL8RvJRsVWxsz5+OBhXCTmOouSz7W5DnMwWgZFfQn"
+                "5g9PB6KDg8C8RBrCObGaGDrvNDPXQ+IqFBVLKP9VuYlTD8Erztz322ynvDsJn52cJ6Sp0/zQ1D9N"
+                "hMhomHPd/q7+m2PrqeQ1dlcR4axKN/GhdSTLl2Pgd7BeB2Ni+r5Nk3Ixmmwft9v+6OVInnF8cTQF"
+                "QnXa1drxxRnX0vrgz8QUHiXGG3QyZyGgt5yiYes8/X0Qy1Ea56AEWPo0UyQkM9kme8mkHldPrZdz"
+                "MR+guQmV7kS2ouJ3T7GkeX+ir8V87njvhAsz5svN+Q1Sr1ZS2VR936+0HNop5BtqaU494IkSVofJ"
+                "leVrXbbNvRwOQDj9PfjKec5IQ+9XDTahj1x3+lnagb3NWBCqNXnyRSicE3uMge3t2d9XLw4U6aax"
+                "QNIGVKTwprhgwzW9N/Sxkh8iOSG1ZGM5CByM0ZW6Cba9nmMJcosbN8wEfEQWdCz4i9GilPfKx0Ee"
+                "moXM8bDe3wXdtKBKX1u/yqHVFLI3CuFUt+HEG82un3OV5+z1QJIkR7IRDqkmlNJAkDEMzZ3e19Z8"
+                "Rkt4zpMJkRcJIyfjRUIWavz7/gK2dVmv5RBHyaH0kODzAg8raGRZC1k+Wl9zOb0e6ZNMnVctHIoX"
+                "0/NB4Aqmpe4l21GjCXKIgImDMiPBqFAKpa2dJj0hJrxEs9GdDKFP9zDC5GDxEFv6hgJaOhl2WRKl"
+                "3IuspjK8og1Ic02IvebjcXo1vA1zKA1UzrUgAUpCQXY36Xvjs9q9xH2uoWKfXe26wBuioE209n2T"
+                "dyKl4dWsIst3NyS7TIWIoIAyV9Ov3bWN3IJ+cV82AOFEYqQkFhsTXge95aPevAHaDg7HxJDnHYr5"
+                "5WSZV14M2N7KOZvaW+mE2bvUFskSc1SWIIt9sP3Nv0NPSNBpkBjGauHHBLm9drniWjt0uKloh/U1"
+                "fsu+s4wMatLbfX+jflRsBarEPbc5htqwM025gi2IrjDf00mHzdRYUb3NS9h+G0ZvzXxL/dKaS9L7"
+                "FMy6ikExXNz8iolhu3mMMbSGxXrnA9U2DRo2nC+MeQCWlFWE1C0RW5/7if3Dc7Iyyv1ObU25YJy3"
+                "h1vF4gn1rseOY+YhCL5zndbikX+gyVYWLaH3fDQ7U+cVnDCRoXNPubU02XjH7hD08q7+B2UoVKuD"
+                "Qm/oOWbC7bCLzYrtFeuTOPSoxkoQ7e7hIwakxxq+Qpe9076OQjdcNhLxEf7PoMy4dFPKuwDq/a10"
+                "E83CT6ddV78VAtTVYAc1l6OUTg1TQkNQwAux4F9Sn0iHJUoLjqKU6IxxZEW4TAlTv25MPAiEf+/Z"
+                "XJRcKH3p+XCXEfKcyrdHvcFUIc8PtPJBSkkORWcwWso1ZrbVh85AKjW701EGrPYApaRnbF9Ie0iJ"
+                "Zmq13hJeshp6lLeUPqWUj7LMwHQowAmzGKUSBo3Oturb0NTH5l7QBu6AyBgFBRRnWlTQHS0GJQg0"
+                "gtaa9YDHZAUfRikjyywRjB2KIr4+YzuUXbXz7cExCn8zo8CkfYA+uoIQpdSPC4zpnRhyddUJpX47"
+                "WoFplMB9nOiM0mOt8Y7vxNNNHdMN463UcUDL/v10RImz8AaNMG1zrHiUlAkUFH/Mur8R8bFjDNok"
+                "E/HptwxXV/PW6jAnWYseSZOM+wCVWoamSzdx8ZimN2BNzf1ufyfSs863d3QwPA8+qCuEhzPjiO7Z"
+                "BJIvy75VaOQpl1nBlTHTGDxmtv6VmgLeZb1yihjji8/6wqeYMEUgUnw4rF8+fT22fke/do6LcGCU"
+                "BKvkui8jSnTsyuoEMQCyaekUCqpDg7MtQ2LdYe/B/OEZJAufG5awrbtF2mE6mJZtX26RB4LC/XI6"
+                "uxlhCO1Tfx2kipwdo2j76ZhOgnJdpgyRufLELdSdR0eRftmdzN+IIvgk0nHLG20GaI3A47R03meJ"
+                "v1Y6/RydQ6gs+ATepE0T6SekFWtdPSevUoMSWMzLjH3TQDU1nfwP2uO1lDgfINJhFCypLXdOADVs"
+                "mgr9o8plL3E5wT/Ct295+0Lz1f972faCLg/3jrSqofunkYncwFbINssjFur3seR2mjO5A4+HthYk"
+                "PiNvYlCOPMPRlHY2wv090kcma4NomZbTHAAate5nYdNk2Q8rR0OrK+OMsFTLGid3PmTe3ltjSXqN"
+                "e3y29lH5hKHVWy44nuYga6Tq/YnkbT3EwdpMwEycWwsOlSbw28olXxI5MBkHs1RlNpZvoQ2M66jv"
+                "3FP0VDHID3mG7wy4DzADKCCPVbm+yHzQtozh+dD1sYKtATU0PVGjGrYd26UcUO5cUb1d4Jfsz1Gm"
+                "iXH/6JcV69nMnj+op5lT7BEVs4cSpxqWXi7vsx2rieL3p9mlH7cxlD2yZTHy0aTv8Cb9DPNwOuhU"
+                "YaKphhcq9epOBX23lylpOnVgmjPZIvNGAkAjxiodMa7Jflql90N8njHAu3nj2zJndWELfzntejDt"
+                "4MlCzN3gsMuUhusY8+ia9sFUORDlsLMJjcfeaTILOChZVtVZt+Sy5jMrorteDtS2+9RcBgxZQFNy"
+                "h4K1WP4K3HygvHcMu4dGkFigR+JtWNwIdHJZuXxJbLP8uIEdmEOC4qbhl2vvtBmRZh8lrccy63iX"
+                "Mn2sDYzQFfPFvtPlXbZ3QcRAxzaJkDOngS+YhJrupXjVfhLdecptpzn4XG6TDZsdANkua+OfSe9r"
+                "QgXAp4m3KynYcshjuJb9kM98Hr6w40HxrpHJawSmjLquymUzPZAUXrQzgu6Pi9djBXUUtG4WlS4f"
+                "KMuxIQfylzS1PbJB2zzfKX20drkwH8QTXo0Ux2BQ6GAST9Wh6kKIqdXLd8qnzjmCzlPAX9U9njpk"
+                "4Ww+Xa5Z8rmUgoYFaM6zec9xwshA6T6i/aXYzvX9lKDArDCDTePFtF/xLpNbjFV3+fbtlPbCkKPV"
+                "NO+6PvW4Qdsp7XJ5PHhAPO58wYSLTMDuKnUg4MHP1Uo6pA1GLjz1T8PTi+2FsGU4OzAV+o65C8Il"
+                "8ZT3GK8RRHajvUgxUs3epIXP8JAp14q0ST2l1Ykz+Nfan73I6WWMse1RUy7hEXh1anWPhdrzjijP"
+                "CAxPkUAKBRuoghnNXEA8t91mxrd7Q5X8je7ODErh1WnNy2jLBN/mGvRLeV8p+GgF3F+1LXvAGOi0"
+                "nE8NaLw87QFwB6HNFDzZEB0D4cYloy3yXbCGZ7YQD/MamMvpkYflGMUsJivgg1M7ayz9lK/jzxmq"
+                "unOESIJ5X73Sq/lSv9Z0JiCiAftn7SETVQPIFCfNfbSe9wutdObIbfoCF+q5nRlIvECNXC97/0FZ"
+                "4UU67qxZzGHKHN0wh3OYdpp7h1wCQH1HRdXY9SMfo21A5S1N8jkQuj6jngCWDuv6W8zBHTShBkLi"
+                "Y9hAt2L88onycbO9pYtXAgSdkJi4qZuUvKNpLV9eIaZRQVcrO/MpRpZj7CKz+22XH17f4F/OeMG4"
+                "xpR6HiEJyslQEt12Y64ecvStFUNekiJbNFniBFs3iB9fIcXaz62TJtIXDVdjm4NBahm3peL7p7f0"
+                "tm0P2bIAf3zaKXRZw2Sz71jc6G1vdPasqcX4fzNDCHAX3C28tktwb3ye1zTYwS3tesioNhNrbR+t"
+                "Xj5Qk0MOGaGakRTj6pWDmMYdXQC5PqueXW+e14JQNSWPeY5uFCewS7vs9JbfvtM1ZU3hQu5jiI4L"
+                "FXFr776HQSi18l7teQtYhY250zvDYtKHf1JLe3e2+gpHvFNYk3C9K1MLLRAN++h2safL+zxygAC5"
+                "Ag48fcpyRP4Ag2In4q5F+3FrXG4VXb5JqekhHsPine26LREp9XTaHGfcOwkFgo+aQLmyWYch5xGS"
+                "y46enQ6baKYu5dUSddLVoYAtsNkekZtj7hfR+dBA2xe+k72GsxtHmXcFCJ74QrxSUwkOnYTGgvkn"
+                "oWaCP0y7gFn9YEDPXGEF3UKZrV4wclPzPSb9cqp6Phui9NAsNUSyxg8t0e1zmwjr2+xY+pzM8Dqy"
+                "gAQzA1Zko+yuLVrL5VnrWWHvSRLlYCma9KtHg2JtahsRv7TPe3s/tragHL/am1uu50tpkkUuC/bz"
+                "7YRbPaVAg23wD/K8UCZqumYAiVI67KTdDN4uFxMKN0sEHmziuqom2pH3wnQqoI2uUg1uso2HlGng"
+                "aaF6Bxd6RnR4IqMPtUFFU8YYjthl6vMBJhCqe8UTDK/cQvhiZvY2aYYRu9BGuTyiHnIxDHuqIa43"
+                "VZTIt6y/O4Idx1o2Hx57W9Y3ZQCtBosju1eIQsi29yNKp1NHBEtUarulFKAwpFHrJaZSqt+TgQU5"
+                "Acy9GgKrGSAaXXdUO+p4m9gtZr2D822spgwLc+Ps1vHG22XV/tq8564RBhQO0T97TwSOYARmygqn"
+                "ROms2xAe8iERYbVDdgyhGdZo1kob3iCiI2E7JGWkIZdg1ANwfGwI2y2gNlhIxMdTUp6hQxAjVPhs"
+                "SzryTlYymzLI5roQyYkoyoR3Ul3ejGCIFqvLqxFLLi/gy1m+e8vUjCu1LkLbnPlxJwlplxhAp6NI"
+                "PAV7MkeTPpnymTdVrcH0ccGOiE46ThPbkBJNHJ+hQCFk6rh2V1+W/IbCcFwu3BBdsk31hTxqDomc"
+                "y9dqp6LAOeToUpnO4DbqBA9jct3ZvOsAov6NZv2kUqUyZ+FLRcvQhWK47tYLcXqXs9vFAi9eCskH"
+                "i1ewuFW7p6iPY7ZZEPTcSOK56YUomqFRDDiaqsg5PXPvl4/Gp5MVHJB2TjqFH0C4YJev7tuEiojl"
+                "y/6L/XgODjxNTc81t+HSYunymfh8RMnoWaBkTtXDEuxTMpaGmiDaPrJ8kAQ6mSbE/mNcQcIMz52j"
+                "dEMdxOWwOQqUq+CCyesNMNhqvoNLbvvW5nqcVTMUl3MIzJl6YEQxuxJYrG67PHE70oKzOYh8ES93"
+                "FZ4S4tCQcrp8rv4lA3d2dQhpYA/TXbQgIBAseydJOiksKeRTBLqEMNGBnAwc7IpcIrXQYWt8ytLn"
+                "ELAqNjcM+RhMkrZLVvGKB3Ev2kBgJOrE9qLMbg7u1SSX55Rjt59peZAkdD/KHMbUBoMz3ZU1iR50"
+                "HhXztpFTeh6ExM2RhpY3AE3yZSP3DpwCUTbcnd33PUNByWF4oXZ5peVArqNODkSS4CeNNKW2+ZYN"
+                "2r0kqs98JV6oveR83VEmwgoJK4Nqit2xl1XbiVQUlKJywBSjBMtQNVdvarBcEl/5FkwBTbQm4X8x"
+                "fj4qQTEhPL1mVPoO7vPv7MXYUlrHbJYPqhCO61qN3pflENGEaFsED8O4Ou56ci2rtBtPpN/I+W6I"
+                "9XXZImK3MnAEuZBx6YEM8XxwFsZjcO/rxeFMjHl1F4O7YBKkeq5rzOi8gGwwngq2tZb/C8RF16L5"
+                "GzdIDQXzmKeihZe7sCJv22wiLe9JVTO4aTj1ZqN0h7OInSljUO6zqc8w87ssF/hQStymoCQOZsab"
+                "KO2S42n7hvFBC+c9ngRHXHGKW4r65WjqkQv5LWTHGO6/PTtbCahR9VmOzmkfz5zOjGTRbJcpGCzT"
+                "pVg8Po8/ossbzV9BfXe5aHx5qH5mr5My6LN+oHhTKCnz+T7F7Fj0I2wuM6wX/atV3WQTesaNeJ47"
+                "lNl3bLPmu2VIXUNeaev3eXF41CNfpDUqaBGbwjoFKdcqX5O1u7zZfCYXZ2cqvg/6rkU5LFbUaKZl"
+                "3H60w18+0yYOORiaWn42qxmDHRBKKZerOdfvOCeGrRf8PyxOozVDUDfP/ZJCHnpMjD2bIbo3laOn"
+                "L0C1uedm+cRl0X5oxqZxneYiS0M6OMTWds5m07O/V0mn6a5rEIJCCxi5hRI9vHZHzKINTtMTu4mX"
+                "7xa8rdlUsNQPlnRkE5Dlo124R1SOpjIo8t5Wo44oIz5AoxqU9QsfkB64Eq8S86pQaQ2if5qytVY7"
+                "6kdtFyip6HvQ1+eoQy8uQIRxwkoLGxzbVXmPY1DJb24BDbQzaVszchpjJOwZb9vsUirltMjVsPkO"
+                "IMmgaIz5kFWpan2vy7L1vbMhatIoHmEXaQp9sB5Wx+dTGWetX95nO5sWQxuKcwtkjm+dwwDLU/Na"
+                "d1ZR+jk2OQGumaRDST3Mk8XvgUt98hVV4k6cAHd+ZNOmpwer7vBvypc3++A98WLiH/q3Jc2RBI6R"
+                "d2OgOHZyeU4+JTUFFMsJz2Va/DESa5nmyKwkX5aVt8zVFrJduK3VxRShAWbWu2SNxP3xq76f57QL"
+                "FYNHMSg4fnMBPuWKb6M0oZ2p1HymDiTRKpY80R3E1maEwGKQ2l6ynCXokHXnmMCy7iymxdhoPcY2"
+                "2o1DeiBLxJr32WmRK8I5loSzsWPHrnd++TbtVJE+B2UnT3FLdHgKaNBcLxBv7YfaareMEegUOJzx"
+                "V0Ohobm0Wrrcz+1AfJWjyk89vAPVlE3glGBdznEpbbIRveJM3PvYAhlMy2Adc06anW0ll+FQetB3"
+                "eC6kjRZuXPO2HZGsVlhQbuV4ogdth9fjbEE94UV5h2cyh7fQNkwgakfDtj52iFox+prjYfC1EVBZ"
+                "+z5D7bXy3f3+BHiZotgplkOD4sPOweB2Actb+cZAvWq0d9p+YA4Ft3H5pYuHN1Gr78el/E7OOE5g"
+                "jNhgMIYAjI5iZneX7KmdouXBRgDNltc0vIYJnu1UvRQSrZ+MiXLI/+lsbpkVRQXAYyofVS+33RPW"
+                "xBNAIhwea5uWGTXG2fzst8vbfGBLvGTDAijAVJMfJ0RqhSOhXAuoByOK5zyUMrVCUl8dAjAZWF3j"
+                "g7fqFlGXL2GOa3jCGEqQUCyiQ3uJHZIoVS9PqidlKbRyIIMemgB2cMFrMHDfUpILZNbze+jEyoaw"
+                "cIHMq07JC6tILIZe5tCon+qy2odCURcQwnhezBNhgFSZdpTq9UuZQm/lB6MJi3kfGBWUUf97vTxh"
+                "e6vfLADwudVpq4Xxtmb5Nxcztb0823srJONQJih8oPYsNCXRm38U0X0Lc0qHbRuasrMSwKMBItDn"
+                "AOfK59vWsgdqKe4dAMUzXQEODZEElZtaLyvyG8QxB8NC5kCXSZs2GGfY/Xs1GiY+9Z6g6YKrsBp1"
+                "4Sr42Eo03NIeA+ekb7633eke0TTIvplWx9Kijs32XH91fje3OjXUxnK+njWsgNuKEZzNXrbu5cpR"
+                "8c6TAxYFjAEL0/rbmAvFyDyXVQ/nmjTIldJojdwxkFK73dW6P5effqB6RxGAKYXSh3WpsAvAWtwy"
+                "Q8TpUEM/QpAWXgKsGT1bt7IxM9z9lE8oEC95dTxV1HD3WpwJbb7usth5A/f8QIN46acu+LnRpxxp"
+                "g7/cgnaD7mjJxE9jx2e/orhio5tuu9/xEPNCIjZezOURj+QeHGTEvYvjYiORMucaLEW2TojuVfVc"
+                "khM3eYrfruYbgRalm84WoxbtXfqFG8X9gffnza0uedep2eA3cuvt8rjf0e+6NYwKlBDULBPOUisN"
+                "HMK/vN76DWlf3GKws4T4Y8MbDvLSrhOYjpVZ+dY9M5bQirKwB+dqtT1cR0Td3VCm/o3nBfOVUR26"
+                "EgA3tFwUgzm7G858OJsR0nUa+b0aPuzyJ1Yj0wdtRx9iPtXDu/Wik6scJHivcRv7sILZEF+elA+0"
+                "mSjFfR+8XVMtDIt4g0FNSPbynIfXFM+myxLdN5pdC99x715ueWdHkN+x9Rl1zewG2s8MslE3huy4"
+                "vzYBgjkfS/SA+tcCZXVuMbhRngtcFY+Yj4bZw+SDoe1lQu0wRBufzJDL3PXynPW4/qLQkAofTRmX"
+                "AUpQUZQ6W++X+Iz+4GiwX9UXTkXBEAP8h3kTaphPHcx9bAFTXeGH5QQzzOQZ2UTMSnTfg5IObLLx"
+                "CuEJ7QAmJJSyXwRgm6/16BtG2Zjxww3obuiwEwqSBdfLsnzUYacgaEg4jmWZTayEV1D7Jd2V84kN"
+                "NKu0TAOUPqF8w2sJnpVrWT0UhsSUfQiWGuodRmaQWimaL2ueCrYatoRhEg3ZQZuW58hhbFKnXjhV"
+                "LOWdOYbXtYF/8hSWpYJc3f/ggg2yvB16KsFRymF/aecTpzVT9LLksl77/yu70uTocVx5IUcFiYXL"
+                "zfr4LSBBkbarLHy/ZmLea3ZZokggkUtyaGMVFQiKQsCJvOAFcG2D+tZfvW1xM3HGOg+cN62BWqvp"
+                "ZlFlmB7z1WWPb0lKVqCFuDAp3O6EhNAqGS46x4aeSGqWBMMw/mEMlFBOII5g1ttV+l6W0j19g7Kb"
+                "aA3uCJmAxnwUgx/2ZpKEyYq1PDDHjyt0Bv8/bgHf6veCTxlk5hQUyql5R681CFYgpJPNKCL5BwGu"
+                "G6jxytAMjv5q9ZsTlZmPpdtTKqCVzHGMRie+WFqE8Kwhm55L0lMOMwKdtCzs2pqvhRd1IC97yY9p"
+                "MD+8DMJGqcVg+Qseq9X2DxkXbK84H+Z0GCcjVDIkjmSeRLDp8gtU6/FNask1ETCVuX3IDABFppRB"
+                "xGaMsGFmekOA+OnagRSlgO1MisMLHxLPWtjwMikl20YI5WgCJ+hux4zm1j/1fgzR6Fd4xbtv0Yc0"
+                "oOPNoPwYrgrNlLr8dBxsElJJxqQ1KFB5LVkjadBxHKpb3kSqqbmc1R9gCUZOnHH8ALc6cdIK5YNF"
+                "Rdr+STlRJ/QnNFaPi1whdBF6UGfplyXEpxxMjNI44qTsM9LwuzJHmJccj3Wki8Yl3BZIyKY4WtJx"
+                "lZoeqx5gjM5/OJsWJSvy2Hw0E669FSDPPkPbv4UrITSBBochzlh6fhtTdotl3Od9+wMY/xVV1suZ"
+                "eV1Xqe+5hsag31NVavRwrkTjUCge7PX2BHzP6SBA3/FflRrn8jcAixaSgKOM/kswjPDIdD0upibp"
+                "0E24lFWNJJfrYYYBKzxj5k4ArtQ0zcge7uehQSq0sExMw6vnFHc+oJnWUliHj1f90uiRY2p2I+C+"
+                "2VEwWz1eUU8JPRrecZCyXXwPDdn0gwZQx73meEzzhGFH5R1xIDitpvfSllJ3vKSZcvO9KU91yTuM"
+                "64HoIbMQEyv796bvKQc9Ai2HudHtkDBwPiGrcMdPVnobb/GzbJphbYe/3J//XDYGLhveD7LTw4P0"
+                "y0S9TSg9zjxaGcVkGZyVTIm591DndJTpVy0hF5p3AodfWH16U6btuKXeEB4+8V3QNvAMwNSi6VCp"
+                "eGxkvf4vx0ffNceigXtDzMF8Xg2R9/S/YRQ53lJLDwmAOrUSAbEWk4rIw+qhQ/3w4KRfzIfPWtQG"
+                "b9QgP7ggE5NAhA2XTcyjPtLqFrtN+pLcRFAOAdxgVyuY3+8uAnpSOrhSObUG/2OswOrKLSKe9u8d"
+                "ecsVkLxpOXNOG40j08Y4C1oPlHfUHMXgTjjlm0kYQblCHntZDpU3Dcrn+oD01iNW8jpHe8cRi0/h"
+                "cLamwVmuspfV0F7VGJ5U8ysMMyOTu5Buoxwa8r45+aH1UMgdggsw42iV4EXQgZyNf5BmIHMtJhAm"
+                "y4bMScyYpJov6z5aR0uNOWyu7CdVyHCuH7uinbod4cO8c/ZRMFJh6BzOHroIdYY3KpJPrei/yoDj"
+                "ox3jz6LqR4SKnzGRpuHZuaCYFB9RvOhoL8Z8VmbzsmKJmaFhsrCQYPL2h/UYSc2SrVRszuePtQRg"
+                "YJ0QUs3Uw0Vt0LfNKWimtO5200xMfKB1tqAW0DicFkGYfd2LUoYWgN9ZV3CDjY4Ff79noBY5NtVM"
+                "0oyuO983upYYGdSl+jRVkaC/uBeVhCZ/ub8GRVvtHyJ8ZB2TlO11QlOfZ+Qc5RhRuFEv33w8t+vC"
+                "Oc6+d74RHwax/jSVl2awRsyiRHDWODb+7EnI1M8+oLlR8pvDh+ucizkvipkIH29pZE8U4yjBrfR2"
+                "+IBNccWtS42PPTofACQOxpaEIssaaVywbPb21zOl/ZL4l2/EZ/tbRTwYr0lsD3NhIwPL9Vt3ncql"
+                "5rFdjdtjrFWBbnPxk7AzHctSNs5eMYTWCEO1i1Qc6Soub9brS9sbiwsn4yGhydNA5mwMSTHeNDbU"
+                "mBtJ4iL5C6XL4fHsCldcMewG2k2PX6pJhqGPTNoGpVyd08ElcKR7ND52QUuU66Cu1GWI+UXwrUR/"
+                "WizE/l4udT/VMMK7bvnbiQXwSjUDLlP6nWuO5JbyUoLn4pN5RdW/MD0hw79M2D2PTTWzcQEafIYo"
+                "Vw0vh0eHBWh3M/S7GxZ+l5PxnqUMZzwQvu1Vww+yBz9sF8Bc6z/4G2Ds0qJcNxosqPTxL+obp+FK"
+                "OU9pDaOTwvV2ugqZrnX8bpykdS+bHUUxUuSlRmNpGcOA6CO0TPYklqs8NII1UuNaeLKbMNM3vMm0"
+                "6Dq75/ET9R/8EgJSxbJqD9SHE85PL70dq7YHO9S6kBkKk0WX+/ZVklrFtiEprj072IDbedgOOKcY"
+                "nIPp+tZvJ14d6ebXP6fbfd9Bv/kFL5LiCp1R+Pi18/nSt0O/xLOLdNSFeQSdY6OTTOVh/GZRowUz"
+                "xriVOWLOy3BfZdE7k7wy1YfrsyHeDl1omJybpA0jInON4eukL1uIwUQpMu0X9WW67++8R+kk6vHc"
+                "Q/bMkYn/CTqtkCOGrnmGtKtExuHOMa38ziLiI9a73kbM9K4KB4MPm7lPWIfc62ryY7/vJY5xmbWN"
+                "QBKvwt4hZN0IBVP78/f+OJ6Ax8ZH5WgKxjIhqTt+7kcU/fesJ9zUb4UCVFk0UVrr5koxjawiR0N8"
+                "RugcXUYbmSbGwGmvxnRssJlCOw0gYnjfBupnEB0QFikudT4uKC4Plqgr5fHWTRsAA/slc0asJv7c"
+                "O5ZT4TPLv1HQ2SPLBW3/dNn8oONbZXo4SClmuRxOZiuMxC+O+nIX9XsxTmrwYTNRl5u4yXLr7pmb"
+                "HsXzO3+I3zlLGgzvGv2yeaKiD2E7ErpN5faOZ83GHCKXvq2cpTsVxwZR7epxtpEV83N9J5Cz3eO9"
+                "Zr5mAUk41Dn42Dz9Dy/pnxFwAwgpkjjUCnH0oMOjGFovx+8cjwwG2+XwLwxapN+eA2xYg3iuPaTH"
+                "vpzp+QOaLQVjaZqiO7j6JreUlxPG1rK/mBGfLID97bQggJs4Em4w0IxS2Q04S80SQ68LDyAcuKtu"
+                "GACKnViYz/h+lwj9SfevAIzroipatwi8QE1MUFHy3IslrckpsjG4Y7Br2WwhlTNPxfpS2q0yS07h"
+                "9EUcQcW0ekX1rVABH009biTRXKqH2xC70wCgYp9xOsPY/P6v3dTG8UNbevJYgwSsEtCTlYwz7C3s"
+                "+Dx+an8mLmOGx4Vutbl6uTysm7OQnE2q5DcWEe8lSKtRUoxJnLoSOCR5HkM/+NAsuWuoWIwWXCqD"
+                "X744prAY5C0f4c/siB83ETRovPYoRUSOIC7k5BWy1uenicsXiSvT9iVPtOD1hjju5ejhnvTw60ja"
+                "kRUMhPtNEc/Y6ejglT/SYL6NBcOiFvcah9sAm+2LUX37saBkAj1kBVoE9d0O34h7r44v9+PbSaVk"
+                "mEPlDCuyDVx4x+EmQGQZp/uu1MeuKIhoy52zhSGdelaxxbUf77hnXIRt9t/RCIQG2Cokr+PJ/dcH"
+                "jeOPHinvXAp/r8hMrEv1EPyQsk2EWGcK/KfIWqlIE3NBHGINGnloINHG/rmVBJzs/n58OHJ7/ibD"
+                "U2ZYeVAOUgm3mgtbAGvWM2tXaz1uYj69Dp4bN0pFA9BiPpW5Cq4aLrdkyCzbpPr44/lJfrTin0P/"
+                "aUQBhUYKCUFyXDstmXn2JQyieRsrTgrkWb+zX70fu6hphpohkRxXuPHt7Ya+onXnpB1jCW5/4d7f"
+                "37oiHHeulLseLYGac4Dncx9d0C/Gw0c5OUijFI4cXU217pdbdxkonbu+ffiOflBTGoZ9KwZnRcRI"
+                "cWNPkqN6bTOtAQWFuY44OCmmCWaYLDab3H98L6k4FJDPYcQcuZbX0YHQWFjd8GF1w73+iSj9REHA"
+                "YQ6M2nzT4ayARKBeDtzrDQHi7Z3uLQwqY465n40VImNPjP/C5qSzP/7OD/dlDUSeliuF2cQie8f2"
+                "mUDddi8nOTTRf2ipJ5HSHuwMehkkiee66RA0WxeGWiuX0ZqAEXaXw5oOOjhf3HOflxH+cFDdpRIG"
+                "FXFWz/OZ9kxjuP7+EcIxA1GD+Gc79yrq5rFkMizDRctBd6RFIFY4aXuA7cs9ju5l83EZ0LsLaNNm"
+                "d8JhTue2fJvzxeOjF+WPigSs3NBg2ugYNuQR81wPtGLURygAFv48bj9THNFwDqzHUvSMUFrj5mS0"
+                "Bf+BTlXioj6SdXhwikHqxX9YZs2lUA/BsfdZlv9Gx6/MA3WmET3jdcyWRCpOkGn0+3FoyvkN0eG3"
+                "OKrDujgMbC2ApewpRTssSXi09O/s666vAzo+s1yGsoObK0/neZSOnuQlQ7wo0bcPvvONvevuvJk+"
+                "/Jbk8N+v0wP7MoRhRmAgjH2qT6XKUUKMmTAl8RsE03zogqyTakGhsNq2HjjVO3bD7xckaAdDXmJx"
+                "uOET5BYc1yvaXDz+xWp4V8rjRqNw2DJVCO4gdqyX+3Yw5/mZMP4zUglf+K0s16Wy0eLkC63HcPdN"
+                "IsanSx52EbXFl+QmtijCTRJn4MJxdEz5BxMFeMM3DCY8/ArWSUb2MT+aoyqbmg7T0y+clL0tnBJG"
+                "Jwqe1yzb6oNny9qjS8Bet8+0Rfkgu74axZuqHC+tJ5J4Z1xHtAjNcCQUKxeur9OKq3u98Yevwi+L"
+                "o0Dmwx/fjOwKHAEMwnnV8xOdM2nYYGKzdnj9mNUwWhwx52aLot1dspTybBpFi9lUYtJlHDSYg7Oh"
+                "LdWUZltsJ6Xm0IsYm9YYc8ty0BleSBsUJntNyroxgR/UjjDRAp2gNUnwtL8X5XxIIU46vp33MFEY"
+                "HRIcPp6o5Jgjq1nS0AyoYfPgEtiQ+yofeVdOUvQfWJ5wgQcF03s9/No6lwz9WPfvpFsK3qwTLKMW"
+                "JdgF+2zLLtexF+uPUd7gnVdaCpxrt6JjsqDO+moix5Mc6aahLY0lBRfZouphiABlhh6yXSkzd6S6"
+                "oS8iS3oEdJo8OHocMr5Mq/vWk1pyvOFV4UsLObT/IPx8w5ispd6P4Y0lxCc2NoZIY0ccwxi9mqOU"
+                "WEDU3vuVnmVsUBWGItwV6+KwCdksX2y8dKzHSffZHizBFcBtLBQ9SZ6smzUuVZITlbrCK5iX30RA"
+                "B9r9SBhyLqsZuZB5jIIh1sdNwAQxi622pGY6ed2rtowdFYzRcegZd0x8PFURZ1SP0YfU/vSOXMgB"
+                "pVhcIjbuDRTXbmmjoR0bdKROe3SxFW2H9wwTwz8zq9CDICX1OeIWiAYtxa8sTod6L8d9u1fLL07D"
+                "r8NoqXxDT2vzO3/b6jwuG5PuHfnG6+FjOAfs5UoNg475JQ1R8/5Q5/EXEz3bF9rMEFaQUTDNZY5n"
+                "UG77lkQpxMkdzvC80biFrNEEnQtD+Cbn3y75v93/0lIjpq/2SBEZ7NMAbe3445M0uy2zC+h2LBdg"
+                "pHFcr3I7ngi1JIWNgmhKDURTBzCQIsv91nXcy/a8kAU9MQo8WxxjaEGRe3RfQiPlTmCWOgBWgmtq"
+                "f7+3Y6VHZu7xVOejCE5gRBOlgt0XsP3w645f/XAjES55kSWMNuu39C9aMYU2MK9WL28MQ7hmJgzG"
+                "2y9g6K5Z10pXsv/6LT1VmJ41C05hgIFhSI16dGLcfPd7JXOvyE9FvcOXXbZ1hpEsUSW1AXSM9nxT"
+                "WDJUJvs6/Gir4L/brRYpENbg95f7utxr/ktGdAt3cqFQa9Y7fdn0Kt4q7w31K/fibXVj5dU61p1e"
+                "bSHs6BMQILPZZsI9A177ll/1vPdJAeRg1Fv4eEXjHxwxMZyithQwLThj3YNtTA52/O3z34rG8lNo"
+                "NXDqec3Tx/a2E0lFdLpNICTRkXl1/b/jiYrhLIYyH4eUZBnhK6JVCBe9gy4twAm7l1vfulp5S274"
+                "QS6dkLyu4q4GXNaNdFWdd72fqnDKWN965UjMnPerAmqp0w1khhwPVJ5BIv4KA4AZF8kWKQM13M4p"
+                "Ismk6LABLjEMswoOgQgNlqttbtxJJG/dahP+MMvDdvqakBWNZX9+vPeei7uDlH7xWXoEM5JZvZAl"
+                "YxyvaGRxl7ryvNaIxWNUKAAdN/6uG9KQX94PH+K9UIjBQsNOI9zVrfpFdbogiJb0hc9wTtKVy9QX"
+                "6KgK5++j6NH6VD5y5E/eQA7AURkOGI2zLFPKH89tLX2dRH3VOxh/qHrn0PuxMmcE1fYpQT/dQ6Jl"
+                "2GNd2AZZB3H86ZKMuQIvUIIXZO0sslCgNfAh+L2mpk9SN7/3rR/WGt3/F4isChgpm3wm2v7Asr6P"
+                "1iMCRhakaeMWxKpcR4O+5jyea4q82peErJQo9wwiCkmoTb7xud2Ljszm9w0ABhstg3rYwFuw7YQT"
+                "+L3kfEay7S9vmKJVvj34ABcacD2MCXuv2JJipeWhoy0yfs2dnWMogOjco9RtNT1eRkYDc3C4neYC"
+                "oYXbKr484epel3KJOmFJCXOanXxmP+v66w+8sWWoQ6bRa7AaDLdEl2n4HSg+U/mWcSpNsu6D8J5U"
+                "CucD55iA4+e0S6mbBiHtecrkvALkJIf7ix0eEqb9XuzRgRH8snx4Z8MlB63LLaABOWAMoUfl3FIK"
+                "JQ2Fm4Qy+/ryFM5O7L9PjwGttJG0kgF9sfV+J28uqM3iLF/uS38vOtPRdoZgDnS4N96E0ozMJEzt"
+                "ieyD9B394f3VDOe6FURLS7bAMGYZh4ha3rEf3sXb214C4nYnpcOkgMAomwc5STplHJQkABIKgY7H"
+                "PQjuquIecXSUuJ3TU0s74ME7FNn8vriuyfHBVjd3Trqk7OfgEzjGDYvK4r6Z0n1P76SnHIquMhe+"
+                "JH05lfcwAC+WdjJszL5P5t6eT+arXw5fk1CMWakNae71melrHDf9O7rDJ6+DMuToxTykIOxCvQmv"
+                "sx+/czzhgt7fIkFjxPTbkUafVrAHFLS26Q7SZx4rYYAlIX+RFtRYKp5G44rVtewo7zkFP5ACL+gK"
+                "YC2nnYRtoKux21E4jvr2+PwVzQDb5hph3uZJ5bWoGum+vvrhGSCD/mVQDxy4jnmL6PB5sT3lavaw"
+                "x8k3+FFdYAFMHUaY46aPCJrFsFPYFr7yzt3hw2/1igQS8rZU2VeHN2AcMU1LU+fxOb0LvviQ7+X1"
+                "F80+lx5CguzYPe1Ex1GSj5YlMjOic/g2iuyY3iDnho82b/RnBvvS37NgCGwrErSfbjdvnPj9nY5c"
+                "thlB5+xJo8EnCa6whzkaV/h4VzOpSq1feJQKDwpXLSDfkK0209PIXWZJgsUEy1UeYb7oFwFs8jF9"
+                "Gds1RGb9B+cIwLjQaYW7l8PS4m4kXI9l6enItyc64Jm1sjnAo+LpqScWl71vp5kyHt9OhHfXWGcQ"
+                "nl34S9ak7pc/ny+m8HO8NUCyYGcy+jZfJ9X+6Odfaeu/CACQqyzHTbuaGVElQPqP/TRbrguH6ZRg"
+                "+OmwJvQ7V01q4JOcDfPsn/uG70c0eI4hpDScBWdUd8WGR33da46kJbSdlw6XsAQB4LZ7VPOF6zZi"
+                "3lfJnBnh+LLKWs6bLOE0bLoNfXkuXqyopTxbjkKByZHq2eyy6yDOOsVZD/GXllSWGQVSEGJxe69g"
+                "t1KPNLLdgml5gvE0HDEEvCn39gLjvtiEpZvWj/ZyCddWK8S1LMeixegUKH/cCrfq8QwlQ2nsYTdX"
+                "CvQGpimqdz4yIK49BtSiKSYiYq+DSMAM5LHCbqkcXh5acq54V33UwhwDt9BVsmpEiwy7MIfO4233"
+                "h8mnn0NhOha2MEY/8lsdLs+G5Iy94EhrB6Hz68FJ0PU5EujoQ/l4QdmEzXDR5y7tRq1B+DMgwEPM"
+                "7pNdf6VffHScILBQwhnG3jsMyOzDYmvqyrFqzQzlawznaqT3GgcLPvoTmIPQseTfYYA/Nil87gMX"
+                "6obcIL5vIuzp/KmcwdvsAcSf3+7hGgVzrlpLUw7fe62S+Dy/up7FwlxUvIoy74it1KrP2WA+A4lr"
+                "iEMgTnGle2QaXzXt7o/1Xe7Fr2OYIbRpCOnYJiaO5bXp8GU/dLj6LvPio+EE64qoDXUANpeU4aT7"
+                "QzerdTwhwnDrKz2oDtdLwVzEXef6t5mV1vkJs/952AlOu5CU2VMM3z5iGA3tl/7AeUDYVuRK+m80"
+                "w0MAL9rxZdJ2bVGqz8WxvXMNwHMZiCPqww0WvdHezzBp40Dr3ri24533snjN3dPP91RFifPZAZHJ"
+                "vq6OdRvVjsSxef71knlDkFgo5skAhew3g5MmdoqIXQJ709PDqPYnvReQdV0TKxCxabrAt317DFmj"
+                "SVr0aymR7qVHqYduuR/vrKdnQQ1BQqR007qDqYFDlTeOpTQyj1cjmaPUgC+9CYQBgzss9Xk8gfnX"
+                "L/0mx4b1YxxS1s8hubhY3fVyY6m1KJc/pd12Kg90MSNcq/vXhBuoGvzQLFP3WK4mzmU/mQAramgt"
+                "6qLiFkPcxPgk+w//ZeLw9grlGCOQYJ9anHAHs8QOZ7I+7lgzM1ly4A45YegNjdvLXolrdbt7LXr8"
+                "8Qn/O4FwmMcCMSIEssKzksZRMf7h4/B9VLfw1Zt358efGhegGsx03Mbcku5fKB0kHJq7byKYOMAG"
+                "Xo4Cj/uzmzxiWlW2CQpErz69M/un/e3wSDoEWNUYvjX9jjpvSA8w7szVJuwDj+dTCEc8NxpdtqJw"
+                "YjDr1a4elbeU56n09nwac65BCiRfzclINDbjUCU/RIqmPYDFbiUWYvxMXslWfe9dJJSTk4InUtAD"
+                "TtNyEwRMFtbIxj7cb0j4OZq3LkCeVvHdvzQAMbWBJJ2Nh2S7I6SilCUkNNMRuJhghN7o+JWawQGu"
+                "BaLt1eXzB1qs/bOG/Uk53nre7hjSTO4gOPiIGB4u6j998PEBSU/bLbQw+sc8qd6BJmwFk74ODFRl"
+                "/AteO8LdGJI/o8oi+BPTYtPT0vEcZlI9P0BX5jAAsoF+CIFtXNxefdsdq5aEsVa48PXV0lzdJra+"
+                "mt2Ebdd5rFj/KdskxIPh2dXsxyKT3k//NjYRU5VyhudgNoBbPg2PVUBMGIkI7ymVKueMfr9AvSEN"
+                "jMlGJ3BbsU67W0jiPlT0H6RL+I7KSkmMoBywh0Y//3h9KhoiDXDo7Uetgn3rIcp6BMCqts9cpJ+N"
+                "Epxi45uyew1E9mqKEAsHPCob7Sl1dr2N8zRW9QgaIEWuzu50/tiROPl04XV1zLG+JgLN003I56u3"
+                "41LWv/0jf+D/8N+lcGUwBi7OaY9Yu47ILTDTVpJvH5N0+I3U9RQYLUkPtchxl7ZHPaD7kw0UjvAn"
+                "84B3XSMhsR23P9SWooojvOvWZNvN5t9AszJAbJ8dfzo/gE4rmZkjPtuzLdB319YRsXgUd+/DLd6S"
+                "J8KIUO5UbpayRMkmHN+cGW2a7OYNxMPdCc2O88YZTm0+qDss77S1hHFRBJkKII1p8BcsbIpp9eRV"
+                "y1FEtJ4ay8tVNYImutwzrCHw50v2IOZ88bGLxtM4gW+rrlAo2u0HEYibIonF3B/vfKaVX0b1QLIF"
+                "iQSgcZNRYMqgR5fY83kxAk3ZmeALn88y/Zk0OWDmXt/zOn9l0kfRM5ZffLiHYDvIQZfUTqlzz8x4"
+                "oaJZeQwtPC/dtMvkf3tUoW8cHn6ra3gFAPvHeV3MEeY7nZMyjm3f5TFfkZZVdp3LzccE8OhKJnIr"
+                "D0ar/iI5fCJyV69zWcbyNGY03MUYXte5fD7Klo6jR7Bo8I1NFKPgT9r+v/bEdrPX3v84k39wbwFm"
+                "9f49J4bwRNoJDvSRKshu/kW5ffdRmokZk+m34HPtjx3T4g+sQ8R2DsMeybZsNRhv/8ZnigMuecgX"
+                "OAxY7A0ByLXSpFqFuzfSqNm07qs0oDOv0aHBMKAxHwqTJx7rPs9j9cs3UqWIXjG4F5RBP9WtjNwn"
+                "0+AMhxl5EBR2qRbPW+GXBNOuZrOB43FKSl/yNUKzwjcIzMgptYnUVYBvxZaOd1nqP84iAmZXok+w"
+                "YaNCXeL1Yu+bZ6qjPR8b2N6rQ+52XOJQMxF5++YRq6OnD3iNjFuCyeX0azKe7/VP69WAbcchHSMd"
+                "ssH4gMKP0Tph+B4UtlWvX70vuF/BFZ/Ipg4UYH7WlkPOQkiKHb7NtsB+9bOkxj/GYUVOd8BXbfmv"
+                "egjAOKfxOuuz53THELpvogRa/K7hFnT8REqakIbgfjaNgAlw5JSgADkInDr5jwndz8ECBlSb1QCe"
+                "KABH5gNenJKHrG8JoN6Oxq0EF9PnDOXA72Y6EMZl8xVfengae8egKPA8TbuO40G0lLEJw8hcdK67"
+                "Dp5bMlxBXo8vdfaEC8kXrHB60XWEAnLlTuGZu7+oObJlCG6kHpRbm9LB/BFZqpOPxvOds8OHkVqB"
+                "1zoab4eQUe5aYNZ1idC+51opCZzVp0sQAOiIrdqDyj+NfcuG1re9aE1COl/kA68W+kfL/wD+xK41"
+                "MQ8d2qtSplf2Thm5qkuQbhcakCPD2bnZ/Xosy1mUIPKreISs1JwYOMIRfaJO+xZtJQs+cBA7pB0m"
+                "oiFAMWL46cPQimbc7F1V4X9waPwtYJUdy+hASXvb27WVd9zw7+UofGL74t90KP4NbKnWlh0/sGfI"
+                "V4vQxV2WSFlhPGhSPYV25V7yeTobca26hgBUwwjfoaty/KkzrUzuAp5NvwnRDS/bbDdqvw6l/XG2"
+                "N5YOn1IAcSr1W5kMvn0ZGFvsP7v+iy4dx2UJLo6fkXCLtda2Egai98r0UOm0xd9b5uUWUImORBRO"
+                "B7uPazXrPESrgKojqJEOQBfon4zEq4ezXqvyaHl6NVYYSIXCwJymGS+9jq95XUl8/NmapS+CFo3G"
+                "dUVAyh1fZMLV65G2vjWK7W1oxY9buUNHsfyGPFXJhQvT/ulrz89jP+XSnu1DHyHViSj2umySCyOw"
+                "sB2/cmSZkTBvoY5VDZ6FzoiM6OAh38dvnTmwETcor8vOTPCReef+tOdXSh/twX8GtOoam/rH9AXp"
+                "L0+31bxK0GPJv0V/CFMeOEcoeF0ULrBkDoPNEN39dRIlCVMGrPVD/uAR0sCJoDBS3fbGjT5rlH6Y"
+                "/01kyeBDMhox3NGa26+8xgEyN5JnO48a4Ty8ykbLkCOkMnbLPxnHl0Sam8bbyQ3EP1jgBncHeAO/"
+                "3yOeqv3p7/ADFwMmhHbbncwrIuWK+3to0+Ov74lkNlpIuMiqF+23wyElmua94kjmaN1Bsloin+36"
+                "rvFUCbBJO6LUGs1sAAbIGLXzCpPqRXaFr33TV9vboIpvr4hpuaqHW2M4N03H75tu7mrj+lwpU7yd"
+                "cFjqZkzpX1RbUpgtSWz85K4PlwUKGpcDIvhqrKqzvOB2/q2c4SChRo6ZfLnpYThIBchAa8dxxJKK"
+                "Ng4WA8WVOS2VEJe9VR0mlN8rpso4HEqAHFAvTRsgRqz5cLKpnDdxztDBK2RkUyDmzQFLJN6y2dRb"
+                "Qs8BgDbuucEvrWAmWUyHq4lBFJB3EC+hTSJov5gO72CmAUu9KBfs7wvLFY8makeD3Hg+EjFghlJC"
+                "1uwKR/RwHtFrDMZ9q0kq1dksoyFFi1NzxXMgOrLR8fFIhh/UYka83IetHYhUt+rPkPtxEAtl/RZA"
+                "siot5nxWwmK/R9r6kOOH5nxRZIStM64g49d68LTRE6qbRu+X/Ybi8LbR3NB3CaaZBZHB70+s6bYs"
+                "TzrW1WT0IIcdBLBaCasNd/hScx04lkwMkChKDwHJahpapXAjRuogHR5q7Q3D4f0FBA+YVu+roof9"
+                "G2727TTTZKRtHsEppTu44OZWm/sAv47QxSbzzyLJZ7uQNvXFZEL34mMjgkfhWuwNo+G9PTxaVZka"
+                "ZgMzDKvKhKD3YEI2rdlU6B5hGTg2u4S+hdxfxJe+16RP1ea3P72hKR9LLDS+NASyzWRodpgev5PT"
+                "U20rZ2LC1RYhlsLMHXDrFmA2lSwPksMCK24jG+pGfvX0z7OUo0J8l1jxyWnDd4BgljLNZhjVLMJt"
+                "YFx1L9vyM0laYeAc/j12Sfqp6gx1E6LW4wf3pJUBehnsdzSJrS+NX7eZxbAYgv2t6ngWY7ar3ApF"
+                "Ei+7x2ClmSyNDa/c54nOz7fnr1EnxgtyS3HhmK3g+PH2UWyt/AHa/+iSYGOD/5iItwlxQHWdzrFv"
+                "f5EbPqEYAL1rWEhaOKq33TbtZSui95ZtlFRNom+tQUmwtwUE164VBW//XjMZ4exARrihRPiCbQi4"
+                "2hi5Z35HQ98RHT5IUSOBIQR09jxkwu3AWxDhLfBuTf8sTaz4wBalcI6dFInWZJdx5W9ml+3PQIsf"
+                "vzJsW0CXGotp3O0cJ2Sl3KsmPynTLThSB1Mgc02I9O4JdufZMLSRtWNuuwGPgCqD0SEiJ88tvXbX"
+                "JlC0NjNuHjdfLKBBiVAyNTu0bg4K+7H2khHm2e+Ev3uwkMzbuwZNyBXzox3AUE9eWEbA8Kq5Bx3e"
+                "KDm0bMeaK6bbATh2SrnDeHXKQcEzPqL4k3BEo0Kqea/I2SBfigmTi9GWfRcmrbaBbd2jROvyLNPr"
+                "enOX0TTatAsqarv9raM/Xn3XlMYT98hyy/c0RwqrJFeg1yNKq/X29IkyqJZzWbxLGGTonL5cOWR/"
+                "7Z2lwyeW5Fy+Z2GIhSSXOisMkY5jr6djZw15Ceezvo3bwPUFsNnGZiC3Pv+eAGDyd1UlGCfbfTwA"
+                "OLg8bb/sUdJMMdwda02Px5x92cVYquNmx7ZRkxAjrqXFOOfbWnC6Ddi1F/YuGpRWA0DuObecn/rS"
+                "frkL+/6IPsdZfIfvEAZfENmFSBhkYw+bd9M85gAj5dllWKWXjJFaYkzuGQ5ocNLeC2oSJQAXuLSI"
+                "Ab8u3cirMiV6N7DtePEth4n5MAc427iNZkCSAxhRejlW7SlqgvX28PcsEQlgTHbFCFk8f+RFfDyB"
+                "TFbZ4m+HBbNBRDIx7vZ8gFaPiecvtsOn4NpwcZ6B3F07CPKsYaykWlFSrVXn5+Hs92vem9kC58cx"
+                "DVmvuJH9DbZx/O0zxxpaOaM8AFvbhRMBc+YXUvXqoY6meVJO8oX7PGAnOzwwOVV1An/hzd5uk/86"
+                "Sn5UJEO314ze9FYyc5xK1yOpxwOQfzJUDcVP2L/29fErZNUkW3PRpj4PgYTCVO7WfC7Zn20hE2nu"
+                "S+Qd0+HNkkP7GZ/YNATqzenmPI7p7Mw6DdEXvN9Y2x0vBK6Pc5zE+PbHsuNfWCQR9xiQrhVLo649"
+                "YJbPx2x+zs816c9RkJzmXaWFZ2NUJHULePqbLIvPfoUUIRlVV10CIjaB4jqOG6WXmmWcW1MK7qrC"
+                "Q/iLYfcOelo9HCb7+0iLj2PLEJstQxsjOUJuYWyIZrd/20tzDtiVL+x2CY8o/zSRDGXDO+MotLpX"
+                "lVwgmKmLERcSnBL7X+CgYv+Gq+uRI0m0F03mGwAtbBJWXtfnCt2QmAG6g9CyF22ZOFENpXsZqAGM"
+                "PTfGWDZucvU8G5voz/EWdcUNlZAG2QDLuyqx/dYwcb3XGynTTrrd1GfIVa+nOwBatUg4KMdfPjNs"
+                "GhswIwU+ojgMloxZm1eNr36Ex/ZaMqVFDSbuLWSyOg1KUGPRWXz73qO1puhe1upg7I0CwMaXaPPN"
+                "b8pyiHen198QID7x2TGip9FCTzxX1W81Jr/mobrplfPxxtbwoBOLeasBR6BWYIbSBh0rywOXFDmL"
+                "DEA+JNrGcwNwblilbd79MdVng0mb3cCCInLXVzsKCYuTpu/lWg7etwsQM3tpkZRCkcTeDartyCG7"
+                "l80pL66SuWwTfTvgtEaabAWZbu4lRwo2wPSFQ1trr0JrODlNA3uF+FjzL/OU7z0PoSWdCz7vLSLs"
+                "XGW6nSs7leRpp5G5seB99xWPmZTdfEN3H9WpZrE4eDQQ3UpT70/VvECv0reMY01Ke2xKWHXe4XBu"
+                "pyAgPIuXP/ssIX62JemLQlsKb5cXL1MQ8lL2WKuTJAEOu4cGvAbHmjuC+kzkDpNK9fidmk4JghdN"
+                "DR2TjfYg3CUPcqKyCUD9jeXDhyJFVr5uXUFelmiDM8q+e2rHJUr/QiIPbjtQk2nfFPQjHqfKV+1z"
+                "XHr0HA3ofiKo0sq4k5rx74Au5QgK6mkyhB990NYX6Hg9YlidUqxmrnkVKEK7Se+cYpBbBA9KYF6m"
+                "c/AWJoKzJ2+Qq3PNMJb8CQCRrXUu2AP3lMcWiLFNdkH52fzhOxqH7K0eYci2dcCDsi3/Y7f+okj8"
+                "4duKPAZtVRZ6iMyGOjzz3INn73Ul4xHn/tcNzIO6LlQGAmbA2kRyx72oPoZPuaV6h8xa7jyJ5c1j"
+                "gwM+azNuSbtFir6MZxgT2SwStrNm+VCh8ruX7X+cq79QbkK/Nuk+seHsVp1OOw6nhc4jb7iKj15W"
+                "5tFK4xMBAnieLjwf6glLp0cSkdyBObwIA04iP8w/uqR8vmyjIge8Y2a+LGErTCdO7XaX+pzTXtb4"
+                "mZRWlhdwVDLtR7PIo72ZhHKe2j5xk6p39rHGuNw0aKbZ37tJOGm2yPAPL7edOrw7isGSbPSDXfNI"
+                "2psIo437JLG5+YgMDc9An8dJIppT49z0C1lVpHBwJ9ya5Nqk59/fMmbNILxVPNhpHnSY83iXJxab"
+                "tTem5DLVrXrG1xk+AJ75hARX6ETrcTbJ+FuyH1rDyJG2v3gsVVdzt/tN0OxvKRI/WgZM3gOJ9aEL"
+                "WBM2LuGXY6VrOS3ZeT7cP31/LM9rJN77uLHsgXN/w5F42zBB0DT7HcMjUKPY9VaRcnAvSf8i0of/"
+                "QZipGAEBR2m3s8S01eX4+zk3L0B/g0CGvmzPRxicXR9As1p9f+sqTy2408HQicTZ4dbyFY4VwKMO"
+                "nEA1p5FbUgnCQNfTOhG3e3XLxmIYh1lr1/aIFCwGKf5mp+KBNF5slnndmkfPkCZFxCvSSbqCGAYc"
+                "q8XF/3pYQ3YdyZm4n0kVR5IsPRMponIK6FbHQaczK19FDEEZQcSVlfOulisoCMZdq/7KuPgUOwb4"
+                "tlM4tnJAMjLQphlPfT+D9lf80q/7HX3zbRB5fWAw7fDJpYkx5lHnNnpQObjvj2PQIWeyuLVgN4Ew"
+                "04/atnGGWYpjGdY50hblAG4VYvV+rdcROo9fKemy0Y+9FuaofURInmK4R7KVfP2dAcQnl2oO29HV"
+                "5tpDQXTI1UwZnamO43W1FGEXVQOF26z5cIBsS+Z9XT0+aX9cLUEjN8Jq2JZGDs2X+CeGO1UPQ8fe"
+                "EkSj8GKhOTclEOajzX9zG+ebn6mdP0MYPO+EQIw3DS6yy2mTzfo/GD/Q14Alc6nBtIgLS6xnGnaV"
+                "HuvWbG/rn9PcKlvIEmB+HaTytseFvVPm5hN4o4qir7VnjIgTsvOkosC/l+Qk0dJau3kICOBqC5GG"
+                "+5nyJsb1LhlJPHj4OOumi3fgCWtG9OYA0fbu7FkCn3W1qOaW15EGU6DC3NQB1HvZlhEM2Xk6g+GP"
+                "aqzHE3WKhXFM97H/jhnxXsKIvoXik/f9DQt5cgIjFT1WHVnuDvDcHiMH98VlkJf8tD582fovVsQn"
+                "jn4PqVhQLRroMQbnVjEvrX3kvbOBeDvNhzwySGseeo2eVsIX5ChvR84P2Q8n4KFzp1JgtWtfqYkP"
+                "95sflE714rCFZIme3mHbuT6xq785LJH74DwnNHhVLGGHYaGgIERCLSrzGJMMeajyG8w8V9yi6XvA"
+                "47KCma41D3x8pHjlNVxnI7zMXRNVEaeCqKuzAR0ty4XTyEm6+SF15Xx141kOM5Q/3n/Pwc9fUiIV"
+                "F9P365bEAI49yLEcpJM+RrIud2o9AlJX9OJ1viJ+2TopfY1ynNAjH8jk9rsTlRTOFffBBSfUgtsr"
+                "3J3X0rO8vVB/2urgPo5n4L4ykCWK01tefpTcS9YM0Sy0ssSR4mxiSTCtxJEiGds9rM8k60hu8v8K"
+                "duPg47Chxe3V62bf9Pmo2KhrwqwzWIs90iydizKu7ux4TU8cie/luX+kJUZkNsqoYO6ZJwidkP5M"
+                "xJpZEAUkQ5EJfNVpYJ9VoJl8nNAzz4QN57jAcs1ot8E5zscIfLyh/k/JsBENWagt8BXWOj5hHXZ2"
+                "7xLtHU/is3/5hOP4XE/V7wJ1ue11sh5X6pwp6+2vCFenFaRhYw0kGl6PQ81daF8Ao5Q/H8PP1hwt"
+                "Wpij2OimIvOrmax7bPby/+PFgvx0TwIA"
+            ),
+            "agent-endpoint-pricing-conversion-weekly-drop-01.json": (
+                "H4sIAPVXK2sC/8y9y7Ilt5ElOq+vkNW4axv8CaB/5A7uQMYms6t4WyJlJFVNWVv/+91HEg6rShsL"
+                "KxBxIs9MSibJQ08E4L58Pf7ff/rd//mn3/3un7//7p//++/kv739z//95cv/ev6ff9ai+S//T+g/"
+                "//VXf/rm+z+8/eq33/z03Tc//Pi3X/z2m1++/OuPP/3l7S/89OXnL9/89O2//e2v/PL9l5/++tt/"
+                "/OOffvz5+1++/O2X//TT999++f2ff377t5WH//XX/vjjd1/+8OW733/7zR/+8PPz193+9nN8++MP"
+                "//7lp5+///GH3//0/Pf89e8oIe2vf/HnL7/88ocvf/zywy+///nP33775eeff/tNvWn92z/5y3ff"
+                "f/PD7//w/As/fPuX3//x7Z9uqX/77/nypy/f/PL7P33zly8//f7nf/vmp7/9vVot/9NP9dOXf//y"
+                "w5/Hz9wetcbff4K//PDLv3355ftvn7/8y09//vJPv/u//+0/FlOJYv6Pb37+8o+V/O7Lr/+5iH/6"
+                "6csfv//zH1+VUOJlDfXvv/6qhqrF1zWsvU1rKK3AGsbf/wRf1zAfPd2oGhpRw59//MM3P3zzj1X8"
+                "+cu3f/7p+1/+8p9L+fMv3/zw3fMIv6plSX1dTS85raZrt3U1s9n8RLrDanoGqKaUR3hTqpx+5vv+"
+                "7sv//P5ffvr+5//Fn81JOWsDZ7MTRzPB0eywmOHWQTH1IU2oUsb21/3Nvz7/q/7l//vxf/x84GRK"
+                "vv7Me50fTD93UbpUVEkfx3ZWyRJeqVImUcpff/rTH9gnZ+NEqs2vS/NKnMnIeSUzYSWlGihkf744"
+                "lTuTdftMvr4r4dv9upBSbP52M992C/BpByrj88Fq6J58eBWujm27jj/8z1/OvtwuOq2g1HE7wRIK"
+                "uB7//jJPami9VPzWtJLc092JIv7pxz/85V9//IH9sOENqa/Po/q0mpkeRDVNQR8Ee8kSFZ/I1MIV"
+                "U8r2Hfn9d8//rn/4tMG5nF2RPq9k6V2YjtJBV47PZcLHJh5d/96iLSt5asb5h+8bHsnX443Nn2wT"
+                "arrxeS+pf39LJnXM4uhEPl/1cK6VFD3zfR+ZcCbnUdr8yRZRJc7j3y/TV3WsCt+a6HDCiUepQZ7H"
+                "MyPO/37W4suBF+d1IWX+YasL04/3+YGUhP24meJ+vBb2w/YT8/bhyeZ1JedTopbemCZy3v2owy/b"
+                "pCX8sk3J7kfi5pdbjvfkmXZ2Tvx7uaY9eVV4LrWRxzJPfN/fffnp+3//5pfv//3Lz6c7oYa+8iAO"
+                "p2afP9/W4KzYAz871pQD1aSeOZwbY06ddOk+xzBKYUbv2ublHM/XDBHKInjS8Uq+4u1MN7SFZJR2"
+                "+BUyNeJ81jr/2geAN2vUqzo8n9oah2VIP/G5b9ydk2o+B4t5NftoTWA1B+L06mtX/BQN4Gd2PHv5"
+                "+zu3hNDLdZP4DrzWAuC+jZnFq80PpXY48/gYDmcoejzHLq6Msj09/kOjDstok32OgsOoxAwebT45"
+                "doN3pdVEn7Y/Wg3urlQ99ZL/eh7LqAXg5knUsUYHkyNs1N0N95c1hPyob5x4JrNj/L2Vefl6N0kG"
+                "Y5vDveIdzo5N0Mgj8nZDk0fSz3RD3/7bN9//8C/fffPLNweO5qQf0j6/Ka1EXVfUy/wb91igloH3"
+                "jc/2kpt9NE4MkZNefQNFtzq/MYsoVc05tiFRCy5nCzz7aOG6Ic0z7eVr5BKezkmzHuDipJohQ6MP"
+                "bC2jCkYus3SymPVMMTe24VPgzef8jPGKbAOYjpc8EhAvEn24KNkVtXvJBXW2DAc3Z22VgTnmrbpU"
+                "+BZpwfCbPFohn6J+osfcQTlmL3sD1aQOpwEMDs/lVrKtmBpCEl/KdewhPPm8fs7rfI37bOcZcB3c"
+                "mIKH8SgOx0eJ4F5zO7XrmbVHG++56hzKLAR7aOBzr6fIhh9zRUCmPaSTvZGd2vi8fsxhLWdsLIuO"
+                "uiNmp+vzb9wNkjUyeuKFRQp3Y5qdqeerQWhjGVnBW26D07K4L8F1CR8fWRLbnoeXe8vNT7zlR0gb"
+                "s+V4B8vxWpkWs4JnBx9JrWqwxYwa5KsTF1OxdlCOAhqi55hJUTbAdal47yOBJ0kLrlu3M3ufqzgb"
+                "gdhYo1XaRoysdLyRjIpZwLVwiJHVc7zVSXsJ6jmB1VUAc7VRR9MRdRXC6jGoqTMkk+bAWDvRqx9d"
+                "lU+2keBkamnn6OmBR3IzR0OPPd9w8rrsZ87lqxd8h3EJ0PXnD0SRgOfImwZe7KYp7NWrCHdf+v7A"
+                "c5gFbHWGbFQkPGEWFWini1n+WeGhfCu1c5WUi/H1LTzYwDo3G7UfB0xgzHLTrolf8ffvYlVL/YgJ"
+                "cmcVCfQ80Yh5PB2VE/dEAyOdrX7ESKa/2/ZHfvhgzngGJQBClOKMlmf+9GBWkb5zaCbDY0/jWiI/"
+                "M/DMeBtb03gDLaaIMt06uDQ9F88PPpkxaAzLesbl7Tr+ymfYhgDiRuvEIAnAYF0IzSQT04rGHn5Z"
+                "zX1Jz96d+bqWHVyZwfAHAbThcCR/zlb4YKoq12N6Pcezvg5al9aACJLhYzZHoPBi7wMJ1/Ycfpy8"
+                "OfeHn6veoAQbH2WomIOd/rpjFwy6QXLW8zckOf14/wA16c5nXoDUuVeKzKFgvYtBjqGSnJWzdXIo"
+                "j3LzenfWIAWYzDtFxOwBdD64QWphmCgcyqHrIZfqU3Z2aOD50cI8Pzp/f0ajOnt/VBctuyeHrIfe"
+                "LHSesQ4qGijDzpVTRfEEtJBN1XEjL8tpN3/lk7MJZJHRKkUlrLsrtNLMYJ+pZJsZ/iG48MbSwjsY"
+                "KhtD2EJEYcMr3ixusDeq77LCVUHjPhBuKsWXDpDhyoznQImPu8wosG2Ph7fONUeRN9NhprIKxMs0"
+                "BhyeD+eCz2WpiXsjrUmabdSL5c8bLHZAGX727HFuYzEQtumNmbgtCiUNdaLdpKjwiRy/A7oBY6Qz"
+                "2PqvcUysNY0CuYOPVshrsn8A+HZ4hWZIAE2xWgNMkR0eyKpNMYe9SiXdX8pN4pTXnVCfb8+eLTJT"
+                "xQKGxwWwXnWhxpfOTTu5r/DZ0EROoWDg2ybG7HwECMkXE49AgOiNuNW4iSf1IzSRGz54NoeCi6uc"
+                "e7uttsUH3vHR7OTbnXazBuD1bZlAUuFhenZ+xFI+jKy/2ZeQcHD61/QmMkALlqonNbpYNmXWKrTJ"
+                "8neLhVUN43oN+QaerghPp0Q+DZzIcUFMq1kwZ7AZ+35fv+vZMSeqgGGdnWnPDXGCcTEr1J/5s7Nk"
+                "97pZL4UtN/hEAMkoaozkubVdw6xohpXjUir5iLdzdTy+nJjteuY3Zgyr2cVHDvpLbK7zHBsXA/jY"
+                "vS/L2e/VStnkK5ezb7gn8LvEpKIoKyEFSdCq5VILsuM0VkEQW2fYRO/b2Fe9UHaMVpa2cHwiKdZV"
+                "PuAbP2z61ABjQzsllQJScoVdusLrUp9n8t05ZVXLS80NDhdRQxG6xsw67rvbnUhpkC7oRckTaTfJ"
+                "UCb+YxUoJ6JT9+OcoRGZJ6jA/mZKRN6PfvnK8XhHafNSyjvPHvOwAOHSF4IebO9UnHu1a1w/eh+/"
+                "H+fXo7RCyZuRuyBm+mfHiK8LqcetuX0m9xhtM3nz/J6MqFQ1QTsZ2BdCCv7Co3Vuyqn1agHKjigX"
+                "xUwINTIC3tCqC8qmCx969rZs55bgv54n+wuYGbU6Y2kL+klJ3AO9s7cmp7Kw2+96yrL62Hpson0M"
+                "BX7+wWC+w+NgAxMqDtnpYm8+jqSD+tVqnh3JRDjQTGSjjG3BmFPwsaxQJ+6PFqSrf5ObqQSzjqiC"
+                "5pLis3VEzFiwVuuKT01el00vhyt3/EOHYerEP5RS5rZddrpHBIbZ2Men2UcYkG3sykCkTLE8RysY"
+                "w+m8ycR+JaWT8vvmn0AzDpwMhIF/QbduiyvTy0od5RyXup0afDZeoEmQWUE4W9Fzxpe+OJZdA3fr"
+                "QVo7tetnn40ND5DeP88lcTAD0V1csRVrw7YQjQSIWr3db/n1VB4Bdo/UhQk2uZK28FbvK3EU+fy0"
+                "69nUG5RVkTofJaUnJYK0bc1Eh3h6e6iRLKLWb3UkmuBFwP7Fg0nsQSPQwmPDHF6a9ujDfGoZf1Ru"
+                "9/1//QgFEE7ou+0+htbBPheXsy2NWcmj2eV6Y9adaxPZC5bG8KkNDUEdJ+4J3o7XofpZVlNv5mS9"
+                "rmYFCl0fLsrb+9yUhTG44j1kb2SqZrfPYcw6II3X4DDncwtEKIkFugKh9v4wIcHhfusUNPOCARaD"
+                "I/5g4QSjII3CFsmaC4luIeegHh/Rbm5UU5GhtTOhZwli+IYsaPalYy6rP+uZXPve8yb1xCx1Boh5"
+                "Iuo5rw1rfRGkgMMMn38KXNfev4KlwfHArtGHLshZQOqMk4gTB1O8fRdB1rNd3bYf1qIImH9GtOOi"
+                "Z58fzI61KBmCmf/ayXCp3u+ib8xyxjsCOYIhcIAYYsXr3RhB5q/r2N5s/8kEuVJuBTInRxIwgpvp"
+                "KWfbBcKhGdhJpzU2jK/IxdLHDXBdgUiqGOWkM9+j2YoLU7HrZalk7sxgL3y80myy8gFVVA9qdgRG"
+                "//j1rgn5/v6cHTtZRbt+Ej9OYR2Bbi+LaYxv9fBEfjk64rg4L/BM1sfzHmc/769gYTARQqL1LhWc"
+                "oIDD0fDwWKBJ/V+/DzLQsMTNQNHMxRp868w7Lr7pMViq5KKvJKMMywek92zpSh0M46XbOYfbWhfD"
+                "+CoaspKyMyn1Xtn41AGzIRDTKYN1AAkvHIMNWuloPkoae0Db7e6sPtlZgLiUSlnjgfSzsV2acmPg"
+                "XJ4PF7pv71/dG08RlzALxSUEMzn22QhficiFbTblTIDPUWXKpJYjh/V1GFJn3vSCUimwKBI3Sc9z"
+                "qUMpuC6m3B0AMAMya0Vm68SH7jnvkmJlKlrw3rwaKQwYvrxXkYY3ConOZglGYIEMyHIBvUHGVn90"
+                "M7KOdt+FOWnbUUIxs92FPuv4QEoW3LY/p1r2uvR7BaYzgwOgCTAzSoemuzk+w2B3BhqlkpL88Uhd"
+                "jbDvEF0zEdGVIhQ22xVAx1D+z0oaxdgbM+9+giYrC8DcklqonUXd3qThi1Mf0VuS9ayXQ8RbsyVY"
+                "AT1b1DiHI0lZuN0u2s3SWFRO9l2tNyZLOZxEo8Ek0QRgbo2t++xTD+h4a2/sYvZRP0WDO2yEOWne"
+                "O7g43Sjalu3icQ3X0h7WksTj9Mwq6HBE0uwrV/SVUxlJgBkz8kCmiEdZeDEX0vxJ9NZon2lGBfK6"
+                "JUagVJCfUgTnFRt2zHvnFq9rqR8hXdmL9kEehJyDRN391LMvQj9KZwtql8onNxS9oDUqymROJRD0"
+                "Cv7KBee8v/XHheze1e/VmutRHyhv1PsDhOa+WJ/XgLXsJuzzE3caY05aTJTCqQw7pgnCOhaMduy1"
+                "btLJjl3zzPd9nTNHKJgomc3vu17vpUQNC4Fg3lR7s/Ryspr1Vq3FpJYVfeQMzRWaWmM6e4mF+21X"
+                "FmzXazN9dnBhQbZ5jbIXBdaYWLXy7BEq5CPY8A9fV7J/CHJ0mL0VwH5HGOVkE3AwDV+ZJbGgV1lH"
+                "CbFy/Si58QI1xGanMKMCMvoE0zNFcEQsHak95MdXxUduFNILCttlCJrAfme5/oHH0h+tKltIvTNP"
+                "YTb2AKxdKc1kAUAmNo2RWGwuwlgg0+wjSAgbtA6AcVC5Kc2BMi1wskLBZkYlnK2m36SwOA4HW9Nz"
+                "5AOpfaHjXeBEwSKYtj/1HKvibEcB4qVs+LltU10d6wHwexOP9MK+3qd2PtcIK2K+JpdkLB2tb9Nh"
+                "pCb2MOqd7dCtXup5u7fqGeLv145vhQqoAIO4VNwHNdij06tyazeeysmefJhf7dtjDlu4l69NYmYR"
+                "TuOzRyYLAtvljgc7O3IZ6YGv9xPKCCyAG0csdH2Wi2qSmWfi5Xru9R5hGHiVlUER344qFhyjbdYE"
+                "dkONjSoWl5uV5ZNygtd8hGQvMpJAKLkuOnVdBOw6mRYprreb7/jRbaRWCtwA3dEgCc1Qt9RVJh9b"
+                "TjvHiLmI5Ipi0MyFcWqusbv1yfFqT8CNtx6Kvj2vp8Bt2GwByzIZ8tRFi4RC3jHwNuLOZj1SFtIz"
+                "Uzzu11XNDiigFCbnTQhcOfB211JtwTAiZyHPE6dzw1Fvdj6R0kKZXTky5hiD8zRPBdrAPV/2ZGVq"
+                "Xj+Fn5EgkpF7PednpNjnRFSv4rN7O3E6NzC42RpoMHRe7yaDyuzbj0AsMCFNH31Aset69ntdcmcO"
+                "7WhtEaecyxZe956OqZnmpBW2xIc4wW3I+EEbX4yyHAZM7OHwM83eXXzr0UknOAn5CB7C3pzpSJhK"
+                "4EkGRCyjGZqKLxaDkbqQt2ecosJtkLFnptiJhL7JkLER5xXXU4vjPWUN0l1PYt8iYWvKnDWeBWUq"
+                "nWMdjbS16eceeMwsyYLw4Zcz23eUQeJAhW6FYhei0DTMiAvRRURVsEv0iNu1lFPfXKQNqkz4NlwT"
+                "GXbTHCyQqSvcO1C4LGne7vU6KWigWZO5QBHRIzrmZsci128AcOt67g9HV+EgBoJYRBgHjyzbezct"
+                "2IirJwuDxI3hQLOPHLhN6PCox5VECissQi+LoAtjGTPRbw5h8Zl3x7yYSglZABRvgeGP6vhR7+OG"
+                "WJYzy9fWCghgGD5/Ggb5EATCywKWw5N6cSdR45T7zTQPqy+0dYaXDbwLx4mZBqE2rBiolfVAyVPD"
+                "0GVZx2jn5kI5agKzuBDsb9bxaOlORocMn8SbnCDnjSbYalAp3OhsjlDGKZQEMXh7BG1uln7fcz6r"
+                "ZQKGnFEvkAjo2fFnrgtUTisrpcy4fJ9xnEYjwAD/2U4zm3UBkBy+M8Mg8SMew+BnXcu83YdLJohH"
+                "RT5c1DoDzOgai64dN5uunew288x26Lw3T41+EilGadxWHEusAnrz1CgkQSHvTQeaoHBAYkU6yoAv"
+                "vC26ooVdR3FjX55+HS97Y3VhaK/mfjb9Czu161h+zy5Kp5GiWu6Uo87CGNDWgjJrB1sLwyt0C/eF"
+                "GQKLbdQPIMdtLSnBZamV4W4CoTTOsHEpS9MT8smpH2KHsEFAqoE26FQ5kQW+7UOY/hyMklypVbt3"
+                "azEZIqsB7K0yn3r2Xebmglj8BrA39tr021WpE4yjCwoVYBQE4B3qi+EHO3U8n3Ol36F9gdDx2We2"
+                "PC+CpC0MYISohloWGt8OMXYZdubrWt4//Uy0QhV4QXZKdQXibAJfnYt1mjyqsMTiWj9JQYFs2in+"
+                "kQLmpmMRugrG2us7v2RZzrbdul+GcyQIF6hMFovDEEqsmx7is+nuvNPXZr9Zzj8b0KFpIbOcROHx"
+                "WEAQg2kwN30V8mS2cjO147UQ3UFYg0ejHGX6brQ0ni310ekmqcnF3/mO0UScdEFB60nFWgyFAZTy"
+                "eDY9JNjR9OIpfQPKTHAog8pGRczsxVyZrTqcK0tjocxmn6R1N8CNkcGsXqjYQIoVduHKCifL/map"
+                "RrabzW9mIkxiusF+MpmsWWA7btiFWNsi8M8GF2VdzLi+mBvXZkdchMJYaoKjubCdiGoLs71kQeKW"
+                "F0+VO374QNDyHt6BSe4CkpewgXt37Ghm3dnWqH6EVvWw/YRKRXJAPWepqQtXmdph367KFrOd4mee"
+                "X6iNjuJ12AWxvEDsA7xOM+2CIeJk88Ba/zSayopa9qIU1AFQd2zbXpoY7NnV2c+8lw/Qre0kS0sB"
+                "wkpzqjuqu+GUonhPWd+kguQh7XLL6nzqMw4Y7Y1K6HbAz1QcS+kS2PmI9pjpern+b+PaTLCojEaJ"
+                "KZFyGtMQCsxmkOcPzfIQ+skR6CKjBEc8bK6aAOVYmEAOvdB0OFdWTtn9Vu/CCXkYPT8UCQ6Y7Q2y"
+                "w7TLxPhbFtYmrsfdszmQAoFO8/loUTYeYDrHLh7/9af6Lz1SPrqzpzPPlfTX02s1sKFUYVa+CaMo"
+                "VxAcNkiwYaC2LuSFFLiN1Y91oPZTZnEOIOEF/boMt+ZpyhId6NnbxZflxoEEQgsVih9T0LsTC2PS"
+                "ijmZQ/C2LmW/u1Wf1bMVwCj0c35HbcFxfQ9jm3A6sgUnktby1SVAFQzlQoX2Al1aKLbqqIvkxE6K"
+                "97V8jABoyw/BHNnuMZmeIEN+0F/moSFYGiCk654WPQUXHW3XJ2QOBZ6Q0mqeo2kq1u9rQuzN/dFY"
+                "/5MhZr1Ozbuhm0xgo+vJNOwG5FSBCQji0NhZnq9QVyWLecYkbmtpXg8nhwhzdc5vTl3YniSeJEsj"
+                "DfcGWe4mw73Xk2RFJh2N2VckjOjGrhJWYeJsf9TxO9bFvHbw2SC7DkPK19ZwyUyQbd5oOnbR1Vpw"
+                "eG+txn7i9yYD2WT+ObtGAznIpgsDXcFG+J5sb9Q+hRFPSwFwEUUwStmOutDWF74cJJdjbKIv9Yk6"
+                "fGOOa/v1PJnnJH6945ylWuH0Y8F+5PI5qG/DYfoly6hYnmMZLYIaFiZR8pDBaF6X85QWaAMXnq3R"
+                "DIWwUKZbwNFosUYzHDGgj8Kuegf5+D4n9wnUAexOilCpagW4vS70K+8t/0wNRDIzVa4XA+1g7NYA"
+                "xE5liSTImdW+CG2o2NSosNHxKn4jqDmZfhzF08k5nmtg/vVIsp3emp00xB/Y6bWLyS2PKBCr5s0Y"
+                "H4ScLy0axojfNZLTuL9i5EQpebnbyYZYWpGNpvZ6yjdXFhbuAT2i7CHu7GdeL781d3yiaj2Z+NeA"
+                "RUdix60YmOXsRZdGv0HtbuBogmtmgE/97GQpC4x4WOLOPvVwEu6Qmw2yX3/pDahR35EbvKWUXbtH"
+                "8wXiIZ10g1Mtt7KNpovKCu7NbnFOLb3IvhiWjpNq5vPdZ1EPlfuguMmMjuR+QaDtAVaU5oHR9oVH"
+                "VKlkePyIk7jLI2riqgfibRoTFuRgBLJe8TeO0+P7oxmLtqvd+ZHPLLEB3vG8MJnFRUFhQVgiXaAH"
+                "/ltYkLHvj/pHmOAfPp3SEeDhVEaDoWhpLOIXCHh4PJrQ3/qNjgiT96eBzHMrzBAENL0FE+B85d1c"
+                "yZlSP8QNYaNxNwHYkXIOmmCzhuNDnvcMFlBq7WxBTymBLnqFzCvSWzDyAAcvOs610cBdu73lgrGf"
+                "eTsBbB7HOya3JujbzSn1CpqBAu+DesiCP9zZR2h/CDoY1v26NQIS1FJPBlysHJwXVtimSfZFth+a"
+                "urG30KP6U8/GDD4d5dgs4LfE57ENAGVdSrn3487J0gI45HbKIwpxh7Gpa74H187wNyUJr4MhdmE1"
+                "j+PshuzuC5UdABYWWBetFWNFKspW8owJ9rGbcjL3DN7Y64lcKEfXOYrpKz7HwpzdLUlM2PxOZ45p"
+                "kLyhbohJ+ROg8nMs6FVLLOiVSuqi1T7A/eA4wAG+cfFCCX+205C1wR1v/S2Sdl3MvJTPvrNGA+47"
+                "nkwlG7CR6FjhZ1VzFQ7CPuOnJp5/qOSOXh+wMotrnrsuFVMJo9VlOAgJrFu7HMDcccgtBeV4Eo9P"
+                "AFLMuA6nz7hhMVW3ylbzlP/BK2LmxtFEJzOoTbluczi0FvyNR2M35V5ua4km/lqK9pDGeHKAEbzg"
+                "EdwWpm+tJbnWdbn6TG6Mj4qCJilwCCFteEWhq4Dz3kjOm+t1FvcbEhU1lPgTVBUR1w07cIw2Z9pU"
+                "BtsHuX0KfzIDGRZWrTGmjrG7zFXrmFJkpIBX/eqB5+L0JK3MCrLCbgg7Rzjc8cQjkoWHPO4cHmda"
+                "AANagMrYECbA2jwxn8gLnh2LNRLT8NuMDqZ8jUEEfW22Q02OYJkb2EDccSnjOYazOwmvn8QiEymo"
+                "SlbG1sQQ16DhgkKLGH1Ysnwib/euzKZRFnNgI6qfMz4QXRjcyyKBO8aeaF3Ofr24YicDCOwgizHJ"
+                "IMDZseMFeYw0gJkWoLVGfu1R7mUO5vR0diTWZ8iDasCVEGdZNDhJyuP5TJIfe8g5V8JfT5vbo++c"
+                "cmNvu5FzMdZJU6iIPZR6pUPmjt4ULHPdGeFUNgUJnYuctIXSJ5qRd2XYrfP47ONugOemVYm7MkDo"
+                "tmFalsJqij1qMfbj9ju9I2YfuID1+LsL4K4EYBB8ppZaigPTWmE1pxGX4uo7wRWSKLmCCQJBSmhR"
+                "TMB8nmlcSxvb83Ut80YseC7oA7HG7+z73YNpi8CfxDmdzw6APZf1erHpBrI+GD+v+0vGOA+5muCd"
+                "Tw6p9HQwj2Cr2S7th7YyogWAHDHExYuDCRBhx+CbLuwjmlUSEo4PmHwOO0ENrPH1gjwZA70GYqgw"
+                "kfW9DZh85YUFMrN8iHn4cZDDO1JBM1GyMNzYF+QNKE6pj+bsrZly+Ry5wznwimyFmXJW5MS+AOHG"
+                "2DC7Nn2EQK/LqZdLd3fUkQCBC0ZX/u7b9tK8dZEvWXF+uTVWgZZ2nwJtZoMLbLUox51APhxwZSGr"
+                "RJXn2EY+QOnnbs3jpFafCPSRTRmVCK/bjab3hdBU2BVvnjI82JgodeKdB3aTw0J524pdsLG91sBx"
+                "iNJZ6nrmpzC2lwDujiYcXWv+pPsiXhK7O1p7sJyYrPc7uU4uT7BYG5s/fHs66DgrHtJL2OJzD5Ic"
+                "k6dGoctEkmbAscyptRoIOh57uWlEvFccdDxiltbl7Ntz+oaCdyKdKoYgD2Z9bsg+IhYeRvglek5a"
+                "ZPdey8363ZkwAPmPplJLNWAWg7mZrgVv1aqzstN6yvPgMqqrBFSdMo3ne7jh8XWQd0g70rfQGiGV"
+                "FnWfDbeR5TcD3lEwL2WBnaCLt0VwGpZEe7D3ZrXLR8vjW8qG4k9HY7zvTIgT07QbvDjj0Rorpqr+"
+                "IUDSjtvjcCJ5rUBlUkKAKFoXG3QvjpUr9LRe46aolclsCTLTtDJ2ZQEsOWo9ZWJUO9lr1vwAf63j"
+                "eZ1AeyrvAQh4jQ7EVDjkWHGr6Y9IVgJU643a04m6HNyXZ7VUhvkICwNseb6XrGVzbV/dK1MBE1sH"
+                "jL1vltlwi9lg/Gl75LDsXZey36QPmFiOFgS0nxT+CE7cToU+hPI2XpCPTbt9DzTlDzuIPC2eVFY0"
+                "QjVxe9kSw3At2SSlJjfDHLOtrwJGIcWTSZTh1+Cd+fznL6wyO+ut1fQjLIw2iIUOcM3nxUlFfQGw"
+                "o+E1hipMRYx4ngM2A6jZ9RSPDZYhyIavTOCXJ2C8OlZYtcTco+cVzH7v+6S4iwR/YoreIqJlHwqs"
+                "15l+uJKB6R2VP5VxvU5ghxWHYtMKExo9Aqhe48P4KxeIab6JVdmmvV3rgLADvxlyvpbKGHMA9K1g"
+                "6+vUVWI063Df6sVmhFvMjo4i0/o5k7KhgJ4nUy2U5sniRa3dnLQyyzIHnjGdIhGDgXKx8y3wG/dH"
+                "JmvK3vr1V+aeBw/Q75szSAey6Fg079IX4HA6K5fu5YRc+qIFOtyfF2YQyg4ocXWRWgMzo8V+U1Ov"
+                "iykXLy0Oo0YdkDW1eJ4zGHac2umGXUfzkeN3rEupt/u4Tj/1BIzNcQ8soA+g822x8BjGLnDZyLGy"
+                "25Uaqx1HXEW0jkI5TNTteF6BJnBvXzmr+Ot+qpDHOXGTtr0DF9fOJNGNZexrLQt2uS941fuIzjJf"
+                "e9y/UJMNCElD6rmmMxe6NYHemf+Rm7esaX4EvWPr9hzpRpPbk3HvQAJVTI7LXPhgl/HjrUtaP6Kk"
+                "O999FBDMzYQfJ3Jv7pgMawtucQYrbulnzOG2JASzEMqC0mYpUtd7+u6rinpZGBcugumik8NR75+E"
+                "rT1H5yIYLXVNtNdY2Dl3bOesWbgW1Eq5eHe5NWgODv7rZ56pJmjoDSekRsKzGY8++JDrYsqJr/0w"
+                "bDxjaoMP3VollphA/ZuLdFRr2BDFx0+3rqVeLyPYMETJGkCw2ogG1IFzbhM8a0bF+t9Wgy2n3e1/"
+                "JMf9j8QbpSMAC0zDiQIVG/AZKXKxcmY8utAl2xu4N6l0BmSwiWs5HqmphoDlwVqJm1gfE5tSFHJh"
+                "Ws/BnHXBMeyJh0xxYQ9lXg1z7s2XWQBqTNG6gDA98al8D1Sf9u7Z2FNZL//GN8IZPNGwzsiEGvBF"
+                "aQsrQxyD/IbBkzbZw4L6pmi62eNTwFJdgjmbSEmdumAcQiMpfVsRNbKa/d6F22uqBziaQnnvgZc8"
+                "FVvhay70v9bIkynlA2b0jVZTBLSazCtUwZc+rE3mIciLfG4JspqnREIXGbiDS7NYp8x0c9cvwTJ8"
+                "gR6RPbvovR/5621bA6+5UPnHMf/KAy/bVHIxT45hdV3MU6ZxO0ZnR/MnQxg1SyKbM1zN6IF93H34"
+                "o6+r6TfTN6e9JqAXNwY4QoorxeRN74EN3Z0FOyQ+hbLS+1lJenTA3cQqoYAv0H+wh11XM6/fXR6X"
+                "tgAlQWFs4ypiycmC9958YfNMmqOY1PuczvxwTpB2JsizAjX6Io0lK1QAysMrSUIaUblf3TAbBFjZ"
+                "2Kku+O6AI4fL6Q55xSLPayDYk9k/BNHcOKEA79AhHFnQkeYd0pCwzD714vhNDyMlqqOtvcVQamYP"
+                "CdRCzy+VYSEBpwRslGDdsVioCOnDZyr3AnGvHyBVIOyn9AMdkDcXx7I3TN40IRnvpudss6/7zCuS"
+                "WDKLiwrD4w3bnQXujmohKQmm9gEi6p1bE6wuxhOzgDscBN5gwmHpeK7slb41/QPKuSNwUaxwYeb0"
+                "DhrOhqMG2sIONpKcLDXuJCTYhI4AMI/W+7kdZS6sdWH0rD76eKfWpczb2VwzZ0NDIktnrPIB+X1F"
+                "50rsbfi25xD2a6+fIqYFqP3Lu9XY9lO0EFWXtjDLr8k+7e3MAb0QRQLpIoVyR6kFiVbx8YzSFyZI"
+                "wdZz3z3hQsB4GJK9jhmhXBQQ+o6j7DwK1hKw+0or1/OPjrsagh6J4hgi8rs3jCEpFlqOlmBdyatZ"
+                "cccde4CKQFwoL1jbRonHkZ9yXxvJeDfTi3ujTbI7eH0K4xiXCZjEi8FyhLpNQ63GFnRdzVOUuOPB"
+                "AzPqKzCTomSBBnDitkhx6Bg8qspO6eYf8ZRvwB7ILs4Z/wlkZzhSL2YS4FU9JYR9fuLep/ywCsPG"
+                "Q7yY0YFBF7agGPjVtM0cPmzrWubnEV+hijoV2gImy1iZvC9WbOyCzeqtvZEe96Hg9kIA8FgsMrQt"
+                "WJtR6EazXT9SHpenJ+DF9ThJPjLsHxdtYY/SvbOf+geECe2EDwQwQWoMfgRWlo6Xv+LaF1AxO597"
+                "uZ6WsHdrApPiNIpqGLorXpOAklV7tmDsNt3lXtnAzN8dHc9kvJAqkmDgaIywBaWrdhIq9lP2CVfZ"
+                "dAHLSDdqzaa5HcNWK8biurANp9vNpjMzoSrAPGLAbAunYuBkij20sThdHlqMvTr9fnbCjPSOes5w"
+                "hg3bwGYIb9VltWmrjd2qe3wCBUEHaaDGbYYMPERYXQnphvooTiarDlHJXTfnpJYO4qiN4sICH+0V"
+                "E8lwk6RDnr2uZb08eWDLSa6heCamQ+qAu7l403PxDFlW9t5sN9O0pypqYCXHtEgGeNqO53RrWhct"
+                "UrINZ7/ULnLnYCLfM8oQaVwFO3aRi6/clfR/tijX5TfssDsSSVpKMHSZDsqYcBckueAkOM3mCrmd"
+                "kyCH1VZWqBkd7HxHYusMKI6yuDCdDLkaPcEnKKhBLTrFjwPemx3DcYs46rBG7tjCtrvMV33R1oYN"
+                "xP0WYQy6MmOXUOzv+6RZKUPYb93v3WFMszEA96gyGzYUnoxbdq0dQ5ulJ3sw42LfzZ1nSAasPVn+"
+                "MtcmilXFGqGm0N8wf/PJWFczP4vTmRSgCbRCOXN1JHCBrXsKDGdSf2SlT2i9z5t8dnV2lA1YkgA7"
+                "DDjxjZ3T1Mtj4b9pbiTYEe1KI9Mtb5kBzLx+0CvFmgGllLpQCkH+UX++Q5Xt3ftttZwRDFtB6ck9"
+                "z+FGXTFuJNDHVPyhwr7pecZKewfUnM3nBYGaTKYqElKL6mLHtlBdaSU9oC3lM7CQkClXofxLgch/"
+                "WIvPbs1imGpYKjkLpV4qVt0wnhAD7dHIwlpQNsGiEjtP1MiF7Lc4eyrtxGf+62nekRp6eiiRKhAH"
+                "dWyW7zh4wN8EBWRHlH4CNbrQkQs4PodV6vMGO0psLTMUUlMel5NRQpZx84rSj0PDzkBxYYb6Ikwn"
+                "VsNyARt/Hut65kcoKzfyVAOkJjNQewBBOkY2A0Pt/mjZ2dNZL5VP74QtKgKOGsPMDhCW7LrIn+44"
+                "LFlZCWDeLQuaFlSAi0dJihbnHYDE2EhKFrwjodGO3BcGbazUZgLVQEPQ+FNfUDsAdoTNj4obOp75"
+                "9hKylM26vwzaYrrPIoUy0YDOYHGCqEcLnFix/WtNFnKv+3YJV9i/KhglQyi3OMDgkoo9uQYXYzr8"
+                "lE6SOqre7XD2msFl4FQ2KoQNPEKK70z1tnDGF9ZfptqtHJmp2goEM72nyy5GId3+yCt0xjftbDH9"
+                "Ph7CbDRHC19xBmYHmwvFC0qPhrlbaezCt15tkLChlwZ07FIZlCNR3E1ZoJmKB6DS6FLuG2ZfN03W"
+                "OfQWyfBdkVZgkbGoXbGDYRNWE1TP0OCuyKV1IDt//jAnN5OxiLVyaXgz2VnorbZzc+Q19oXjZn/9"
+                "7CQDZFYgmcY0bMUuceXRWDfi2j9E+rcBsAOMozQmYqAAVjtOuPGCWe3SWQ/Dtj/4bDBdJ+16dHBj"
+                "jtyYRUcUu/l1HrpIUjX2bDa5FDDai/2MRMF1DK2wgH0FZsFVS6zlf3Zl5Iq36c3QsB1ujHwkUyx6"
+                "TGAcFR2TChueyLUHezTtZmR4tk9TQGsvxiyC0DM0/q3Tbz1xdxT8xXl9XtCWR5xD6w6mbwejuVW8"
+                "nayL4zlUBOtqfkya6kbTOTayr5tOyn88to24quPrM5SNE2n5AT3n1gFF7ELKSheQ3HE2mCtGjoTe"
+                "q7V68Vi5cTATCPqLMQGqDhz33GDDmWMLOm3gf7OTXxazfYC/5mEjLgHer80IKpwDRrY2TNHsurB4"
+                "Lp39zvf3QJcYcRmoo4QwGyDfRdq1msEwRTVWxNLLvWdy6iUDHp9e2rnmXa3h/c/Cyb0IaxDX5eYw"
+                "ken+HDARdCBcC/YW+MzxlG5V6yKHtpLte9evT8RWlMzCTZaIi4C/9eVystNwe7+LCSfHkaNQqme3"
+                "XXsJqyuVNJ3J0v2+rcWUzjHev5dnMpi8VAeb3hEYOffNNQgRt+F4ti5mfIR4ZaeiHXiOJ9MXJaC1"
+                "uy2sIA1bvdbOxvn2M0y4LUrHRPiHnHMbpbgAz08sEgBxNeP9z3NZzf35Z0/395qHkEAKFIWJTq2g"
+                "27SFfmXIYafEwrHoWZez3Suj9MPGhY3JBqtAb2HYV1O1L9IvvLLvUP/6K98GfE+oIQhJ+XtfgBwN"
+                "22M30hzOS7kzqGE2AiELmdLPEduHCeu0O2o4gjaSbNi9nJqArtie10BAJqObRFxCFwi91UGyno3m"
+                "6a5kJfXODeUMxexg21spl1fkN75wyMYur/aoWhpZTPss2/NEhCOO2wGeciz28zH5zwzcs9VOFtTv"
+                "wt/mGoGCnGRGVOL2+nz8a6ddZqA70984hezhjBPaqus2QCoA51DmNW8OvF5XT1DFXDht7AuU29X8"
+                "h+dnA3mrDQQEhVCJ3YCHILCK3XPhgVAq/f7Ur/6FO2iKilO+esCJZ7g8zCw6Aj7l8ahN2FK2D7HQ"
+                "3Lo0FRJeGeBItve8atAeOx5SSCf8QQS7L2d60iAF4moWb8wRrbvBAloV8+F6kFxNl3KmQbowqEHA"
+                "TKkDY1uwiIFpri3c4Ray817IT17kShLxjpuzAAaCUWrUBgT8g/A2t5VIDBG/m8cvK6m3eZ5M4DdN"
+                "sLigEtCztl1iu2j3hUiA1PW62P1OzrOlmoH9JIXBgWwbWcj4MdShJLVwhBfcZYkw+cwd8DSNsXdF"
+                "MSw4dKl0yEN4Mxl39mjG5TrUjTBKBw6vJZIK7a7gWGJAUyA55o1qNPyf1uXMD6B17OBHacCOJ5UK"
+                "sZo/Qg0OQ6lwdV4fwYaxuJyRBF3CNwKR3eKM70mCnFTRBQkO8l2fszmb6zm0RbuP+XF25qTJRJQO"
+                "DUrE4rsKSsvVix7GPkH9Zr7RjN1eEbs9qOwQsKH0xAX13rEr3DvxcFlRLTdLzyeiNUWx3c74S4Ap"
+                "CKdMy7gOpvzhtEpWU+5ykpm1mWg8z6TOpQD3e8zD7hYQ7mhJ0l1dr/WD2ziRDpKlvVXKDKHt0rey"
+                "BeYglM4OQWo3W/LMgDjglVt6ZXbnCRZB2CzKOvQkfY7nWtlP/Iwe6DUOt4G6j473tYmm+TmwY7W7"
+                "EOihKe1Np8C+P1d7Y2/5jBdHIXVU7jlYYeCYJcUuMq2ToWqD4HjfUz7pNYGVmSZD1UwD5sPYkTSj"
+                "4nTP97O7Lme9zttoL63bkB+2MyOQ7vq1q0pf9ETJXpjtZoHvLJ4ORMk7RSGu4EF3XcRcGGZvWXa2"
+                "nv162+EtensCN00bQMi2bcfgDc3oCF3w/rw5GfjnVm7SCfiEcgT254zzYzOwUMOmW8/bdGG61Y2E"
+                "4Oz+eKAJQtzA+2OFoWIb8CqUhje+ipmFLcjEWTe9dJbc4mgGujHrSW9xrBGQwHuLFPYBMrvX83Gq"
+                "YSlzkCOc+dKRrsrw7kK0GAbhxEkQzq4PB9phb4GMi9/+W3YVQY6FvVUFC/ifQwMJtdu+KdzxNM9Z"
+                "Xgh4yIvXc6P5IPjPHvJBuZ0GqimLDltez5EBs/k03wJwiH9Lh8NgO7DFbrhxD4gcaX8OlOzywuqZ"
+                "zv0y2yipQMCSTApyFkB7xVi7yOJ4Rnf2Hfo85tilAqJhpzIpE4CbunBuh1FL8pBK2smMKOBbIxSn"
+                "zpogTV6pzCUks1rQj+oi+i9HV7wsqV9tFLdzQBEvoVVK0gK2vwY7pS5NrjHncZcPoCXssDbNyskM"
+                "2kQkbTxkxsIU8qFCagAHJnDDfm3yuLd5Cy/D4WS7hV9FpZaFAlCdXQq5naBy/XoecAcQsSdF1QTB"
+                "nmN5OFXzLx70oQ9eV9E/i5kZ0g1Iy3PG7VYEH8tFIrKzBrru8QnCLkA0gxLEjtYdMDX7Qi+wGCuL"
+                "k/lVg458H+r+Gozr8/syB/N9l9yui0jPBVnz2bCxtazXKaz2yMNoQG92TkPpmB2jww5opvCVwopS"
+                "/dQAdA2tEJAQmMm8Amu9lft96Qv28Lsn0LKQJ72xjxqNT+ycAddII6hXB+XGG+YaQdOTfEQt5KsT"
+                "5UrBxfGeMkAwt1GnMgwterFTboUbINFHFdLwcbDDdqDMLaB9ao0tYHVu5pRPB9CcYzM47Nmu9nDS"
+                "ZnzkKH/FUNRQKEhlPnEUJF3xIB5Qu6/vyRDLOtqlyt4t53vkdsKoAvq2/CdxfNqzqaTJwuF3HcjX"
+                "ZQQUQtVCCfaBlBd/1ouk48ZmpnnEVz+NoI6eDHkdBdcs4uG1YvLg88ljKQdxat/zemLc4GKijF6t"
+                "lufKuWAKuy6YwmYsszXqxdP3DvJbA1mctHNIRmDkN4tjeXktyh7NdiN5Y+JuAmZGVSoGKNFHjocd"
+                "XSj1jY0M8OiXBzBsiaJBl/6e7LygtYKdBF6SyyDLTHcSlbS4H35MF007W8ELDdkLM07iIMrCcJZs"
+                "pi/8CBs57KR8hIHEznInAXu9MKmdgRzuE16ZzRe81jr+QNYF1UuJMMfncAPEQaF4Bg0wihbBaVag"
+                "FUf8hxCNZSHtXtfRCdLmQD818pAWXRHAfnXFglnofZyVAaTf7WU02ZlJT3A+hxHlAicCdMxFlMVw"
+                "S5uwNvrDnWW2ZtxLyJzUE4zkyZicODAykoJ519C27K09Zq22Mu+Uo80moOE3+frqTMqZEIzmi7bd"
+                "YGZN5G/Rf+ty1o941Y9/7IreomDmoACpk95xBoPhy9OE9eXIc/YHx+/OGW0DMDILp1QBs5DjsK8U"
+                "wcxrTbbn7OfeoqN7nxks3BAqTCX7ARIMNrtPc0wmcklysKzlZnrrzHMYmR9QMosG+K2BHTRVCnZ9"
+                "bJXMthg874vNOXZ0K0OE8xqRIwo6hv3X/mWwoNIWOovKeiBUvXFdPrk4HUHujfEzyo5WaRhEwlQt"
+                "eRvn2aGo7ocBHQY3Zw4IASQroow5hwJzjoUy2ktBPWe1N8dhsoGvfr3QYqODB/I0S5NzmSuY05oZ"
+                "mEX4nvq9LmZc7LW1l1VlgMxRKaaWgjsTgx/uq0e9ktN6PUV7O+rjPHvQAyR4hlJuj/PRsjqupa3i"
+                "a8LJ7r3WuwUrM4QTeBp5PYckDZfQ6bVZFRshjC9nXc52pUXuBr7ZUUYig2/WUnf79vDWoTmhNHbt"
+                "W/vdiNwM9ugdqaiYsRIUdIF6SMI9uj/SWUeJdnUe0PGQXmBnJNRTnsAfN/oKjMM7jKaseKrJjc/P"
+                "XDwFDBDGZLPNy3T8nRuOPJZ4y2xgz6V+BpzYGlDzMk5bCNo0LPl5B1anuj4T9mjadXZGG1UcINjL"
+                "Q1mo9TlweDTHxoQDopshmoW1K2t+u+B0xnIFiZPmjOYnDXEKsd60JeYjeGfHnxY3iSumUmgwRHam"
+                "V28ohw5rK3yVdUyuLVp+iBLteEsEdOUizix9C0gOwFQ4ebfUnSYHsMLdVu8TQW+wCkswibIVhDDE"
+                "wpSj9YUrobOuB62dcNc6nhrwur90RL9mvGISQEWG7Q4Ut5dvl2mQE2T7iP3PDhkO6QIyhPGPAEDm"
+                "wusA5/PGw0ohr81e7jQfnfnFACvxdCYmvoLGqGIfo2IYxqzGAuz9jNfBxjJtYqYHbHE7E6CGPB5l"
+                "4VjWC4aKrLOpsl1PXJo7sTUzFsIcyHTpes4D2xQjbwHfoHiO5YVEjLrd+wZNIPYOCNmUATYYyxU/"
+                "6PbuaTgzejQWFe5++VR+XAgEMtPGOn0x+wBu4QIR9pVKgF3w9n3rt61J0ibLcpRMxbAK56cyGiQa"
+                "lVyA60pTY3peTnrd2fyYgNVPUpmyIG6yw81PFDSTh7519SQ1ptcrVxUbL08F60hTLgkVQeu+6Njh"
+                "XC5vvQT7krfrNWpbcNHQib1W66ueVFblglEI8SJ/NsdsxErvtwYGTLxH53TXGFET+M4EX7nFYlle"
+                "8fsj7OInSjlhA7UR0ju7NTtY8A5a2WKaBHZQjklGFXeZpZJN+2D3XJr1tTNQGgA7nFn/VOB+MLzv"
+                "pki7YDMoEXKgjKKfxH20I9dmO/kSLRYXZeHP3klEcwQB7/Sal/G1Krg1lXIpA5/56BSnXMLVkrcb"
+                "ezD9pk3a634dvOOWUs95GDmuovjCDTdZ9nWUuBhi38E3EPHaKVsO4IPQcSRVJE6ds0bacgylxy1h"
+                "aVMTBGAGFcLY3w4F86taJjZpjugLixOJJGt5SgB0hKU1aS3BAGmFQoMFiFAXqT8GR8h8SDf2vWn3"
+                "8a1nZ3Ko8l9zDqhOyAFMhLGNLIoby+6FrWW/9EzuZKogXJ3q0KOjsAVbGIwuMlWMxDVCyt0LtFk9"
+                "gT8Zg240QxYIeB/ZsQNCeWd7L6sp9wrNZ/MOEJoPKeMC2FBgGbOgu2F+lihpyRyiFzfoG4O4KcqD"
+                "p3pLoOzLhXHeMAWYPz6VraXdR9+QowbX0qh4Tt2dGaUW7F/vhR0axa/0itkyMQKmO4yQL2AdG64j"
+                "7ik7ywoeWN/mq3Ps/ZZJ9BSQ8XWxc+BvCjZcHz3t9P0eTlPrSuZd/v+TzxpE0TxHDGa9o8Brp1a8"
+                "wy2LtURLdmSUenF7vnMoO3CCevcb2Y75aPDhLg0G9am93R3sc9Ouh9F3kMrxjb7O62M6IZROsViL"
+                "S4cCn/aQ0eav69nvc8icjI5QKiWd8dRqu43Q+xJ5mlBBGu2Elk9CC9YMFP7OmBECloH1RT0rtgrX"
+                "zk7iKtfvJA4/QoCwIaHnuJfpUCrlqXgf4VXJp1z1zj3uZAxHPFYXxrcImpRJx4tc/J7rm+y5k9W0"
+                "q4VnG86OwCuijGyjbfK/lIo3j80Wzo70+KifJ9engwx4rcyGAugixRYVTezA/vwTYe/NONEhnW3a"
+                "E6DAnbFntjSAD+EFbjZbrB2TreG1sw88jTMSEfJ5K4WzKpoP5A2Wsr5ziSfyHqOX4VpvNQ6fYBsK"
+                "Zsn3zFvcEwHivzrmCsJzGc8vo7PFbPemfkyq6QUx/xnDPPCO46aoqCwIwaSbY2i/FCk63qiD4BRR"
+                "xihv7IFf1xG/N26yyIkkTVvDyq0f+AxPF6A7K0m16shRuOKxp0M83R6aZBDNeOOu201stEIdxb13"
+                "BnkDHjANE6trx1NPayy9wPQEor61NJvI8RHLgPNrBXAwlkkt4iI7G1U80hwuzTjc2poBzj9zMAt4"
+                "xrHkzGC0T38zMiahIvN7vTZsAmHOF5CaTPBzBUmH2LlEPfHCx4NdU1hczwTe4b8UoOzpJxn/il1v"
+                "a9SFc8mI4V5XM0+o9349zy9oBewgO3Um666djr67nswUUp1F1a1erjbbCfgxZI6XjAmm5fYKzVWw"
+                "EUyrQoJE1m7yLZlAlxaAb+l+jm+5sLT2KPiqtCAjn8P6Rxiu76x8xtF5vT0TxgkGhJI3TNpQh9+5"
+                "PYqTcabhH8Fx20KLEuwji3CBKsBwECMcJph++fyhyYvT5U6m+uQRev5b57NkUJzBYSX++jXHPmRW"
+                "8HJX2fjDcL0FCp6+P8A0uFBRnMjntuFuvbSF24aTj4/vq3mOxmjP1KQgpo95fFARBatzFRfRhxZ8"
+                "XUW/fn7ccoABwqikpp4m8+14VRwAXQTbE/VC+jWGx90vz0yLAqyzzCgNBWAb4DWFYF2PPmqyY6Tn"
+                "R5gNHjcOFjBHGrWoQL7BuGNPy5V7lrDveL1TAjkDi0CwjwdVzFZ3syni/e+dMQ66BAm+ebvYtv64"
+                "VMqBKKV05hUCKnyJRcKcGfSzts4uK/xMwOmOy/qsNQIpSaUxDhGG+Bu4w1TINdDnvc1SW6NcTYXZ"
+                "ST+ETMx2TuosC75bF8yEefYUJK0o5FMAmcAhTzlNZAcsLZwYq73j5HcZ//B1NfV2+8bZZA6syAoV"
+                "9gFob1IM63wa3qZpCtkghV1vk7exABo+khP/kmBWQOAhGiacUwOTjmfzCPpzP+Vufc2jjmyKKhVS"
+                "gew2MIfdrOPkwy7JHs242cExp2kAYKNGaSxAkKQmTlYY6dHzXa+S7Wbk9bP6Tti2NCANKNS6V0G4"
+                "wiLbp8GrU94eI5aJEPVi/vUWRDwsPF9DxJTCD4QrGDyd2hz3nFrIQLSIdptf3sRcFJk+FT3pCjMM"
+                "92ZjZS5cYbSwW7XoH0K93kLcKzLGZIBiYB5hsaAULuxaw9jteZbrH6KtT33kE77+1Aul9gOm4dj/"
+                "tprhwAp1JzmauU+GuyobwABzWCgMKYHVDoaLc8HraMaKqfLyfNOdizMqkgBRxkW+fXN6g1729ojC"
+                "av3SLqd3wM/8tf96QgOJONcdLbrNHCk+c1YC272n39y9z5wxQTiNB9MdAVq741BO64s5PauwZzPO"
+                "verHgY8J7JHAgJBht6OUOS/Y67o3zJnJ7OwLlLdzZiY5IA5apN7tpNUoPp/qgnsk6eziMuvNzq1T"
+                "chxAkp7vJaM7B/NQLhT8Q/A6m4dS6Q/+8tCfvZZT4azOnE+QXi6j05k97n3hhZsWJKcrz6yIrsov"
+                "TyBmqQxxsyaY1csiKW1haiTDMWlZy1ou5c5sfecKUDkTxl+iWe5Ss1UWOTW9BUnmqvvUuA0bGZ/l"
+                "JwGTqGReIWQShV/15xuDek6tb6adJPpe9W4bmZyE8YL50p0qKJiIej2BfNTHs60gL816Sh50ZYIs"
+                "UPFT5pkNmD069icMGPDV3x59EkiqZ8zgDiMfU7EVAoyDGYmQZ1RgSzjFBM58mCUJdNa4EjE+LD43"
+                "JD53ipptDsA4yPVo70T5yaEs9Baj5r2ytcmViU5lGJNfjhicZrkgxOI9RjR2AVzr1dyZ420mgImf"
+                "jYudEvoq5sJmgeHl+nBr7MFsd6qt5PgGgyJuNqCmNLyrlC4L1y3atbn2T2DXgQRXwgR7oVFSQxf5"
+                "5QlhYlFy+GnlPtbmpI7NTqmlFfWWsbAorJiZLazzdbtaErQBtRtIXChUAPwIWXsdBIIXlO8+HzMh"
+                "JW183W5nxdXD9FdVhrM5cMQNLoLLwkPGksznjGbXj5EbIoxEzmXU6WwAektMzn53AZgadghbTb/Y"
+                "KHenlAjGNGpzrmggl0UMb4fNug37o3Ut41a65mThW4GQUkYrvTiZgIfQ8ehTDL3kYs8Rkt2ft/wE"
+                "oDDwPhFNgkk8QlFft+s49mfhMJFss96uDf3Z+MSHFehrckzIOZrmwiA3S8GStd7pxuiMFfZRuYAe"
+                "d916/jU726rDp6f6QndeOivkb/0uh4k4bsYj1PYMmeNiE2wpHW93e2cZcL1cblC4Y45rwB1XO2Pl"
+                "CqwzdeETNSC9qfBPlBX+dTnTr1+WywkSVrwySQwgBNHws9ML1lcZrUDveucTPsPUgeSiePi59tKx"
+                "8UnUvlhGjjibdTHtuvvyuEgaaPilcam7uas5t+E/OM0/DJaA3f3mr3vy9oSDlNPs54zgFDtMmDYM"
+                "qFevJN7W43IYeIfk2kIAl537xAGRULHOImThbTQkW+tyXpt0umXpCi7LMeHigcdBc4kzY71UbOkq"
+                "xuqper13cTZZQ6JjySQGIAhzEb9glvgZlxFBvi5mu9hZYmPoGWb+r+lZjM19DSCcxKoAw/Zl+jy6"
+                "xo49vZ8iY/56PhUa8IlkSCfwJw5244tOXb3iWTyrc5flc6o/c1leBRCNRJrX+1xKay6+a82utSzg"
+                "tjbI6etyfgKuWxpgEgmDtgVA23D2e6nQ8UTeAD8nS6mXRllsOEoMudhrmXkyhxLBbXANWQvkssaj"
+                "dpIymMXu5GTJ4ag0b5QgGlid1IWh0ULCayrs5+232sZMIvyAQsWMmiI7MNZbWfAstmZBOhplOed/"
+                "fWEkInh83JVhwBhgC2JjjliFQ4cm+5TnLaaZM0sO1A9RxP8yP5SGQ0GqQ9KGP+owZFgXsd41PM78"
+                "tRL4xKScfXUwY8MCJ1E9x/BS2O+73a/Sn7zjgKquwex6HFjvNMdOjzi/7xHDwXFd0P4RF+ZOXwSC"
+                "oqUx33qCdMmBd8/gDXNfJHyxHaaUi91NdjzgyvxsJkXbqMDpfsQnTAO+qkJXqOd908ha7g8+BxmD"
+                "E2gdbM6Us9fStutWVrXgR/z5p0y+P3LrskdmwDoYfIIx3MmQXbWUVWjmGs/PwpQspt3LCZ6oUYB5"
+                "hEjzc07Dge3E351vpwN5DdKaMMVvfoBmBRXw/hhl9WjgW6/Y6lGwPe5bF+LspRmfQgHdFMWmEeUs"
+                "gAqTsfIhdSzls8p+7XdFAM3WZ6DLbIwXVAJqcOJLMwp01xJ5PkHsC3T90uf4CzS4Lq9VKYzdDlBK"
+                "YX2PQm7WX79v0iFmsBZvSz2dKskNpNYMu+9t4qCsvO4bnoCsF7ae/Ubr0ZnPPYAyTSqj8QHwuuBp"
+                "0gX2Rv5oRm7JU28dfmYAO7AYHsHi+9k/5guhT4V7cutsY6RyOcK+ZeMKVFPPCYU5moDAsaAd2NB+"
+                "T+lFY2W6LqduX5vHOK2zT9zAsayU2xuITUvD8nFsQvjG7yAlkal267Zi9o0XdCgZr2akmKoYz8TO"
+                "G/LIxl6XpzY/h7doM5ADWD9ZMmhRgjj4waebnswquDNqIeyNGZeKKbYcYQwtd/2UP2b1xUYyMRUz"
+                "Rsr5upB5K8Qx88eERhGMMAXx3QyTg7XhdyedvS/rrbWcfOMdpG63Rvnq1G0dX3fs7taEdMBNbdcT"
+                "i3ZivkpFElPmM0dRSth9sGbDZ9Pp56dfrCXfWfsoIB6IMkBRIL51weqUhHsfaQ9zMv0nrdzkqzNP"
+                "UUL5xkZtfQBHq+CmCBtFPF+fxt6Ytr/1uZK5jhB2H5Fu2x/5MPqdUt4cO0Z4Z9mDpreSMWdNJoil"
+                "MiY0OgDAsWjYPaBfqzxkdDzrYp5a/hxrMW0St4DWaAyVYwThvt5TLIyuV8cy2EL6zSjmxHEQKNBc"
+                "GPuszG2DA/OCz2UppDFzWlwcDbAFcQCoKKRQwRVA64M9hL1BwvVbEEOyD9AHJP7ssDjA0SyijAU7"
+                "MMoLrDRtK4sDmnxg9T7jp8lTDvY+Et7PrXZVsU9rW1CLWGKRtevBoh1LUcDT0kKZmHSgJm8L5RQk"
+                "Cr8J+hq5Jrf+AeZPGy4mSJzfqNwKYJSnWPGj0A3Tn1cmmYeYXu7ToU0FkooEknHO2XqQNad4kWKM"
+                "I9hIgHS5iXEwEVUAZL0zOQAGxHyDwTVd9yh+w9XpKupNFiazDC8AET1vMSZPAYhTrC/siWKhp1DS"
+                "0y3dLm4sN/wGpQD/f2WGx+aAvV4XSHDmwg6GXZ25nyOvX/TkGLgnJagIAKCqWOVO4cQ+ecs+rOzZ"
+                "jMtprRsXJgieerbpTHNZAdca73zUfBFozLJaPW+3rNeJahcYWo8A533/DV8IK2DGXDyas8IKr3fa"
+                "ME9DTgEJs1MTOTJbx+QN7Y4FVN6F/dLbxZuKje98QFuvoSKGP5gVOZngDC8cv/todCX75eD6YVmf"
+                "oGToptQDBJiYOBtJWjo8lRZsjxnlpk59SikCaSkc0w1FdvliQY4z+ryzz3jIJ3l6HBm7iZ0cxTF6"
+                "WTruMt2DfMlDLxWbbnGDPZCH1qlYJMHm/1GbLRKhlS2k3bcen5gUAdqG1DzZqS/MBq3DAB+xB63x"
+                "Cb9vazbpKgOwL505kvDxTljJEgWbZ1UnLeszrqW4baBsYw3z2hI8GOol0ETWhSJFDffnVow9k2c8"
+                "rLd4Bnb4qhQG/y11Tr4MPD3qwgHTGuthEvVSpe4G9VINMdzknJXoWDvMhVL49bYgrdWHS9LFzdDh"
+                "Ft0bgIGFcqo3gF5ibU8vbSGW6snel3fbG0yXEwE0+UUp/j8K3sT5M8NEb1LReJQkTfIyy9U+6xuX"
+                "piRKPeuU561vG4QvXPLYOzPlOmudLZd1IOB7HmPiRHrfTuLzqpj7omS2R6bePj5O3IpAsiHXY47n"
+                "9jVhY+GDCXH1Nzujxn7hdndnNNvngvPZK7H2GbPmaz5rx5HkBQfy2eBcrevp93sW1RnboJ01NCm+"
+                "aVpUGmRh+sOMFfpk3GbUKkfdgz2pnQ8wy3PsSyYd73zESfPgzOsjTOF2tx6nrRenMqaAzkdgr5mt"
+                "LuCi4Qq8rmY9dSgvC5MTBXuKk563izsTCyPtUUsnofVsJ6D1LRfHSZNUwRsklAgNde0Vf+kr6oG+"
+                "v4LLevbter6az7dCIwE7yyg5BVCneC6ykfDT0xsLZdYzKp8NavBkPEede2UwOAEIe+JZssDx/A2Z"
+                "ZhH2uk9126BvzAwOoqC0KUq0CxQVvrK+lQbjTLOx3phV7z2asx7TgdZUK8U5kF1jzNZwBlqjgbhq"
+                "F5uub0V+IEVf0XP0DcOveVQXHPkRLHW9fojH24Zwt4KsQ2Vc7FE9vWCQ2AWj7bWxap8aV2NwhwHi"
+                "8YC89tLqjPk6iuhbyHY7Fpvms5ZkAmfWDxD77Ih3E4S8F0oHAG7NhaTco2JQ81kUcgqq9bYF5dSY"
+                "DKXKNcYcBrm2LjQVEdDJMR/RWa1pbdc5Fm007OEo5Z3yJKt1VzXlAVGOt8gPYTe9tX9t9gFGMgkp"
+                "AMCFDQtTxDp2furOnsdWLhby7YBFUhBaZJQWYP6ED9uXqclBX4BFbCnlcuRtx+JAEY5pDMI+hs3X"
+                "toML7w3ThY8JuQFqepPzhhxmu0lQbusdEYMTJ0YuusrejcTcmt0MbUxJ68h4I/KcsahjY1G1xO46"
+                "YmyX3vziCXJj4LFATkUMfplgUS6LR7ybQNhNktWXttt4bxMmZgUuRcm4FFW1XWc3a7gZkkdjTYpa"
+                "Xo+rHzeDcWRHRmlMAeA2jPxnh1JhQyTPYYdG1Vu9cg95+FACqa7UYLzBHej4Aot7/mtP8Q9K/FBy"
+                "P97aZ+grvYO+UikZX9v1LtH3ANQZf1DY+budGnYutA3WihiZJYinxxugw+C9bnGYgOb92auT6e7Z"
+                "PyDNdCcKAKhTIpmdT5sf0MT5FIK3FPJ2lZBdZpf7VBWz5wfsewoTRIOi+QQzMS0q/tTrGGfWldSr"
+                "UeCdi3Ok6L2+OOvJoEPFRgcuHesi6whuX1fTTlTzuhg0NPzoyEhbfOYALMKuT1mg5Cfegu3I9Vn3"
+                "c/Y6OxyOGfgGPJkZwMgEbXfh1y5VMCszjD2eVxu8Hd74mCMTLWYCQqkKeEkuC/v6GP+AdR3zZs+I"
+                "GfkayKh86N1x816Q8WDBRK1F3m4a6+7W68WJH4enoAD8QQkKxCzz0XyYJE+VPzjYpz5qZaOmert3"
+                "EzkT+CG3HavnFpELxCi14gcohOVv9H6n/8a0mIbUksxYmSCmbygO9tbk8RAjt+QjUPSe52cy/1T0"
+                "jMs5C/vAXXs0WfgOlmZkJW9T/Ux2FQB6oxhFgB/sGHoTX1hhZu1sFfV6M8ydIAA0/Ciz+kF6iqEw"
+                "mVppJQ5HkkrmKowH8D7L9dn00xBmpMy6AkmoHF6XuoiU+02luSznyeHnvEBFgZeJDQPWbctbW3hw"
+                "RMVTTx+22+tKxvXpKVtxpuKgK6Lmcpiggh9yrbYoqJEehLXkff36PPPjLMaBFD+GzTg0Gqa1amns"
+                "Z15vdmSeOEgAEodWhn5gChqjXIjR2mIyF7aa7T6f8JnYB3zkYoXiBwM+DLY9SIPmt2qP5uQWqJbL"
+                "M013lACDVfr6O6eUAPseuIKxzP6QYaazrKaUDxHwHh+BKsiQlOEguG3LoR3y162IYBMJV3I4r3L1"
+                "EmjrTR809deri055NANfYWyg1wIbhpsH+bHLGfrbZSbN41l9PQoFA2iCPZAlxo3gUi0etbLjudil"
+                "7nnHv3EUojJiohdkQpBVgaXl2RaAkbL2t1X8cpz9uM9oCbDoVeZIqu0mqNTWF5oK1vRt7JC+euqh"
+                "gKgKacTrM6xZX3/h2Ia9FMy9fvYK7NHM29wjbIJygOF8ZEvuGo0uuIQlFu9OOtuwy/UO1zvFBP7r"
+                "6hRxC/BitC0G8wVm1AuZeljl7nif2fsDwpLM7KTjgWNWYamLRW+vbIfZv2qKigKYXYMZJAuygsIw"
+                "eywscFMreVVqud7TZOPlAW5vZcjNF6gwCqxYkK8Xu/JWSBl0VbkUFt6aeRoopVDaSCSfwl+3xwIs"
+                "qqrk5616PVtr4/EB7jAuDIkD5B0qlpPLoNBOr8rC4htqlw+QG5tJ9O4IQxdGqzTBqt2sDXeXzwuk"
+                "ksXcV/0clJrOVmjzI+nJpFSA+XGxQZO6cNMy0sukalw6hm/gGRXKnxsxiA/N/MvVLva5tsQiFXuY"
+                "spO45uWyvp0nvCL7287wWlFHtIiNHG3nDAt+zvnsXVk/iTkm4g+WShGLdJePabZIO1Qh0yqGF/wt"
+                "Njsyc96Yvzw6AknxKw7WFIGVFdngy6PyfPwaCQTrtSZvO5tdwIeRSiHq0LIVx5lWKM/XRxhpgVut"
+                "3GiwM3V/KqhZt3bWE0YWQhVbrXvYoKRqchviNgM15otdC8rLRMDUo4sYtAYJB8ZWUc+Nj8cdRmf0"
+                "DZANQCnRDCBusXARxvGRzx7XSFTd9pNNLzQNF2CLGcaYDybgFRm+MVMF9+stWUKmnaK8bTVGM4hj"
+                "7KheI5icvg/sKYot8k0FtpqahXzO7QPWPsd3aCgkQKl9pCA4GGNvHc6T/ng+gmwx82IC+w4hJoF5"
+                "kbpQziZgV4GdRgXWUp63QW8k+mb13HR+UZDxGBtfm3JQezRwNsfNPJ0pF54cw0F0Xc127x5t1rwb"
+                "Il8zNmUJAI9IX0gD4LMeSbruDIrUhdS3HQ9C5Pj2vB3ynAdhFpyxXRfUg2dHSn7pfor6NjueG/gR"
+                "2pmXdytAbNIMuFqYf42dW+XZJiUJxrl8hBPucS0veNWfs5KfYiAsEjq9ZIcOmc/+jQTjXE8seY+P"
+                "QzMXvYYyApRpkSrQ+EXBfA7FZ9Mk2LN5teP1Tk4n4BjFIKhuszlqxfcmJr+Zs2tzv38Ymqj9EAN7"
+                "3Gq4nAFuzYX5AbY6eUOJWQDJT41CG6mIc3NhFH/aGhUSDXyiHCOc0IUn3lyvSfDD8+b9+eTuNKCP"
+                "1spEmCdIPzWcM6nwfD6vTrKB93rnbDkxNQIuCK7aTtrw4HWlmmCOjFaW2OHtzNW5sa58vf1FwQtu"
+                "JwO+VqhcZF/RZNjPvH/EQ7RjaxTgIXo3wdmVAjn+0N1g/Gl9tHd+yaqgUW5yfJwWsgLtZGVseBKA"
+                "m9IXhq5wTO+PMszW14WU630Kd+zL3FD4HPOaIwQJG2APAek0SEnJ9ij0tv3axB4XcLcoIG489S8f"
+                "H6wM0FLb4vFxto77K6HDcPvkGQeerlq4ZEkgWal1YSiBXR5dSbuyGtc6IByPpwFAe2M254Osu8HM"
+                "tA6Vp/pshlkwMy4NOt25HwO8N88LksLYgR1Ug1DReyTtVF7R6Ic77zRjn0WjFTlZzASEYex7kGH4"
+                "msyRbbWu5d1JpxOMPQCpoxSGMQzkuwtnRxyros9Hp7BXZbtTKWnz7c/8aHbVc9YHA6mdnc2hHpxa"
+                "71QWEo5+uZPRxvjYwKXpjO8B4Gbi/Aprht/wHJ/NspRZbv7MbcJA6EBkQVlCAVkARogCuzs+WNfr"
+                "mnKz7ejkIwfR0MLI0gANbvSG0w1vLMKThNX2pd7scT+hxkgB6UmF6tUBuL5wZF+E8Ho6iV6m3b6s"
+                "mFGNQD171HMEhOGdMA0MqAtLXGWJhelfW7sSQKj/rv3cpRm5YdPRJji0PEuyD1DcxWefDONRkE6f"
+                "6IkCOWu5LEz0sLX9s2diH59TEaeHwpNmkdBg7knGjTDBVneQWaYKC+jB7s++gx3H82qz642pRxW0"
+                "Q8noJCtI/RlxuLNXB+ctxPNQsh6Z2T4kIGAjDUQU8IVdqakctUU4waLCZY+U/jwIdE3v5L7NNUDA"
+                "RK93yilzDmE2LA9ow6VvNpfXTgaC1Fo+QG6xs/FJQDkwoRJWAOVgxM1MlxQCl+RF39YUZGdU79MB"
+                "TT3fUJBfSzvXtKssHJuhFMjfsGnyTa/7BggbdJiJYh+Mk6LMUjfBUne59oESVH1osvyNesb/4Jho"
+                "/zXE0ec+ZfZua4WBTMDdMCyoWtpeV9YQqvrliqrjat6hz3ltOspoLDJRuKTjhUViobm+Q6nLYsaV"
+                "h3KL6oa69uFut8iOBTbNuGvX4Qc3ZQl3J6kGNW+ygprsxhNQX6xSAKbtBldI2gLAZNnBdX/2OWrO"
+                "/BpSn1dRhGFktdK38zlH0zgVALy7xS7L2K47jFv73PBzhBckoxBbZGt7XewmOgkB11OTzpZ+d1JQ"
+                "FGVcGWV5IhBYysKHAxse0EZv7W6jtwntsgLHA1LRB9IPcZaXY6G+yIO2xmy3y3wmglMwig933AWy"
+                "MX95sKVWrJT6RVnD1qbXc4J3/DiQDSHFYR18ntdtOqZeCpTq27ONY30kmt1+d06gNynAQC+ccTEa"
+                "FOcNYFhMBU7jWdhmvfnN+hSZ+GQ20Goyo08FJGu1hZfEwi+mm7LXZ3zE9bnll+kgPbaMb3LbDnfI"
+                "nqfjZGCWUacdjVpeDQ3vOIhXQxbijGFmBUiHLNC3BZtD/8OWeVnOUw4Ix5OUXp/NBLhRUNbXFWgB"
+                "Cn7gfTSXk3Lmo9DDZWt3Sk9nkxFw4imNOZsNoJkdG1+PoPOp4WNrSaLsrX/96IUERnA6knkWMDuA"
+                "NCv80ON9Hzf70I0VUPVyrzfHrFGq8y/dg8mZdAWRAR2jH0OkOc346s6WU7bLeYiGMElWAaGIYkJF"
+                "yAIbuAU0LDB3zutb+gpbxluXPzPbA2Cz9awmMw7VeWc0SCvTtxy6svujOmu/0+1yf9wN8lsDvgeV"
+                "enwC6H7w4yPvTdWMTNhYK/F+Svdzydpi+Fy9tt5h8uDDAfsaqwKyJZzSe2eF0D1u25XPeNcBeAfO"
+                "sIUVXJcDrphVUrvhN7wH26z3vEm0O0WOHCFHTHY56oYcB83J0N5Ph8hkYc1eLyUS7rDfgDBfheFc"
+                "I3LRUv4MLfT0LeyU/brbCf+NXy9ICZAOhh1mEEfaKcH+ZOI46fRRhf609+U+1+kAwNftHnquluNP"
+                "atZWjvyrKd06yDPZSrluNbnBEQb73UIlJimQRuIiWkD92RsWTYLrrci93WROo4xBPEBQuwpgNAqb"
+                "oILnRXmM9O51MfUjNhU77oMgvEIq84WD8Aqti615w1IfGU3nup52J389p7wikLdA0t1AFIivdD54"
+                "6cNCQyNt6OIlBazoZGkOVCoaxmQuANtW+KlXb1g19WyZ2LMZ1yPqOylU82coK6NBa/OjWXFKjXrB"
+                "Kmh93zcti5nXW4dvdOsVSAH03R95O0uyYAZhwsTY/jAWUW+lnnmHDkPqM2CjgCmyMcAGkEca5hH6"
+                "+559FldeKttmXu93sEWEAw5v3IJCgWmrJgY38INuytay3x0JMhNRgXvTlFLpG4raxvbMijVUDyUB"
+                "jia32btNqgiUU0yXCYjCHYcDvBvLzNIkBz9pXUO5DyT6Lwv939p1EPyeQg2TwEQLH8bVLNmcLaTe"
+                "/IjPGnYBmx43irWRYJnbFrEVUL5rj1ZJD6jxddxlFz5ToCWyOWCuygrcYUYy36yaozWcKtA6ycps"
+                "4ldXc8u/EW17CgW+GcqVrAu5Dya0P4tEduwSV/Oztj71VKSe4mbzbS97D8goas/GKNnDmbczCCcj"
+                "EIouZ2yZEwyUhvUWgWM6n09RVfYt+hyJPw4kaeIUEKcoLS0WKHFdMFyd7Nul3Y4dTVV+JmATxFGw"
+                "Ee0Ni0/ft3FTx1FSEN2k3+xWJhMWIcivaJRMDVCwBdtlloabeGXtMpuW6xGPDT2QGPJhZxiucE0p"
+                "EEAK7xjzUCXXlE3l3PV53XuEmAicAxyKCVjsz2XxHllWJwuql/MyjzvHSCsg7VjO9UpeMFhsFRud"
+                "uBay9dQbXa9nDBlge12yE7B7INtrxdKVkFh86MH2nbo/FF22wlBgW+alUbtf9AbBcxl9EarSu7Ln"
+                "8u6NkBxukEyZs4kSUFfLXy2LLBD2wvwM+acosJNLSss+p7Fbx864EPnIR9UghyGt94oCJp17QPkP"
+                "tVxru7NQyYLX6L0E+5m3S/HiHVmaKDC/fvf9xKUEqAcW8XvBrgj6aMISPLSfwOQuc9Qbl+JLEEmN"
+                "2QWBvmjRY7oGdigslfzMrVxvM7xFaDdwbRan8Heg83O8q6wdxiJKf3MSIKdKk1srOlmyeYCunTLH"
+                "dWBPiE0RFAYo1UcO7fO6lnqpOe6OsVFD7rhMX1QRYxP3RR1PkmqFhOLMLvU12llXjg//dXwSY/BY"
+                "TXdDf3IoU6cdprAvud0m/pl2RMDvpDjz8oAxUrHOomGPKH/+0Cw8bHGzJG0WbDw/l8kFG4MGE4Nv"
+                "OrykplqLpL/wvO+mnDw5wNnehmvv/pKyFAwLZ8e8wuhGErLtI9ZAO5NkorRTylOvggBzbNmsUXDE"
+                "SleWp2nt8g99q8NsBu5NZeafAmw5sGbSiy9SjTXZjr1/GmejbuDqZJK+wnddhrUt8mN7ISOAmpeL"
+                "UaON6bw1tEI/J71YfekGza/bszdigWH/mA3QngADBNdI4+hx8889iy2WlNjTyEa02rqmZ2JPt5C4"
+                "4yGylp163g097/h1V/waCWmEMFbxN2hSJ87sQCygVBS8AI8TxXemLqr4rDLZbrrf/6XPWNmAB2vK"
+                "xKAmYiNgw5PnE+grA0iyonHXXDkDNEGgklEWzjAOHj9CgT2c81Gjk5iR58X6v62gSZw0SVFkAKcj"
+                "sNK3dSwKSqVPZT2nvdj5zvVwfEBlrLERp8Pw82PvG7mZ/rwL+5y3S+f0w8AwUASpG8VyF0DnwIog"
+                "14X2zyr7kfcz788GO2bitlWA2VZltkDwM8dyFocwuz3S2Sszyp178xnQDhNQlWEgzIG4ujCYiMTG"
+                "w88/aBI9CvmAfv24NWEF4JEOK9/tqOPFBsgqVPNLi+cjKOR4Hh8xAO2oMMSRmjKoVCWwwVhQ4Ua4"
+                "+9S9I8ikxBZ2KRdhg+AOeHC9U0cTLIIES3wFO8n0SuZ8tfCvmriiIOMrijH3JcgKUZx/+hy3MTEz"
+                "e5KTZMS5SfKsHBV5uDaGR5gIxMwFK6ZhEDMKK+qNvFskPeNxRD8bGA1yeQeCsWcjo+3h6uw1WW+X"
+                "r0yxTKsA4qBYCEAhYImnSclFgsBIqVuXtF0vX9ngYTsoZ0mhuFvAIhd789QhN5oO59XZVrPft/Od"
+                "Hk2wPvfCAR2glji3UxzSOuqbSxf5DGW5zYl0ZosA8PWS1KEE60lMG37XnE4lasHyhvNmbzid8N/m"
+                "r3oPJk0WmLrGYvdjuMXUYAVquW+BvTX4THaTyBeOqWXNvp0IFNBQvDyysPK0tLsXaRP+FiIOu1DR"
+                "0UCLGpgmozXwjdlZi6M8tQI6zHOdWUCCp3zsVBawcN+15NG2uDWDtkHJuL4z2vnU54/58ymlpCu6"
+                "nQPUAwZaPNs5Mn9y/LFcmdG78aJ3FLWiytC3QHCN4M6oxMLtvia5Mc96/Xe+8aInMnsVyrTQweZ8"
+                "kTA7Emhn9K0Qlr6V7WpHmeOrXtAd2buNGKa8gkvT2yKAEjM5aI+9vNUWe0LRnPdGSnWZwOQoFsF+"
+                "BQfW1IHELAtZr17/HAfhrCJXOCqBDnme2EpOBVGjeDOGY2t5T/jPZIZUUMUhHt81xBZfiHgdZ5nn"
+                "AE3WNdQbr0idqfsUmPAwuIY6cMMOx3IVOELW9ghl8fX6ScYe+Hx3xiMq51uf9IV3Jt5HPvuxwn7f"
+                "ftfyDEglQZc+aPsLwpvvUmFSA8dalGhkY1njZuvHSQRQCtgAMW4xCcbxspAFKDaSMGXtm+spN+yN"
+                "xLQJjUNBYFp2yr8Z3JsNe8GFwe/8DX1nr816n2C/HsfdCqOuaCjnGM/itWDYTd8FXctCtuvHxw2T"
+                "rQQs4eKd8osB8HpiU73ikPgmjyrsorf22xYVs4TJBJuK1tupg6mKITeBjlBvAtQkA7hbK5ejRIev"
+                "S5THK0KpVMzB+qxgoT50cZa/mr+Rn3mTu/kHE5gIGQ97p2gxYCZPLDOHeHA8L3qWo9X0VhfnqW8m"
+                "4LemUqzrmGOYmbqIY7AFvM5mLDW7vtVE07lupMlS2wq0LB8j4VQVsMIwxxu5LqffJKKacNhBrJ8w"
+                "ESEVGGw5/sSfzwuWAii7pGhxXRG3xsgCkqKLM0ythJIKrAUYgqB59GlhXWJaXr4mP66rELDVpQBM"
+                "B36Eq2yQjJUth7GkolYv74pguz7NYxDAOhBq+gGe4r7grye2i3m3jF5Ws339HjOBs5YM06yFh9G8"
+                "xSyO3XAFuo76W1gD+5l/RA7QBuOgGKIcMGJ9z/1HPBfzT1TWEreXO/dns2coAYPDkpHvNmjWjB0e"
+                "GyRj2qMkG+3X5WKD4b1E1PnwE5SGSpHFScdumR0bs7+nOy1LeaPr20wM3RLZjlJaH+RGiEUqTXAl"
+                "K11JuxkUnpSzC1KjMfbCCQ5mXWBGDW7KpT/SWRJh93Nv0PnhR0CouToXag4I19juwJv3RfgCu6/o"
+                "cbesbwIMg2myWGPuzAokvA37jlZ4NPtjcJbW5cyvqkZLlIEaJ20yJVeRsvi6NFO2ivVT4EQC2DAm"
+                "jJVeANfrNNhiZoPveD4qTeTo7QOc9LbsOJDktDEFrcB2Z4gnprYHcJpsbytPtqD9UrHkxnUJTB5L"
+                "MCZ6NcHwg1X6iwjUN9O5wnXrvZR7yeuvuyIwl5tRlybAMXFsWir8yvURJCOml68Q+5PT6DQgByiN"
+                "8XgEJhKesDmKkrGIUpJG1lTPtJlHjWIOh/pJMhOQAUBTpWJGJt5MPloh/fN6OcN/uy4kHvCEK4MZ"
+                "BWDFjEJPBWkui9jjwp7LU+y3w8P5Yc61BeN/HWD9I64L2nXHjK0i9MmM26iE9XjmcaFKCZw4VnlU"
+                "mKulz1NJdu295OWf+PHrUgEs/Dw0zFYSEIYNC6Gff8AdavTFMshi1jtxzBn1rQHna89zTjtqgQ9m"
+                "x96tdQS0rmvZ7rMinHVEyPVatJ4TSIZ33GRWKOmz509tRtayXx+rsuUCpYiWedLxzVwXPoQYfUsy"
+                "fKFLudEkc1ZJYDhaGBpHQwoLnCIbVhcR8Snk/CP3KH5mVTQ5T2ztgMWxIFxDOmY8qlT2ROptPlCz"
+                "qxJEzUlSlAPwaSs2c3x+ug6RYBX2BRf7kIF8Y4JM4HWtzAcOnKCkLExwI3C2ig9l87qgdzm9zb3s"
+                "AeOaQ91cdv2fSm/Y/yky2KvyDOXtKvcnRcyiShntNHAsHU491ovCC7N5Y4t5Zuo55OI4UaEJaCyD"
+                "6tE72FFgfYpDLqv+5p2wLuMZm7cdHsxRGxOrhVKS+y4+JHWh9WEr2e6WAMyi5kBjGSOSa7Eiz13H"
+                "oigrG5P3jLZlQfvVKPBWNRtgtmZSclNQTexyMMwNp0yYJHXQXfcnnsMQ0cx2o6GMbcr4aU6CccdM"
+                "gxJYTKFOGsJ0lduNMWcsrQQxpz6oqYt1JHCNwFHb70ksk479OTuRDabqxWdzQwYN1KbeGOunCux1"
+                "RLC9Tit43SNW2FLamTvzNbaxAxMNXOs1TMTMksiXrMKOvQYspz5/gylZzn2lz+H3Z9avd+SxUxnu"
+                "IFDuLigH5lCgHw8XZU9mXIcTbXzfAfK7vFEewmCfO9K7p/kKq0hoS3LZo3mzHdkMvRSAbnCBNMjG"
+                "3vC5LCV9ETAn7Cder0M3jhs/ITbrqMHCFmZ+T/oiQzJLxy722dieqF29GN8opQADYWYgz478BrEs"
+                "sioOo9HGrsW1f301nyGPVqsMKbj5bq5PZOsLKNjIy9L2LQ6uy0ID2IYUSvQsaBpfPDyYkuX0F25y"
+                "KfN/i942RJyTppJJhA5As8ZuEVYLZr54D7aWt847k7ayok88GHtWQenFeOAxSMmy529gqYJml/ut"
+                "H74uG3h5GuUnmrGrfW4Nap/t8ZzCycWZ+dXriS1FJGBsRGM+cgPoZWBZvhTB9gbPx4kkv1hcOjoe"
+                "p74M77bXMR+MsVsFwGUusnax45O95XWxj3hez3zZmXgA9f/Zqp900HLMJJL0ukhKamw56/XlPJ7P"
+                "14EgUpgrMwBwKVgPWaG76PNs9k6/Plcz3ODBfC1JGWG2L5GNSonPkCAfswV1RSQSIZ3yuvWbv3OZ"
+                "hE0h6TPx/ATCiRpejzu8Nt+Uzyys4eX2LcW0bVeQXVw607YbklLgVfl48WdyvuJsf+RyPbaOtaYT"
+                "6A1lQTul5ut123fdBe93M9iVpOudBhyTHRoKhO5MLaGbScU+O6tuUwaNc11Lu85NayM4BZGClbHY"
+                "CZDpk5jLagv6RrJjufu9ct0JbdDCAG+wUbsz5L2B3/PAlHV59OG/va5n3KqW0qNhu9qYmNgmgDqI"
+                "v+8ykJ7p2RwioXUtT619NoDhyXUpQJpilI89Upgu4k0NR777o/L1rHfRrWdNETBklsJQWkEGzYDo"
+                "58M5XkfGyJFd17HdKySfFROofJRjb4D3B9sV2UgWme0rRIytZv/6YKYhmpbXkx2R4RSVcGj99Pb8"
+                "KOmX16Ocade3gtAmVGGQhKaUxduI59rYTNqAB6aCXSMXkyF3J6lMGiRAyPRGZSWBJ6jjaoa3hQUH"
+                "q6oIvUU3NfXYQbSipFwxHTxAgQMBKvQ3yIcW1skk7CZaUe5M4++nAXvrgA5zwTuw0uD2pw4niXUh"
+                "T1m7XbeXDIRmMnRr5DzYsJ5P31dHM3lKY1nCcXe6Txz1Cn/vprc514skaHPscf0opZBLizgj9jlK"
+                "L5qp0LQhPV89N0pGX4QBNHxhsjTM2Ke7XbdKAwGcksFIKqqB4Qe+PaJ4Jg/t7I35EfZuG9TWjDn/"
+                "IIKzxARsrcBXpkOMQ54tkTvbsfe7JH2zL7yjjXmcA9brAngLbMX8PPLkFJnlA4RoO155gEVYksHe"
+                "aoK4D4xxmMBQ0/6onX3KUy7eU2wA7IHiAJxaoQGvvLJ4x/GNac6S1/OUr9uxfl2POuuEcCoAkDdV"
+                "MIkjsH1Jq+zsmLeS3qZ+EUABzRxJRC9a8GEiMRkzHrWSOWg9Tw0+e8DG1Ph2PpRHiXMeWitpviya"
+                "dQ/2/YmPcF3fuDRd0FqSoWxlQ6nagaM/oHTK3yQB7LV5xtx6h8kxMR5MMACVTjlHAKtwbHlQWsWu"
+                "zANFWVez3uzKPBmCgP1tcU4XEOBJx0b2HePsj6gsPTPbxd3R8ZcIOLVqZQoJlj8DvJ8vf1aJAOxK"
+                "Mvt9YpXZdreAlPJoco7JPlLdp94waRjLpP2Da7l0u7ulzTeAvI1AxgUsDN5y1UVKn2Ee4RBorEt5"
+                "v9uBTXyLEC0zTrppYUW5m2L6tUolQaOqnwJm9xaIZMQczya7se+WuVKVk7173d/+bHBiZhFeQAot"
+                "ysCZKCVWFrdmYD5me/RChqj06vfFK0xKqQjnYLwOfA4Mt8Cm6+++ZpNTWYbX/7qQcbNIf8aLAVT2"
+                "ymzKqwKcveDVZFm8QaZkJucwqbnP1GRSTQOCKjUGZy9gZW62EOsH7I5abyR6VOudopWJWh/Q3zyV"
+                "Gc11fmeO53rKiXHMu/aRyriuZbt+zbvjJVyQlTBDiUEfuuYi43QRCV1ZilHtl5sRbnlcN6QzD0pn"
+                "3oHlm+FnKDGhPTur2W9X2x9sEWRAMbUndTZR9odgobkt1CrS2WKeGYQ2oiQn5LcAfbtTjm+G2EYL"
+                "b8eGUaPOpr/3pvdqzWdOmfN20wsDHUUBUxC2JBSsTPtrghDZuLd99c8VSzUBZm9uVFos4BJW3GeK"
+                "B15cyFB0rsvo14mojn/ZDSkCeqdMd0BLhI0P3BV6QdkjnNX9tH2nt53Q95nNtYKhnIncDZQL4PBM"
+                "ZhRM1xoqq3Ut8xyXYwd/m0aVA4etGETUxfyDCHBQtV8wZdjeHjb2Ja+Xn88tO6OR1vga7GACEANQ"
+                "XRXHnP7/zb1bktw4tGT7fwcThv0EMJieRw3/Rh4zhNpOBxxOkAnpu6SyFJIk9sN9uYsuxAjsPq21"
+                "c2Thaf9TUZJXp5K8EKQZb3o71mC3TwzJ8ij7UTfVZZqR9qAcfmAGt6gwXTHY/l3vk4P2fgeAcPnB"
+                "/F4YRUW+NG7HC95wfKWbwitd/LO7Wp+lnNNtzUIPwWZSmJa8dgEl5iICpEKNq/6EWJInqY9i9C6/"
+                "3BUg9LQy5+gdZB4mtv1g7Jv0H10XeYl3O9pAzswq4FMplI59G5MpPRbz9VCyGe/+G4KtDZQRUBS+"
+                "yxnKStW3lRySC/JbkgVRj5PqzFlJhDa8I6kZv+hAflDxzdOhI1rkJ3OFHAn3PGXUnwJcJRqYrjcq"
+                "yMuAaLgtvPrYF1AHy2B9lPW5KdF1PLMBDG5lSqFMUKEXXYB2cNiuCV0KtTMzosntDYLQqHllIic5"
+                "3o9bwlQF/YlMJidE/VGjzw7kDXn53JmbBnDXE3PXzdsCMkqeo5RSDrtMJ8+lAgt0Y5J9AH2j9Bv0"
+                "jR81E8l/ep+m/IJx6roKE03TC4V3Q14ffHVHWUTRFI9kj1MPq2AmwkFkKHeGZzLvG7FpN7QsnFOF"
+                "lA3KiFbePMyH2DAaBXWPDE0LVZXjczabs2mRhQeADAaQYTw/xB6crHIdSFqTijWtKCRp4Y90TC2K"
+                "2ujvZhxVYU7iP1B9ScX0gR2kpDr+bFZcpfdO5mnLIJ/snOb3C32H5wjqo6IM5i2AT9IwsjUx7MB+"
+                "4k8re5j10XnbDq5IfP5khlIqTMCzr1g1uMiVU/6pvNP3POdBA2nvZpRDvyGcIzzMMmA801LTyRHR"
+                "+zj7cVvF7ECBEJOBmlQ0wnS8g4Sevvd7bnQjJOXs5myW1YcuIao8QvNLwYQYjHT0ZF91kYcvoC21"
+                "QYD4Ch+SwEWeF7BHwkozwhYPZmUvINGTtdF0GIyyQDjgzvwwQxeC1oaDYiMq/ZrbUel6TlgcAS50"
+                "hvgWCZJAMO1aByBtGrgQyl5Ccot8cD1gexpUA6AcXogO3YDwbVUhBZyvx8v5S132+6CrkT/f73Lg"
+                "npIR8rGgxMTugxlSAz6YhVUUyXjx/jJVWMBYk3NVoEHc8KBMd+WGc72kdPpC31/8PMltRZGxLvem"
+                "xOOrOM1PathUUdkFkIxV0sPb8g0goSO2/UdIgTUxKP59seP1lbpInZ3GSf/LEFcF0Gsdvr/NIXFf"
+                "UDKlYGFrOL3A0HLIB+DXkyuSwUeg/kdxxnZYxAIf0djnUeXkdHgW/A4kb0JJWhWpg/vChIaDY3uh"
+                "q0zVf2TUgdDC1pntuYGWUjHf0Rrka/kru7JdkNpvEMs2xsQdTYkrY9c3ICbEPfqHnD8bbv4RRKwP"
+                "1A9f6dN0FQexiFHv6YUbJmy542mcSKXvoTiIa55kzjlQyjCaLZQIssDFaIVawv569wX0VZR/m8kR"
+                "gOLKjOGqIegbfsdj4YQ2dgyn9QZC77/7KVQGRAjilKYDrNMwK9O7wxfbW2U7SW2n9UYzsgmg5/0B"
+                "K+7uLYZ2duqdWohkfGhfiBPt5/B5E1FHQ2ephQqcq7uYGO/QE5D6alXZx9PKSbi9TRZqFUQuME05"
+                "WPcqVha+f5V1gXXs7B1u8jiL4/pCTdxuY8rmj2bkoqPMhuPmurL3jx3z/czMu4AQ83E2YBECuMYD"
+                "m8uLYsFrT1prZHYO7TgRuxYAO+DSjIE6EytjFh4V7aw20/xGPXTdPjXb8c6rohiZFNu4UdEG1QdZ"
+                "Cy4vq/EfyzjlUpniDuZPpQjF0wL1UFswCF0M7tCqNHa6bvm0r2/jMOt8rvGhtuAFL9ijLWy7ionC"
+                "fYyaiaN8nnOw85KPgPbvmQve7ll3F86f0kLgIDMHXZ04z3ZrkPlUrAp61QsX/w4COl0X/gDB24pm"
+                "nZ26WT/L4ZixI5BLn8O9NUAddcOyLXccOdfZTGMpXh7XGm00QA3kc1plaFBoC7TAxLwLMMGjt2bs"
+                "8+nycDe5I0EAN5HepV4PeeXkLGup+Fq3Qnfmro9KY3aEriOL8/t2ksFrgRmc4KMsI2Vmui3vXthe"
+                "0u3cWU5ZUAm0HJ3pgpqB7eQi9fSjq5lJjRqtz3R/bmW+E1GTyGfBfCrbLs0xLbA7LYOWDHv8Ahxz"
+                "C6rlHYi2CuNFrYZG7QsNdktYbb5LDfpI87mNxYZiuAEXagnmyQQlUVsYzeG9I+3d0SbbBHl9HAO1"
+                "o31D30uTZEYdIFpyQRr9DPFnRXvpSX8v26lJx2RHDkKopBW9KYtpZRG3HYtBJu1A9X5yvj4zTQKJ"
+                "UaHsVGgqXHFy7NB9T6Ec3lmNUZRzNj+/Ss3zwszfaotdLeZSCqM12ccy5De0RVuiTGQ2d0rN7rtj"
+                "o5BYzYbp2ij0YQr7RpkpqM40ZsWrICBAesUYBGhD1fcTwN4+YYeTQHwCMwIjOKvMNi0Q8FpvfDfl"
+                "1Rq9lgw/uTCflEYISdiC0V4LwMfgil0H+nE2L3q3kvQlFE/bqXZoZYYilCjQVq2A0hxYa2RQslV/"
+                "Rkb0ceYv0Hg2bnZHW8rgUuEVrNZskRmNY8wb75GOegRdNn8yQY30/uGInnJYk7/rrzGhY6EzeqnQ"
+                "LIS4swjaKpEmYeZgBle4xRqwm+O9hXrFwafZ6L1F9OcezB3bClB0qHEwuF3Xvlhim591WkqYt5qg"
+                "h9SEqDTSErecVCbYymttsevlx0b5K23QhslPDaQuiDJK1wYSfxIrt6LhTN58VW9ssZl6ltEx1SOA"
+                "tpLA4kKtq98gIfzPJcVe5mn/wq5XDNBjwuq9YtMwAds/f3fSCNUe7Ngj/fnG8vq3sxQAhKvMEMkB"
+                "dast6HrYPhmNro8y7lXuW6E1Ew8lqN0/Bnosi6sAWAg/nu9zaHhazI/dM8/ZBGYroeHn/i48ouy9"
+                "BUzkEuPZP5K6yc7XxOnn8yAUbhr+g8z7zqgRDNAQFPvTZFEovUtJulBqj0aDXF9hBJhsdkq8BaSa"
+                "Db7gqY7Psauy4sLsvzDt2IulUjDcFAYrgXD3ivVbn6d6NncP2oRay+MxDBvNJeLeh3cGYybgBsI5"
+                "dNYX6tfWg/1oVnkeALlhCAJ+IGMIewm+molJ46Xh69zp4r3qWWV2TvPhgd98WCy39UdZcaAfjOaN"
+                "l9HNerXn5kc72yBQthfltHBA24H9kymQVSgv4Z9KP8l9nMg7tHRA12sMLjeBwUqw5c8+rv/JuN2H"
+                "I5E4znhc4LEjb28AI1MKFV6zPd3U1vH9YxnsdLPmke2FTsCuYAiXlEW6INefLOQdFT6UMvQfxCnW"
+                "Q6St2f2tINyiUYhckCFrDc/fcH55ebXGLidrO3uDf795QOqpFUpUCIBGC+O+ScXBK50HFNb+vLNq"
+                "xyJg4Dy7U9GnoFbHgbyajpFb+eGbL8+zneLATWJP8yZ7pylAIHTHhj/De0mzzg6Fm5wy7cv1hGhp"
+                "DBn3s3H4ym3GMAl3hw9kbfR4vem/IY0BvLJGeQPQpjfgg/kuXVFp2V6t0rdPsxvegOem647ec6Ec"
+                "VQo0r/jp7B2HMYjxT6ef3aVNBa9zIZw1Ss+Bpht4eS4peJlmjS7VWxz7bk59kx2QsLve63oUByUm"
+                "1iHYq5uwo412C/928TKfKRCAnzcYbOZAeXyfYOKUY6zP1Pd3u7BVZqsPUwk3SqPBEv6eoMb4BBra"
+                "+1RYYsq4sOcL80J/M/fzgB7EwIHAaE8Kq1cA5dEWFLiFf9KcNvu1/hsA0g1BR0WRdMy0aBgcv3eU"
+                "C3dVLkwXI7xyfaD9+eXPzsYcZX+VyrjVaoDRMJ4btRFgMJmwx0s82Wlm/4X1zw4VuwJXkHTxm6EM"
+                "2hYCLgh+/NEk0UOPrs+zNHcGxDUQ/YQplQDsKBZDD5xy8TNBpp383Q4PkfTywtesM1BssFPzhTco"
+                "FHdFjaZH9X0wwnXKxPeTTLDs/Xy5dtNmzRfgqIq3vdbpfqjHw7XSdde0g02vVYt7QrhcRdNBnYzY"
+                "T/wLO9vsN4HYT44/gLjQuXHSrlpztKCztsjHKIA40Pr3jegdXOoRlJMFLSkxB2VELU/nnE6ndPf2"
+                "6OTjaaBMrp/JVgXo4QI/lCUW+nYz+iT7v1EdCdj8lkKBcxVpsrFzuhYcW9W8k+XREKmcCwGbbDQM"
+                "pYA5U29WBS7ARXqiVPTddH+ls1s2KfL42HgjMgSlBFUmVS37XJmAI5d0BHnPZ8bsBGQQ9Y8MOie5"
+                "nlY60CYwIWAVFO6JpQk9MDnKrDp7lCf5cDnBHQEGPqduB8l0+B0fS9Np4R78Q+nPO9Z2RHGj9v7a"
+                "CTEO9AZmHpI4OlHKYjEUTdnzjMMt+uw854V7UoRSBMteKNy9OL7TTU3Y87zVC+24VL/XnApUCncj"
+                "glb83K59MTRmZ5xS6vnWctavBxgiFaYhAjoFjPAQXMOL8AVSe1r1sWNRLYBHrMrsLysS0eC1+rt1"
+                "NAhE0Wj0ce5jEvZ47t+fTAQ6Y+bvAfMvMN3ZFp/OD05+eZhS/n7OAPIAiujN4KXA5KNWYICvvVpj"
+                "yRMiB0nZk75yqK++nqULFZ2IXGsYF9dhwI3kD5ifLd/lllZu602firWBFSOUoo/HbpaVYMOv/PzU"
+                "7OxD7KD8UK5DZgrlXGsImI1HnA4VSfXlWul33e8VSdeNqrPleqDFZfWbPlW8CVbNuhh90P26xPOj"
+                "zh2hl+R8/hFKhaADf3/gTMU0PP+g0T0iJxOErmMnLKmIloZCU3HJ+ckAnpacSp9lPU/yuLzX0MaM"
+                "QKIBYdLC+SuB685Uegwv7XDLPn3ZwddzUKEWqk7AycfKJMeDY31lsFr4Qe37+2HoitwFyqSGJXBj"
+                "ZcUV6CdOY3KiWtl8kcF/OCDfnu00ooJiPrMxlK75jsgdfz8dsp+lv1unxt7tKr9QLW3s3Qywe1Io"
+                "QbzGru+yLEXcnb6R9FZ3tFMsTUJAEVjK/RYzUjFGTiGTL19dhD5NOxIyMnvPFZCfe1LBa9sh3u/P"
+                "NZ5/lELfQerHofmTO6gbsGQxKFNkvZSKF29dF4iuxoqSxuThiGRuZi4Ak07tVKQqYubj6YdhqIez"
+                "FIoR/XoutHKOlUoUzBQ3X3bsZXVdWAtytAfEidZ/QmesI1P86xVUK+NWV9AS1YX+EF5Caj/GLPoZ"
+                "bQ/DDbeGnQ2t3KrcUxtrLhSygjvMrvRd1J/z/l9vK5E7QzoVMx/boS2mib+aw42wPkUrJ72Ck50G"
+                "ClL1rPdecMV7damJZTRp9MjY5CwsRS9jujQYUVKAZ9Pwsyl1YRb0RssUTM/hS2cB6WAJrNToHXhc"
+                "dJE23xbguFqMfjLveYYm482tRKEOEoWMmRiDtKsxv5xOjBflZnPWFyx2cz10u6kEjks1SnoIEpOH"
+                "Pnm2xKiLUIwWLKR4mI+fjVTdgSJVsMvowSDeA+i1Ay+Bc0ElN2n0Z3M/UPU5Q3BBOWwMGglYhgK7"
+                "/z8f5jkMlhZy2i2l3OX6aGMDTBZIIIRa8FJIB1BlNoYL5a+hY6GqU5BCAAMWBVIAuS0hbRElhBXG"
+                "arQi1v4ZkEKCLIdRwSw0xuBNLwvpTIOoKefVSH4KJTcVwgJ+NjODC+C+0gWhGLv9/zSrxDHKOTf1"
+                "dAInBYF8mAkHyF+TvtihC3ZZemGDhMT/gkLuu20VTNuZPLvmtutPVy8r+gybUDuQxkcqo8mz2QCv"
+                "y1pj1HGgyCyw/cne8e6809QEcb9RtT+5CELxIsGAIztgemBXYMUlexmqIuI04x9ZXtSGMjEYx9Cw"
+                "Yu5QtHvg5Mrekz3QfLTQ3HgwDSzOfRjE8BROAbKrwUuoKLT/xqsXNrRykJ0eIWnvyF/N0D5NGYtQ"
+                "jd1eMsY3ZJ7+SSvi/DfSVLdI+QoO1BiJjLTdfZrLAk0une4mvf91tbugWCYdFHr8mjvwBGJxtnUI"
+                "PtOfYKbCdpRxZxN0XYtwOdPbvFN+arBWM8WZGOkYetaF/mrGL2DkdrSa8D5vzC4IZM5rCbynXKQy"
+                "+diAEOep/0a9aQ24ApkkglQEPcPzowWpq7qx0464ZRTaESPk9XTAxrnZAPd9wU/whVaGDQIdnrxj"
+                "idTTxF8kJ2ZSai1AUHrFSi4coeyv0ukVRjwfKbRjFKpAeWSVCQJNR+B3vMZwyNHPVw6CFXGe+TgT"
+                "6XrIA4hbFGUSqRsgdoVCKXGsMu3+QH/Xh1kP29h25pxegmjWx2B4I3/k/Q3CRrbotNIw2vPjj+u1"
+                "JzBW6yfyELsCQcPu8DTfLepik8ETpuLWauixQFC0tIykKFMdKD0qXlpmaXAA8i7D2Msoy2kd7Ox2"
+                "l/mKyDtD3AVaJBzqIlXh6DjevRELMJaUxzvNre+nAq8lR9VHQjkXHPjgPeH13ozea6SeBPTJZUFs"
+                "q5SJAJDQFA+VPmi/aUSb0mdpDyM+djTaFYi73Jlo6opiXfCTOUx/szq+Nprkk34OEzvjmhbpaNzp"
+                "9+AziQfxyyIpkp3PZRyaw/tlaGRxxtaSAXhI2CUUqgspbEt2NZR52qk6qY86GCUxkw8DATmOFR9S"
+                "4VLdf6Kd6PPc3w89BX0X7dAP2JirHEgUEn8wvcNtm5V8t2Od/mYeNQlNPpqhYKveKPjZ/OHsCn3p"
+                "hm9zebWP6Wt9mP086XBWvcdNvXaCa8iw8kMKDE//mcTTroz6fOLQxmIDIHyKUvpiwDoU/PV0NzxM"
+                "6kF/Pas8LEnaYSaAhXCWoIbwYMyJPRmqfcXzoJ9M/Q13+vWdMIi31GKEYMGAJHYhP5SoOJOxWNDn"
+                "ac9JYjde8QYGxkWZZbAD4ccYpswuoZLouRT5Sb1jr/R6Ryz3SBz9KOe+DuMGvGXb3JIJq/fSF8ye"
+                "1oXVfNR42K+6sWYzMbRmi3uMmYVTqDX4gucPJYw9y/z7Wu2h+fs+dWeSvyuYGwWuNN8t2ALkIWzK"
+                "3Zh+PhVGsKXeBDliJCgSnKX3O5jdn3U+X2Ke5STMLP4V+QEpnLbt5rekLLQJWmkobO2/MPC4Ph8G"
+                "EbZaKNRZQ2CuvnjRBd/mhV7/tnKO2KOXXemlq9xzpY9qZXqU3uA3s4/6lzhKOWfwnzyVYWjQrjc5"
+                "Uh0D+MKxPs46rUBqeu4un1w+Dc034p5Hdcx/p9LNvpDGDaYScZL2uFZmq2IHyUKdQ5IDoWHFddFQ"
+                "K0xvn1LpB9OP3uXfZYYBZMUfiCCWIoCr3DF/L9riMD/C5vVhxtN29K06U0EWW6G8LYlUxbhod5WF"
+                "i7rRCO2Wx13U35dB7jC8pd19RBeQ92xQuvnzRWCbylYfdV7trXwDNULOuCxBlqXiHDEzbAtMp5VH"
+                "7TRDe4rzAMLiElSoQwI9guP1mgiuOJ12EbR9ZtzGtH2C52pg78ulNIGjzLrAzMCp5k8EMPvt7OXY"
+                "UHOy9jVAz9ZKfTPnc/ZqOMfSBWPjGv3F7HJUnD2DwKKNb+a9RmiMn6eHqRhAYbxRqOvDcoSthFWg"
+                "38qR7L6NyA+8nlSHOA97vxtKP5v2GwSKy8MjEJtuhYJJgU+m6mI/iZcXOcR6xGn6SYulzcsjpOTK"
+                "e0YMw2NiL+4LcQcN5+pxDucx8wyALt0Y+JEB2ZHitdowaMxnmqMlII4yD/sBZ7cQAJ01yusPiiNf"
+                "pN8EFhH7qIKJ43yQmbATlV4R/4g5xQJ8QWUR+6uYMVPpZ7I9d4gbYDNDIHdtlRFhB1iZ423a0GhP"
+                "jjHfPXunn8Z+y8Dy3/1oWsCI0y6MjzIBkGsBeG6LG8ecXfKOR/9cKMusvoSEM8a54gCYjfNESgt8"
+                "nllLsOd5awF07S2f3TigG+/iN+dui/CLsqDhx0DXEEeph/iFs6LSQYkecm/947h/FMPr3VcMOyBx"
+                "jnbWnDZLaQCcbHcmZK2V+SvexLECOxcC1/HgEufph27x2a68zktKt0oRUPYDFbsswkM6/4LvdzvX"
+                "7vBprg2CIShxkCOXaYP0+i5bsSegaGXPMY+azWdoCeCXpPwqCSJoVRYleq+LFO8xRyaOs579Xk7c"
+                "aSCT0prIPUSptoWVt2LySafXZ1qelr5d53SASbAUpraEcUs48s+iYiSPswhILY/T4XasFYEs5kqh"
+                "c5G8tWGuc8XJ8qnsIHh8UR7lmW2h8MFsQykaZHbEPMEywgY9++/rPFiA+xAx7F3nkwO9PioyR30k"
+                "4/wBUXWCacSJX/V3i2rsWeqTA47rpzgQ9t8NAVRoN5ioj2niXA+DXnJ9SVP6obST+/EpshCtdRml"
+                "cHN0AcFWsiQMRbb2k4fh7HHexB9c5zr7hOoMErup19wbEgyXhfbacLVpwRLxRx21dw1tZExfH3a8"
+                "/y3tXoqI4AT0UvtCedAb/YDmvQd052L/Xig1sDG3dCpQ0Xc9VV6Kr1Du9Ce0Hs9s+D75QMr2ysDh"
+                "miP++OIraniw6Z01Cai007yO7+c53qrvimxGRDymbl+LpYXcqED+Vn1FsimVY7P0959QA2FMOqx7"
+                "+J0Hj6i2Ra6I45lx7Wz2tOrzSISNwgnw9pzSuDtC6cI7PrDDV16flThxmHfocM8pjhKgdCvjSx30"
+                "4q8EFGzx1VxUTFKNfjb1nPd8UizBPTrjsaqAmW3NFuQTzJeonR516uHVkF5PFrGP7BRD8gH7BG9/"
+                "TdsiXLEYfZ5+aGU5WQ0hGwsXXTdew42as8DV0Psdd0v2Rtc4PJybOADB4LhReFLwXCq+gbR4W6zS"
+                "G/3JzKebzMsWXwGICR28ZNyxK8i1WrBeCwZAxvifE0dZjxusZPKygzl8dwaV3XftlOaCHYClJ/1s"
+                "HkUjTMG5YBPMjD/ghiix1uND45zZKccZEYfZT/urpskNwD1dmOlHNsR2Tly8K95qmLJwTbXyqPvv"
+                "OnsLLDQkGBc64kAaZkbFYhT/IwhlayOTXxgd7+i6ALXDmXVbJDpP/N3UxRRJtNLnqU87p3cuIQM+"
+                "9GTSFcO205gKZhGXdydE62DNnl9e7pxnBeLNNAYe1YAO1rFpTRLPPHSYiInz3BfJbUw8rnsvyoCz"
+                "w8MUQMO3wNM4WUAS0oM+zFuQhB3oxKyER2gzRhJbAabHcLiV/292w/8z9/hwL9YH+iwnbsecClKT"
+                "Ofs5uNXHezylO+P86U4D94aJ9fe1sLO0NUUUSIY5HmhyFDhKVRS/4u/2nz7IdjiSZaZGUlBvujKY"
+                "no+w9duJLqjOI9B8goKsr5qV3Vta/8tzYnOwVBcK6RzgcylYKhcQ4f4DRmCDVEci+ZOX+Y4iFvDG"
+                "vRjl8hVw+2BrqmOuZm8s8kj9N9ZBGx42kNZgI+pnX59Q8BKjSyw+nbTA2PWf8KADGmShzAQobE0T"
+                "hwGa4AGnVnqE5PbowGPL4QK4e5TCGPhbNAoexvW66NDpO939kL9lUhwhEPGnM8bXDxpq4nPsi/bH"
+                "3dne3OO8pmtG0AUaJG3JjDU7qo4wwT0gwd1ezYw+01ucuCuW/kkvqXCsSRmowXzYME8Gh4fIq3ll"
+                "e3OvN17yx5KXBFh+KbAzwiM4PMwsiy+mF/os28Ni7Y2MBgGQ7KJJhfoClUzDl4/gEUehRTLen2vM"
+                "t4iaKNqzlEpxiEE+wwKDnxWTT0LoNjLK33cQCPD0a1Lpic12cz21KzZdNRpFrCE3hAj/3S7SwdSt"
+                "UEi47KCD9EWavGLKRKERxBr6DzgBFXwptTOG/qpovL5wqCpuICud/6VhDwP2dvblBvAI5aMt3waS"
+                "WlsQndEd3l9N6WFR+MNpAhujDZAN5BTnCJ3lIq9Kc0GT0ZFFSJzl0zy4HW/Q+x8Eyktl2I8eIE2t"
+                "LrRbmQvpsCf93byZlLrTSc6QZh2A9kLbPaMqlhDb8ClMyyOnnQJRT77us+EbaIBsxEttN0CBmUfa"
+                "zGBb7vSnsx3XFk4mcCCM0keg+ILGBQL/FkhnvLnQl9BklOh/YXI0ed2B7KgaxaAAw3ZcK/WQFWqG"
+                "nWlmubWn3DnQWYfpABn3fieZ+hPms+Bb3iEUv74/VWxmg+bzuOytlt0qIPhQy3TkB1zI3a04DvTN"
+                "YGM+R5zB7w8/LrsGilIfTzD5cGzCkN4WuUHZ2Oso7WFl9s44DggMizqFQQKgTeyo9DA8J34/kvSH"
+                "03+l9Lw8eAfgUgn3e0r3oQ+cCmYcCza7FFaXnXFYMPP9Xm82P88wKrEByYnx84n1mu1VjeakZB7F"
+                "UEzzPiuw+DOdZk2U2YA/nbht7yn0/VMP2q0mrzmImrZRjC7kCGAEgrM+370t7Nn7Hz4FcZjtSRnX"
+                "Zd+adaDUNKYoQkpNX8ySeoGV+8+P4PQNdMsbdDlfYLoXKogslfd0Mt4XnkrrOHgpja3a674obse3"
+                "9l2OAF7yj9kW+1PrLjU7fIF6Nitsn17lGM99gkIBA+MPiBUPjOtue66t44OsvBqh6qGP5XSPEcAj"
+                "UCo1ilPbTVLUgEZf0XdNRvMMq502rM1wE/MbKJQaHYHgVMF7ttptsUlPejNU74QFbXwzZxeQwiBa"
+                "BrgJwpc8KuZIFUjvkPePQDfoNU5apyfYZzDXpJKsYEiyYcpZh4dZXq04fQXlP0HJH1yj7zlrTBBt"
+                "A0xyx+LXJoEFhrXQg+K6r4vbC52eqLINtEGVejxz1z2tXhZhGB8u+vo4253LaOtEZ4sMlFHJTDez"
+                "gVJpwZ0wmMUkP18pNmxN63506oMYDwF+9JBCOX5je4BkuXhCg1Zpt8PIOJ88nvNiyZRhvY9l3Nfv"
+                "p2MZTYO4BP1xfbH3UXt+KbS1WZdEBn8qTQh4MbBPVSHQ8CdrhFbSNP0F5uaOTQiovGowxwlWbLVi"
+                "rnZd1fKDpEmc5x1y3KNbSwEU0z+UW7y1BAM6w0nenxzWmdgrlN1oNH/UkrFB1QYGy0LtMhIhpfCo"
+                "07HD8oeCRDO6Wpx2WMZVA5aNgdFiFALM6ViV5DVxMHp2etTZ8miyw6Q1MjUAMKXU2zqvPA23mjUh"
+                "a6a9m13aUdDqw3rjnQDLAN70YLzpAdLRh6R6WnYGjlT1oPvM1n5DkHT96QwgklWxes+iMS656V4D"
+                "qj6kvpT2FrR959BlY8Hk2TSUQU1ZhwzYNHDar+nC7fJ+dtlns5fTmo9ZNhv4dJbOAHaR8UVxvENU"
+                "W4azVbZI6vL4WGmD3tNRnkshCiUDmF2v+GJ3XeRRJ00m7/qwv+CyTgE9mRQipZUAMnhfvOrwwXw3"
+                "mE7XSN3O9uvfp3MOkGdRKGY+UMvlgv8Mo+78j+2AOM1ne6GdSXwo2LopUyB1JIbFRzlMMdPd+th8"
+                "EEd5i57wSO58AyCK8eLglxxkiWF3+ucbN5UVF3ok12+5hx5LBgVfzBhHva2ItUWukFS8cfNGV+69"
+                "HkZuTkdyYEeklOzdApiHcPaVQ0msv6unTl9B7fTYY/KAgnSMpMQ0iBLpuLUcC9TpGCmNrjX7IX6P"
+                "TYJBAYnPmfFRgE2b1EVgesUpI6nsDTQarmOLtpkyqYD33Lho0Pl54shA7x0HKouzOk4r8m/QYANp"
+                "ta3dO84F+tlKLtDPpvR56llZkkyeThD4HYObuQ1McYyWKhggp/Fuxtg6yYqdVMbW2cgD2Ksp+BkK"
+                "C9RV+qJiYkpnQT5DQvXXdxlA9eGFaYcGJOb7bgi/7YaP0zPoZzPOtunzeAxUJDGIiqq7AzkpiWuk"
+                "lkbf7fmXldtgZ/n+pjHoM3AJmd3yWpauyp7j0Z3QBOiDsCnWqRBgsBPq2DOUjufuavxhtsMV0lSb"
+                "AKA+6o0JCgQGjcSPp2LglL4fz07XSP03yBTXt2yK3FiMnLMiLAX8ama3hI7/VBaDZlKezm7ZWGIY"
+                "QJlaMG16zA8TT96jLnJwurHKWBM5PJWbvetgYKxJKbfBRl10IYwNDOF8lwtsiST6OO19B6JQAT/S"
+                "hDpOMH+vgsecJbHO2GsIe56no4W+j5PAebpQXkHQEGUKXg2tIkecjQYdjervW9y+F0kN3OjZmLo9"
+                "HEC1oSA2YWS6vmysx4lTvBUptLFKn301IZKTOc9AH82GP5r4OEtN+jjzOa7pzrISYVLGBhDf5WCN"
+                "LlhW/BFmzk0ELAppGGr+cpZDlATZlX7PcOnYkqE4eL5dGcRJO+5gnTZC4PbpDMZnyIe/YrWx/qjU"
+                "XLgEjX4++7ll+mzsjjz/TI/usY+jWJTtf36Vy5PU8hyja2c+3AE87uPSwUtfwO3BxpbSGp51eEiy"
+                "5yiHlpSzGYcKymtxJgO0GaoscSdZ4OLC5P12F3bWrvr4cPhyfTmkkN9vckbkjqIcFnuLgBOj+mrO"
+                "JgMOsf6/gN4ElmovRmW2AKW7Y3lHWUQEKhtaaep3TvRBOmw3FDdC5bABfgL2VBcc7d3f36mgP51x"
+                "uDHf2AUZFXhVwV00oH5zxNSCthssQ2EEuD78hO4MjxDIlGqHIOFjkT0SC7h20g/o02ztzSQXwDMt"
+                "jUJwgnZoAdfuC1vgH7PS+jh/haGwscQAJmAVZrQZDvZs2N+iTdD7nq8cVzdxoP0oNHIWWWsgyDIo"
+                "ohyioCUevHsJeJz8UsjKczOkjW+motdcmDK+VkDyEcOKmYZ91FbpytPkJBVpAtAXA9pNhtmV4EpX"
+                "vF0rH1b8TH6kdHtpemiwqZdTVYeJdDFtnzfpWJCw2FnISwq9ArJ9c9BlT2VujOBMwu+V7eJyy/Gb"
+                "QcuJzQ8uz6cl+1x2JJTbtxVgtKod+9YqViJYo5e9Fkev8MlpNjAdHvjc7QZoVRA5BCXky0f5Spzm"
+                "OTXcd+sFyG0hI9lAqmpiOJdg4kR51WZ0LVTvlOqP5S4GyF2MZM5zYAG+a7IXfkoYoSz+yo/XeH2g"
+                "j1K0t8p0gOLTYOwXcEfZcEitKwY/t5G1Rhxl/yeSBxApMozBoTjYUlrA4sgksW1NlQW8vzuok9LX"
+                "SRybzx/OFEpXCNAyWBzjxfCMWAvrmzaXX9j4bjSTHXHOpDM0FFS543g79+5whX5hjeEPRgldhyMI"
+                "yGpRKvUXyF0HDmC2WWtQbST/lzxnfYp2FgY7a8pBB1SZiFUDb3ks0OSl4+MMZY2+5n5ywjHZUwJI"
+                "j4+R8bb9L/DUTcQWQUJBb4E8zvGOpvKYUsEMs1JUXZCKofgCyohFcZSNfjTzN3BcG8+nAQ1XOIU8"
+                "QsrCRc5IdDzOpB/O+mRDCS6gSVk0CKxfn8uxz9xOawnsuGjYpxavOpJEiYNsZ+nEG4agUOZKbzIX"
+                "Ixi+gj4Bs7OnsjY2L8z87Opn8ng2gEKpDDsbZCh3LDySrnjaYZWtjmJ/8fP9ydzZ/gDYRDGu1gSx"
+                "TJqY/Qo1CPbuJpW9gEL+7hcT7XaNKYsCxN9Yd9xJii0imWgtR+ihbeSMygPe7VIoUjZAFi6wzjFe"
+                "3ukoU2nHedyx/1zFjk8y7EDkGhMFWANJXTFHRnyxRRvuAuIk/WFa4QYi20DSfBnKn90rRwrWGqQs"
+                "GMSV7nriFhXu4hJt8qnMjrhw7S5TAvssGrRZ/CSFFXojGcfcP9+fSSRwdWZJDiJusFEyVPtCt0Hr"
+                "W6M+XqJfX+w6aMTL4LztsgrVsJYdG6n6qw1CA3GY7ZziYGJU0UAUZ0bJDijOinlGmrFwqpRk9xPR"
+                "j9LvJ0IYTyA4YFbkiVTsWCOcCnlGP/U5C7+3LAeRw7MuHKWCFW52OT9MMTxXH4T1md6guLOdYz4t"
+                "ddtJtDHQOTojv4SO6MWq51OaTnRFI0GQOMs7Dc9jpHYBioPSOZUWoLu2hZO34z7c0+j33A75+2YK"
+                "rUDkHeZzieItcpGqhrlQ4vSqJ/3p7nFHagAyfW0EtC+2uUCfVbFL33GmWq10UZRP56XuZCwBpUEx"
+                "ZtNTE1SYCzdF1sDIAzqJYShMHuXubNzlAZa60intICTA4bu8FsNdpFba7ZP16FZ3RoVykG3RKnWd"
+                "B0CWJT5PxdMi5cv2fLYD2pipS6JkOmZWVEGEgC2IwyUrPkqnZa3Zf8PXd90ajXqgRg0ydTdHoMIo"
+                "X/+JTmTf81qe17aiun2KIO2CsigJNQwAQjkeCzskuubP2Iit26v8Bsloi8wBFDFJAZwN7XYLRkos"
+                "sj1roQlbVc/uyqeOlaEK/u7+YQbEKPFPpeAkAShxNXtZ0mSJaoe2kpMvZwHdUImbERdiZWHhXbHv"
+                "6VV59bNswumjWcC3s9SbNL1VVKosjBZ+4UB/Iyp1p1YqQE9YlALrga+n4jGSFW/YaqGVZpjVs43R"
+                "ZOVb0Rjppsxokc0wpsmzxzM7/92sJ71+11/1xgw/WgFCwsWDOS7jqWRrpBcRZ9ke/3ZuxS0VRNDk"
+                "PL3zZ3PYSOcKGRxrIxL0e37aBzTZWHa0/GWOEygSDN9EJlWwR4Btilq5cZiX+3W//M0cSxtcbbYG"
+                "4roTK4YDfzRdaJBEk7/q2Qc5Nm4UWQ9wsBez4kX2lwt9hnoO9DizpM1VW3GPqSe48yni2F0hQdeX"
+                "zR5e9+LGPCeazALSgCrzalekkcHHaQsjlbyLS6Wfy/MQuMm1oyg+gOmAqiIKnOFpXA/sWKl0WdTi"
+                "mDP6+/eyAlRMY2jDtfhmLJ2uYgOyJX2OefzJrNd36NKCYYqjwFmLRXAiZrt2frTZ6tMizZ2xJkhS"
+                "c8pn3hCbY2GyEF/E/DV2qtnakyO4rREHqi8ZDum4qb6jXTuGc8giXqnQmoTW75nM/3siP607kCQ0"
+                "BqHXd/2SOlxcU007DYbqt4KAnrh9HDn8hAn2qwpGRbE4SYh90/f9U1h3QJdHfbzX5exj5fV9sNGp"
+                "a2d+kDjrq9oCi2u1sB/Krk/fOjsymYK6cWfQOw3hYnDQigc0pEm+Quh82W6/MGK/vgIKgGl/H0e/"
+                "96KrLfTYkIPtP/gDer7Rb/VAO4zHuPzp9GSyGFIAnyNwFkNCfYe/utBSrn6nBdoDdEywMR1REO7h"
+                "HhWHAYU7Hh71wWggzvPWBmiHwjP5iLZ6L8emAhGsYAy2J/Si2vvud/pGqvfO87+7quwOV0DMtleA"
+                "68+xkCuxxvDVhy6KOMhbBOwHmeIJCe1K8TPb7hLofYFUyJUQvqvs/fkT3ZnGIe2RF+rLqbuOFm/w"
+                "Ce2v2liPr5en90DXX/aBbPy+O2eyqpoYIMdAW6oNJspUUVyld/Yw5e+DJWCOp1Ch0kApo5h40mpg"
+                "OnuMOQJxmPoLl/r1+Ekw9khl1NlgtGlF8Ggzsdnq/VGmT9PunOZl89p8jATipBlTJdhhmC12lXUx"
+                "ex8tMHGa+0C4rcG7TaKrAJFUGGtLdLS0xHN3HCnt70udVR0NLu/DQSFbxiu0Std7LrbF8ym4Svr5"
+                "HDh9oHnDxXa7ekcYTeXyaxBbDy9/TWNhUGXbSi/10bn7ZSVcggGSMougAfz4TuTBzqCoeOae7vTX"
+                "sh13DMz6IEcEFCYmBDA0TTD1URcq4uhJv9/97IhzcpqtK4AkVIY6nAA5oStLC4y4iFcKu2JzudMG"
+                "PdZVIumrZ6e6dDAyxjJi1YhF2jlLf3SRoy5qmZ0mUnq0vBtzodjO0vC8uElli3fRR7eWG3YWoD36"
+                "gOfxKgMl0uGAbhOMvrdQ+iDteebEDmwPLNPLJ+UIP5jbYGypidWGFkXY8/TDsSEyc/6CRYZRngHf"
+                "9fhHbVgz05w/z31gwsYlNFli1OpIvMlM3wFISqJi+oTCmUe++3gWMeOSx6SGM40CiOpmZnFRDMTZ"
+                "YD9lSYzkEjrmYmQEH7iAZvuLCvItOrW/AJAEvL54X0BQnBAv73yh2f76vF0QnnTYJrYNA70u8KRw"
+                "SRlp7LBd+iHXhV+GTSil42oO9DK1LrgdKwokW6pr+ZujItTxfEInFncN4EZh1VH0ikMSm7L+FVf5"
+                "BUnHjujVEQOFWabVeQc5HPqz8yx4gNk7/XKrPiou3NByZC9IPcyIjZB4GC9+BmF2iuv4+DbXJ2mH"
+                "S3Sb2FfAqoLZ/CDTJIaL68hMny5+nH/N/d94zROY96VSfvN5Azl4mFOSsywGmQN9SpznfsOzNRee"
+                "fDQBZNwaBXttiHSEPRejWJhuLELY/lHz+S3vTop0B/OiocHcZ0tgGmQZ0JLpNTRQ5MR53twAPTXK"
+                "RGlVjBwO6V4X2cce+GVX2l7l2p6GS+y05B2xiCtjGkCvumIaQl0cpjT6y9mf471uXEAOXGqF0h6g"
+                "VYXh2fpnVTdrI+sY3K/P0co9mdFOgtpUpWngHuKSBYAL3W7lcsuPgpjFS7jJyWyByVQYzDk07V5a"
+                "1RA4TdfnOEv6xwHCfjbt2e3Pzr4CpKiV4sxJlrprtbJclO8fuQtxlHZK2D6lQFZEb6fa822FUbaG"
+                "mYVd2dxJN3+8cL8+PVKgdZXCjNdB9tdYh88nmahHry/5xAuuDzPulZlbKZ4TdEedK2RcmYFcFd01"
+                "TWsPXRl92frI8nH61kacJ+BpMinnifKWYmESCDz0CGe7Sqt/m+wManZO0w79QCucjMTCqGb0/XOr"
+                "A9qSDvskTRp5p4XyXIC5e4Udeh2Go6nSqNNtkPV/R1tYwMte/d4qY0AgZvUm9vu+z3y4s9dH6uVk"
+                "7T6L9URSuKGk3DZYjY/jVFrYGuwvLekRksvhkdxkxAkW6K7MAv0DNPlq73fsne547ZsjVog4T31u"
+                "7rGxx6hA8urBSeFATCqWbtWAoDj5mTAp++V0e97Vv+H0BWOkVvvNe2gBxY+OaZqfFT1xmn6O0TPZ"
+                "sLWbNJRs23U7jhf4nywzdsPmd9gIG6lBE08qQkcxcVaI366tYKNAawueM8s7cs/jBecsOn5eHXnp"
+                "THU0lxxhMoK0tpi6R9K3ed2+fa57KL9f5OLAQsl4BFD+ki2ouRUOPfT92+fvn3YagjIbEwOPL5cj"
+                "IiLbn86Vx9eFpU2476+ENtTDE88asKQmcZQBOPhjrTz7bkrRRYg8bbCK8k8s0k2BFDuSYjvXbYRh"
+                "BGa3a6V1MyF/U2VoyKZWbuJkDIvivDWsimu8liv0/Jw4r5+pdYY6jiQzi3zk+OzgZ296pY/0jiPo"
+                "MmJi1gSBnLXOqLmyI5LhAjKhGAmpYw1KHKY/LG7fcf0l2qEzC4xAntSmWHvUcen+CaMmDjOOTzZn"
+                "szgFtXswRvQK4FGrTXop2K7mY1FHHGk+D4/aSPA2FL3kHBkSGPs7xqB0CI+KV+/0t7M+7FbbkSZ4"
+                "Q15KShyHCD24H3rf/Vi7+acjW59mO1m9T6/1RHN3plICtzpGcZXeIdXsfRGxY4/o5zDPs5c8UYa3"
+                "2L2i0zEFpRicbLZXGvuSZzmLOproEnqAvjLaPQ7XULPMqfiycPjSGtiU30htuDxFsoIM051hyxi6"
+                "0rF8MzEb/3+sX+xELh+nZ18fySFQz7ghcMkJVumweneFJl99v+g0vTDtaWjHdcnmoDF+3WI4EyXS"
+                "FDj5K5ZnY2SH/l+iL+I0/fEt+tbaF4RaKRPh3RStfbHZ9wMwn5A7fMQREMd5LjVo1qVbAD1xDyrU"
+                "SncTmCQX0jilzfyZ2zf6xYOcSAyB9MiEEbmDbDBdQBEMD+NK0FrirCfr9YmYGDTm7pRIBnBkYnGU"
+                "iycy6KhUz/3e50GIjMzvnhzP3OJbafs0s8B5QSKNLtnvBaXucI5mIMiGbKo3OUdDBTatMmFWavx8"
+                "R9jBZi1HtTKTMhO4gz6IlhvLICx3H5qD2fP5rrvY57PKUR/gDD1REdRMb0o8cGidZl9oip1mvVZ9"
+                "GDq+IycGa1+NZvfKTMWuSusFgwur0trXar/Rnm8N3Q0EfvpYtSysQvNFhuHryHQB3Xu38GyhVP1R"
+                "+8DGfg3kBqm3dhOr6diH4Yu6PdjENa9xskqa6F/BLsgqw9SE5Al8pZeE5Xv7iQ1nR8Q1z42IJ25f"
+                "QWvfqDeTGrxi6oTD4qjRG/R6iw332BUkBUU1UGarDqp3x7q4zwdi5p2WXukns52C7U1NqmlIlc20"
+                "6JBbCJ/MNMGVZn7m/euj7P8Gv8MQwIOZtjcH1iBsGtDScZ7Vu+hhz7Pd6oMugYjj8t5CCsORMjQ8"
+                "Usw3k8BI56T1hU2eHGduRYKNfL5JJFjcc1gZ1mpGQCGxvN6NP/u9bHq8Zp/sfAcc93sQOuPBGD6J"
+                "DZqhNQyFLO8WnR7INbs1Qvrv/jQOWPuNwu9VRIzzhf9v0Z5bBrtVa37cgTHVdrS4ieVCYGfHDlUf"
+                "SpgZ01A63Qi1uIfxeCYabGj9vu+DGO9aBZar8QpOjxNON0Ve0Wh1dsuHR0gbs2KUMVCUSvM24PGv"
+                "i2wWw76WZrSBrdVH0aU70zgNhJHye0epgcUdtS9C64LWu7d26xa6+prrZOIBxB1UmQRo2VJsAZlZ"
+                "sCErfxHd0sRtrCy/fzU7MKKHMgqPikKnY0EzNDz2KMreQb0c5upOUJuIXKoUmQtVnHhIXDqGTpQB"
+                "iieOU34Fw3fdKwT42aLS78k2FQvjYkwlp1x3oc9TTw3dZ1/NeXEkwTiogUvVdbEQwleQvl8meiPU"
+                "7eR6bVa6i9S7RkBgrBwjx+m2crFgixT2Su/nlkETLwtQH/XCeFl8G02sFonjL4Rt0Hs8f5vvJct3"
+                "NEVi1ugFbX7xaLMufIAhdHnU8++bpx3c5m5ykw45smemCsOKoUfO2317fdw0sDErBtOOYsLQ99CT"
+                "GYtpB77Ji9Kuyt5uWFR3LL86W7CB1a9TyfLgVRe8Rg9NhbhNM2W3GL0/rT/aSFTsQDDDcGATtOiG"
+                "tcQaDTZBIuweI8qD6UE7WuIA5boVJoE20WYNpzDVAeyd1kXNnD1IOant0MuWfhNi0uGITayYPl5X"
+                "OQOF9VhFOYWIm9w7KEVeGQhKBTriDDjJLAG35/UlhR2/jezBp2jZW5rsQP4Vrh0HMQOOp8JR6wJH"
+                "TH8nnyYj7FilgU2tFGMmmWnIxo8FxJ54WCR0Zl2UeFSGsCPPBO14S8o+OT9KbJOWTyj1bOo2igvi"
+                "IPNp+skOuBAxo8aAHK8r6rwWGq/edIbZ8FqyRafv8HrjNP97YkpUgdDVmEzKMYD4LumAL7gMzfuU"
+                "6pxshR6lHR6uX5bBaWWKyxrbHaSaL2Klw+jbpx+WaE7MvWAtWT1vIp2xqrB4YlVhKSxnL2QfibBB"
+                "hpvqtwyojZRRc6DbvGKgc8CH037saoU+TnkYI7MTsAZwCGLUFBMcJpZySFc8xVRX+ixvaeG2Airr"
+                "5Zedw/LU3ndDpktfHGjwD6edRJrN3nX4pufNXLDFzlzHcmf65ayNvYjED3aU31/0uKs+6PO9pOCT"
+                "lBTsPrdGP5bx6EFubX4crn6YfjKr7q7KTQRvK5qy7t6QPIiQmXouBGX6chtzMH4b0U2zUUdfUCBr"
+                "Y8knIfU37qCNbHmwAJKxqV3IXcGqVyqO+oRZa/5u4wt9oO1vwnMdjOBKlbzHhKt42PFuWjscZ/Lh"
+                "S4Ms/Ry7fWsG52gIF1RyN2C9FsEsTcXazBwq3PVpajnyUM4YmlIKkgsTT6UCGeFgp8zOsa6aSe3s"
+                "skLlnFx4dpNHgnhppi/P+fytY9VBSeyc/KnV2e+k7mveNm6d6T0OvpfvApFxmwOF0WJNLq22hfpa"
+                "2NO0097Jyf2DiHDc1mJ7AyS1Y/Kjd/5F95PXz3REXAJl+TJMngCwcV3A8PGow3/m/WzVrr8TmgpP"
+                "dWY9RzxnuRe9JJhZqL1jI2VeeOPzxqxjZxQ3fUYryApiZHCJBsWCiZomudAUVvpCqjcOdC/iJieS"
+                "BKA2UkaR0NCVhOm5i9BpMRYcFdpOfkJnSmyURUtRIBvCF2KPb+B4gTbuK+Is+y88m5d1cICLoI0a"
+                "ISGnmi9a9ILlW2L0ZWTlOcnR9Ra9NWRaYaA8DjiQHbPM3n8Vjo7y/VTSoziTgwPi6dwokTizUWYL"
+                "0Ftij0BRxyWSOX2hm55cVH5Xd2hH9TtTbyZQcNVuN6bE+uNQow/zZFLQFAoHJNjB2P0iABMO51KG"
+                "ZMfulRL0e+7n6FuToh1sfBvHlwAXD94DySJPQBstLLQ4+FTOuBIYTHoPKyEdM3kUOnrlB29EL3st"
+                "Hx8gPatF8GDc+xXWRPDRrCPxeLqidFoOZw/K4TYmxA7EcIWyWIyV14bcSP93cfG/w2z8kzu4Psf9"
+                "rmfrqZyKCxvoyo1Rw3XfjRLQ4hgXFfQczvohd8DEgArC/rRVv3eMVvsiInWRTxe0CNvLw834xobX"
+                "wSyz9X4vLcRKYE4hroa0dXZO5P9GKBA0mVOYwgrkw6MPnW8usDe6BUsvC3+679kYCmsFQ2ETigUH"
+                "5kSOS/VeDR6mVdaxH24PyzOvmyWRk1c5HTaIucB5iTrS5WduSeXtFv4vuIAkGlIg1HvImGx45tbx"
+                "MDhT6ecyThr2fYJwBg4BSsyhoB3HvMeffzAG6nmh7/LTm5/ZowmECKPsWcwxgeEiYxF3vgjqNrr1"
+                "8TuLnx0/74zNAc4zmHwgAcoOXbDLsNgoXjRDc4gf/wHCawOhITYCkRaaV6BGCGwUcPiEqvw4BehX"
+                "vj/+iG4sLkDGhZhRRZLtpshrg9s0zddA/axPM05xEKYYHkNeNc7BUsGtnotPZ8Po4eidPkr5FV3H"
+                "1sgDJDSoM49nosdTMDBXMRAhm7Cri9CHW/UdtpED40Uhns9POOe3Gn6BNuqLq92NjVuKuJOSep1S"
+                "OOmIGspbothGAK+n+DRjGJ1nmuwSbKBAhN952Xceztm9DmabTEu0XSaJmy40Hfx7Hn9ThSCAlFsa"
+                "pYwBfovACSwW0H1uf0YixDHe6YYuzzbnhiCAcS5UNzQ2X98H7nhHGdBDae8ejhbHRH3ezX8dBycg"
+                "UUCDOk4g01TDuHaFb/m71FT+8WwHB3JxnQUnjRG5oz5IDbOiFIvc+6smvfON/hv5DDsA/ASvuzK5"
+                "yChZrS4GxiMNZur/Gyqv9YlmOXynzwO75yWnUemz4IW3hRGjLhbpyluE8lmL0PXXXUGOr2gj5pzR"
+                "gMJD8FyudeykLEoPklIfPcmNtdAQ731/y5mkVBj6ZxhoJvDD6T8VGP2W2yHY0dTHAmCklRm9O3gk"
+                "F3ZpwdnS8qqdlsLlTSbC5TCb7wfagea1e9yTtRu+fXT0gbPnUgd1gTjOOOw+nwHiUDgQ0Qs5YuXi"
+                "xD9bjOPel7nTx5nn7KmTwBCALfTBoMCXD0jvHTuduT11YeMvtCoh69PY4Y2N5btvBBJiZTATCdSa"
+                "w1Q9B7ajnWXvL6OLonYqSGAmMFSUkupU4CyAtRdcr7sE/mIWvl7vv/HF3LGpSQYauDvFmtiVGFpd"
+                "tOgWtPGvlhsTpL0VxqTcBOvKJpQGFiFfsbW/OxYbptMo4npzKfTfA7qZAnUzjGMAiA0VR7DYqBmm"
+                "G4zxQSTOUo+O4yZpAqAPklKo+h3Um4E3GG0x7eiNTWeIegcQ98DUHV1ClemDqoO970LlXmBOqvz0"
+                "7myhWZ9Fw+2AOzoQI3RnKHsJ5u0dS7O9F9wDRaVbyrq/B9oQE8+8akAAa05NOkC89MInXRouj96/"
+                "KfpzeTQYaGrgV5Tzx0hgwbzdcaSniGGjdPHKTuBqfX44vDFsR0wzSlHc0GpNcApYd7zxTd7FX9tR"
+                "Fdf3PgggzUSY7fkAiH590xeLNfOEKkNzWnlUjzmDJg0lyEzkJh2fuubrQTp29xY8NIpCW6VbeTSf"
+                "YWt5bsAaZJ1Z/qDrB485wgsODsmg66Imt1rJhyy+UsAF9GkpFgtfxNvDJt9P5/RdjNBfKfyBnktG"
+                "/X6WoC6S8QlYABGAMQiHNMSYj08DpZ3eADU7ZwD8PhpOMBpWpwxraAkk+ItpAu9xyR8KP/3J9JMX"
+                "+ffjbIJi4+0mL9fq4pOJk86rG3uPt3hOjL0zKVLEgyuUSaCjjFm8/MEbi/cPPZC7xEHm351tKJBs"
+                "cf7eisaXHTfkLfE8uIxpNXGQ9fiIfdL3IBKcMmijz25xw8Q/+sxZrd4s2RFHa2dl2DPyCWp9xO89"
+                "oBrYv1IMH+f7CWa3aa0/PjHaY2+Na+A7i5hyp9o2taMEtE3nz5XPXui9PKzS3BkbDRXKVwlco3hR"
+                "SPOKY2YF7ywan3YeXQ6JjSbveUXJx7Xfs0yrLXbmC/OKjR6ROEd9mha1I90yMOboyawsBIwy8ZRj"
+                "OGemYASlv5n9Vjzq95p9K1IAJS1RsEI0GV4It9ri2TQaVtj9PM95cqCJCK+UCCHBSg3O2vMzp58R"
+                "egrNhutxo3x/9FpXAbe6MPdQhXaBWMjhsBS7SaPf+cejgjaQmg0B4vq9xVpi4au3iuMahG4ue31U"
+                "0rGhLAT3kNYS90aaugi2qYox46XTtIne/gVBB9oCVaEC/+puhGKY4OV5N9pE2fvTr/jW/qKA/UUw"
+                "fulAkX+4UXeBD6e8UtmlWpZyEFA6TQsCAYolGlVygodTYZHUFW8vfqjtyZ6mHAbLTAac80lxGrXx"
+                "BRkiC+6RYXquvu8oNlBg1GKHnL5Tn68ifHthpkgNvOsYoGuDRz55OvNnXUqfp52280+4HYJkr9Tz"
+                "OT9QWbhTmy2Cu5XdVWY5jUf4XnCazucfnnavxTRdiI9gQJi/LFl2R5Z4HHO2oYtToItrTFhDKpLL"
+                "KOY7LyibNdmyc1isd272K7shuS58pd5w4K+qGNmhg28yzazrnX4k9yHZj13nFeiOrFKL3/l0c+R0"
+                "zUHZFeu3Uuni6O/mpKKCnZlqIgq+LkKrui9YUYV+q/tZBv4M1gGOU0tlnkkNMOXAV3iFglepryZs"
+                "P5lSHq8xN97xQDMjCqELtB0m8NIpbZGoRr/hcqf9mT2eOyFgCElcBthtkaIIRFza8UATZ6bqn8xL"
+                "4kj1kFhmGiPvKEWeYewBW5XgfCAftpP5bo1tfcR+Ydi+URYh8ZGMb+KiMgJ4Z8G2VLwP8lckGzCd"
+                "4qd2vpORUZ83PSEMPBfZgRxrC7PB4Kr+imL0Gx73nFXX1TLTqWaCSvOPnApXmrH7spvgqFR95YD2"
+                "EIeazz2dO0vfaihHnkoJAtJXw1t07zAjVd9Fe6fLo3rj/rkuSZg15Q2wopKSbCIlcS8LIRfe+baS"
+                "9HPZTvaTsztds4DVGnOcAcC5hkHu7+PMBU1G6aezn0UXXt1TGrdZA2gewf6qwOte4xtLLQ/7KHfq"
+                "dli2UxZfA7UR7NENZ5/LKxo9elM5MumY3uPW0LBDiaI9gAZBEo/fWjYszG6sMHukjTyq4dopNhUx"
+                "jsKZaQdogjB9yzxsEQoW7MJC7enbfIOxZx3URsa0QN7QvqJhAZdixl6jQcSjsX0uL+g6aBxg4YxT"
+                "F4KppqngbhLiCtur0T2Qxi8Mjq7vfkD78+FD7GeCrRAyIQsIvrJVpuadz+Z1RPbUaAXayeF3XrST"
+                "QNbRF/aLqrAJigz6Rb+FhrtoPtfrfGx3TlYIvAINjjR1AcEfEEDiKNvZcfv0OAWMj0q3ezjnxZdT"
+                "bYWYaJV+1/thoOakCQIamWrMWBPAsYvfUrlHTfZNt/Lc3Oj6/WOKEPjM+A2KCnGZ2fsCBzfMicQp"
+                "yjntsF6+etSYm7y1Xb5rruJs+ifwaX2SeiQyZGI4byC0SplxMIR0YKN0fERz3/vx/vLkX2t7fGu+"
+                "pRqGmecl71n4x5B0NhVeWfgz6WGR+UHVsFwWEapSi8k+b30qXvE6XvHqywv9hh8Vvc1HRgiKUBns"
+                "yYjz2xgJR4M3eL57H3rRa3kSrjfVDIMgSinMcSLuo+GC6N1awexzeTUaoJlWH38+t7L+TED7Q5Fy"
+                "54/niOWclusVczRdhe1/rJ0KC5lFqYEriNMfGJpxYGWMt1gYV+hNmvUjlfpstmEFWFY+kCZcG+W2"
+                "O60s8OJNWbJRenkYE7WDPQFXuTdqigmYEvDqKb4IAkql2x6XRxm5O0QJBXItGxSrbS/AwqsisvhO"
+                "WqUnwq7PWys27nGgyyxJhdKB+fqqYC9uuGAfdxpxnHYK3zytMB3dPDWYtQ+ARTU4cKsFtuTy8yfo"
+                "K9z9KPLRdoDYJZRJmQXfTcVDDs+KAz0LnXWeHievoNmFrkDRTtFdQX2JX3TBaSHxqkrP1/1gIJBe"
+                "FnF4ZSbrDqLOo8AXvZhhFce7Uqe/mfVJvN7m0gfEqEnKzS1Fxa6VXE2Ex5CUOMtbDISNNnJWtYNK"
+                "MyNuBq5UvKfIhjN7u7HzTO9HBEbTeFkAG04qjrvtmlUWMUD6CqGnwlGOalv1st/UOzNkHwlR3/2m"
+                "HWcAxSIhpLOAqIzD7INZgBoQYxozxqzgHpeGkwNw6uTntInD1IfVmNff8iG+++5UoV5zaSAvHr/m"
+                "PR1b/ITm3Q+dx8kM6ZkiBmZUUf4K0J3XgttJvJUUCfY2Dz8r15pIDkD/o0ltgACpUHBGlQ9KxLSj"
+                "LIUWEkb8E1wONNP0ESMCD9Ra3ZW5ii2mHe/nlx0eRR7nOc+l2CAZKJmIv7Eh/HamDe4tJGQxbk+h"
+                "H9F9EMKzqMIEBGJNxveX4IZXHLVUFSaqtZe5sO1ltFtjpAeGxbUgbi4lKUyUz4DzPF1xN/SuHtih"
+                "R/THd5R7EZQoWICyrxTQXS5CWIotWK/KPplZnoe377iBoiLQK3MdgT5T8V4osBz73RkFXX+mnJxv"
+                "TgAT4DBNGKwRkHIpHnykKKY6u3e29Ew9Onyf9OzAey7OpHomqOOxFNvHqmMaK1Aae6mnnYXJTBkT"
+                "QNxhWamHE6BeG3ZLO5wo9Ss0zfTDzPHJlzMBtMOYonN8Lr5OQbBd2n1hvHCrrJgr44jIYzIBQWEX"
+                "qpWSGCqQGGIbZcJ+SOyHM0PfQLcMQc/5exHn1YxZZ4CQuoD1UZWCH8ueNJQnDzdDkwEdeDqlMBGK"
+                "YD7nOELx/Q2Ip9wC2e5pE677UnPHNy2MlT8QOBcbABVDsvVdRhk7Ps7+9GbjujW1AQcGtWkzoCfG"
+                "73p0mGRV319vuniv+83Qg8QOICd2pRgTBRj6HQM7VHAr1JLm8tTDSyKZ1UfzgrMO0ddiEA9okAtD"
+                "v0DIq8grksYXVj1nTa2X1ZumDAq/AWCuR9yATcgPbYY+yl9ZE+2gcwNk+ZbGLN6AtBgr5UxhxtrP"
+                "gdK6rnoLj/3IsykogrYwPsAOJHIVo7F7yMKBTl/o9RYk7hHWRALDlbSg8mcrkBtiafEnVGz2zRSj"
+                "1201/2ZXaQ0QIDszdQ/Ac1a8V4/eF+dYgsYc1fo8ZmJjtOkwb4kZdiD8PV6qC0bt/VRn9DSutnuu"
+                "6cdoewp86FYro3pXEAEoi7mHthUsm+3Taz+DwL8aU6eVQfN8trdf9e4LJIJgGSx7hbfyC735huKw"
+                "3T3MWsEqqOO4JYd2yvqyocohzlP+AWAhWgVRsd2oNRdZYCYCO6ffpQRbFDU9u774fpq1AQ5xZwyV"
+                "CvCP2Jlq6hhNap1NRB5ekOcGHRtouCiGFhdM62Oxmyg/QuxmJnTtNAi/PU2G2xEWA11xYRiv6BK3"
+                "xVEuIj2FP8n4B+z8buCxHJ+hhVAG8HJxeKKLLoaZpdLXeZ6lb80KzIJQZu1eeIjWBX54UV+WTz2x"
+                "Ps76vFBmw4ueyFnpTp3n/FWPRXwvXp+/O0o1+mXfp2Nf/mhOKs0xi/xaaVKPJiD0eF+ES4tBnUwK"
+                "nUTZ9jdAOwLt2QId6GQ6RYUDOhnHQOcmUPD+fjD/6J6Wx9kfj0ndWJ8DCH4RAk/aOgKNy2Lha7Zo"
+                "y+nXvMtRDZdMnk1grWwM0zkR3Aw7hdwwCCVehUdqdn1YXrjxaBrogijc0Wdg8U0Qh8NYYhDNZ4q4"
+                "YsbKC7v9wrxjR9sB3nVjSJAB8hOlLPa9njiIpY2pJ3Ggfm+oOamSduTuDo6UQkghYs+iUY9asTpb"
+                "hxyeONIHRXE7MncHecilUFGKQHgkeKn2rsHw/Kgovb/o+SimdOcsG9K4F+YWqgkkcTiq++MsmpSb"
+                "1uic1F4PBzXoZHMOsliCgXgk4L4qjl2qn1TqWbpa0Olqvf3KZ3NLswlmHxQENkEmWJMbN7v+UJHp"
+                "r2Z/XLO5lXCD4hQrcwmVBJjNvKXt+EgcV6c5nGPPOoC3RkmRiAsZ9xQeHpjj3gRnNjR6mVGLHPYA"
+                "y8xgCbbpzOUOUgbMMWdTFxa2DxeBOE69V8g/mKroFY7nnBF8gOlx4OWlQupz/uzbkz1TO4uCnRA+"
+                "UBBG1ZuSroI12o4D1/xlw+1HHKc/b8q4vtuIBE/n8Ftse69CsU7h87uYmVx8fDOI84yjOJ+J7B3M"
+                "j9MZn2XTuUouMYDTS5MVqNjZ08yDFoKZ2R8gaEpjduuWc6VCa22hVBBYzmew9ISxUXqq07yOSkGE"
+                "3cKgUhCOfNgNp1dQJLyCPmmixEG2k4v1KZZPgeS9My+5A3BCUywrTolF3E2hX/L++D74euqNBIoZ"
+                "ybwHOVzFhA2R4KzFrKrk8LhKOalVmNw/DgTvn9yZbXGXL2Qf8P7JV7I7oiq32qHLb/rM2QJykguz"
+                "WEfpigtbeq34+mnJethGCPGjOoWNyn3Eln89zsb0lgmW6yvl+1A2TumbQn82xW4tMLd2GjN/S4Aj"
+                "pQJAFWwxMdfDRijHfCes9JH6k7DdnTZdDfHJldoP9d3MsEGWnK4wW2fbIIlj2GKf7Ic64vIxz+S2"
+                "tbLBftJ/2kn6BsqzmPfZtg1lojuD4awJyD2YIFcHMnWmPfQxcibOsz5tYYPPpn1fEAHiGfO1TKDV"
+                "DqxH8pL4axkmnT3L9tf9/cOE9v0oqbccZKKHJGYl4Dnc+8FUow+zP7+73LC4KLJX9ntQ7brI/lyA"
+                "yW1kMa4PU8s/MISLjmBnHOYdKBQKftHVG16ztWD9QqPs+Mu4swAyTlXmVS/zV73jFbDAnZC9sjT6"
+                "MPU3yvYNm4siBY0yHKSKaqTFOK6lLxQ07MBDn00V2mJuGkJqM6Z0hNzELXrNhfmqsPlMVf0we2K2"
+                "DWogtrIysZUgHdBssf51bFoNFfrJvNMEPZgDCpzUopTVEnjTO46hVsMDJC2dHSBpnpZ7+OVmyIRh"
+                "zdQA7ARZTJBwj65Jryq1HgeUT4YeYPZug8mxEG4DBHTFUA+rCwR0ozds+ihNe4seF0jaxWB7EgS5"
+                "KE5Lt4oxFBb0JE77bzybOxO5cJRVy/A3azXQYmJXgUPFtvhPJAL7/bR9+9CGbmayZ3OkjWWicSrA"
+                "9+AoMdUFJuV9UbLfTtunaW+ATKcvO0KZivR7RIrFbkhTFle7Kas7tH2IwuUF8OxFBwI5Gc7pbYSC"
+                "4m7dRu39QNVpdpYLO1uoN5mXSZHi95B80hvGKMB3vf0E47DTJPPHD/R6EW+A5PMnhWp3bWl4pe4d"
+                "bjT6T7AEO/+weJQVufGij6/816M0o+KpgTphkZo+7utZAW+8oMt+Aai9w/iogNTVGYHCCF7+rvbA"
+                "l3rA0Zz8HDj95azPzzn3ENCKDFldb46OFc7hVawtJsdCl0nHaXITQZKAUDHLe0SfwP4M9+qw7Oz8"
+                "CMT6IYHC5FIHMu33h5P5chqqN1dJ9ImDxD5WxeU5enm43sSfzUnBCYYezErdkQkLKz2kLZ7JEqxb"
+                "vbo8jOy6/lgaeL01GOc/gJkG3g1pj4W3hd8NuR5TzUyLIwfWK2EAuxXUmbEKpy74Fa/OmoGr28Md"
+                "+g4UFkze3ZlpXAVZI4KjHAqGHNqrKi2bcT9J95iVRSjNgRx3oJTqhRQ2YOqivs+bHnf48zy5nQtI"
+                "QHatc2JDEERvCnvKgFWmvstQ/lXPR4ldWy0lGB591H7QsAr86YbD2Bb+NX/1zsYPDIPNocJoqidG"
+                "DSWjTEgUNLK4z0fm8rRcF3py5PsKuSvF+iRssYC9RbZ7L3dbbILwRV5ezYPtIf1OjNB/9/0CKOCb"
+                "QpjCZJGCbVZRcGjlh6a5Psf4DVrCZcWmADflp85YaGXAghLz43QRCljYsN8actICOOkfgYy413Zv"
+                "jOmYkiB4lyY/FnS2GQ/9DdnRBhdFK0oGFCZq0WyXKVXH/GR2i0sp9KtuZ4H5czsL0GeXIYXcHhj5"
+                "wgjYYV9uhRZnh59yTs8MGNB/QQ04UI4DXk6GloVnIGhDf8RRWPE03Arc6SNwdRGxqAA3UTFgFzaS"
+                "8mqf7Lf1ceYxS/+kVEfmVGU+mHWXdObFHAd6d9owEIezVOXy/ROf6QI+zgZIE7jUdBxu9X7LjW3I"
+                "oz1vZtmbGAkaGDFgw46eTww2XKXTitPzt+hnHRiT0yyopWRs/ekAXooTCMLhfe4/I222es/99c9T"
+                "TisrFTESGD9LouHbYifZIL7jXd2/KxFah5By53V/cEBsyPX7Lp/1niCuYorHJyBxiizunRbApj7H"
+                "193KrESc4uL3Ru2DEz9Vw0Er4M8foEWv+Twubms+DBTuhZkPZ0f+abw4HxL6aQZBl04/l/5PqAtj"
+                "XimlMI6r2ip4z3E71FcU7cYugjLu1O+PEYvFArzulfOqgv4yME07IRRFfmq1Rt9F+XRGxnVTujbE"
+                "OSMOMwAswQo2pZfu+DB1yAyIw6yPajV3dpRggKQfBzNWZc/nRxp4foTDRkIL/VQ+agzaaS0NJQox"
+                "+bQIb2Y4H71gxvsPooe/z/tfL907eCSVgiQUFPXbFhEOfbEQCla4VctxgJRO3nGQXlkYfDZAEwsG"
+                "GbrCsUf7WWXSByqnDarTRgjAj8awa3GggBnnODtZdBHSlGy2Xa16cs02QT0HYJEz5lRFS6GFGx0P"
+                "PeSP/J04S7tTa+5o4iamtY5yF5klG8pdxOdZDMsS0io7eq9PS+KuUzYBR+pTMMODFBQz0hd4mYZj"
+                "RsYEgzjJOBw6MLOmzh/MoLhcqAcacfazWrMuvKl/SJ/r88yHS6QdDReSzSQDzR6XxMZX8/2fcYRl"
+                "pwmwtR7F48+ezOroPo970zjFFdJYZ84byhL0cbaHvQJb1REiwFYqbABshQQr47wXPNvsWugrqD9s"
+                "6N+ReFQw7ShZqUnxPGoAp/5CE4v4+yNCJ9+0chT1rBO5zHwKl5XhoCD468KY6otxh3Ra99rkJGlC"
+                "pqMjARd6v4npSWywwuaLeH9Vk73P2y193FZf+Z1bag0oDp3yoIMh0vjuTf0XcIthrxq0Pq7ZcfLR"
+                "RA0L40CZsVxtCJSfi2A7PJbzTkdiNP+LSvcEQ2JJ6kUHjRCWJbjCgBbV9zHT1OwWD/eUO5W7AxHS"
+                "R4KKqyNgpsTVUfmMRqc0Q9pM2fIXRLAbquJARowR0b2t3TRcIlWFNVJ7xUe3sz7QehZRPElMB4uM"
+                "ZE4zEtCzE2N6crGn7HSMXWuHJdozYTGiwHLjOHADjUDJ6dTDcWh6K/SouPXjXN2c+iqRCokZfgRC"
+                "SbUFq8cxEEWUbtd7eXJtuaGbkaF6/X61Ux9PQEkYpJNpS5RwjtRen4kGcZbydPLA9c2lg8GHMfC9"
+                "DCA5FLwW8gWoxz9Zeuuz3BfHPciBNUCM82TsQoMs+lWcYNhhicG6+apS2U9nf5agfT0YEMWFBYM7"
+                "qmBYrK0sVB4BK6Rq9B3Ub/qErhtcZkpt0FcWKuSqAQUSJhQLDKCPl/Jo934uReh/rV8+X0yp6JNJ"
+                "sbNBtZmLRfoCCmn0qLj/AipuoxcCQWFFKfqrAzkXzhcJPHevYfT1U48P5HIDC+mFUScgaqnjAdIn"
+                "unP26exRWV1Xb4eBz1NYPqjdK8OYQV9OjCJ/d584BtSDXlz2/niJdF2gIKC5VO93kxxwPJPBIIeQ"
+                "VwY7gm+l/MYbv+WoRh6s2u/RKBSX8D6S3qZpoFGm7/v/93/+f9v3nK2fJQkA"
+            ),
+            "sample/README.md": (
+                "H4sIAPVXK2sC/0WPQU4DMQxF93OKL7FpJTpQJA4ABdZIXbAOiTsTNWNHdqalux6iJ+xJyAwIdpa+"
+                "/Z7/DbZuyIlwPV+wPXHpqUSPp4644JVDlliHd40+cgfHARvhA6lFYTwT+35wujcsPoj26YQXlYz7"
+                "9bJpHh5XKkfQl/MFNn4aFcgOVYDdmBLsTxZccTVt//13gwRKicKc3YKlQMklFHVsFVjt1uJt4oTJ"
+                "eIhuJh9/vvglzlqvMU/7WBgRAlnsGEH8EqKw2irRambkUX1fzyDsCSlaodA233vKmBMhAQAA"
+            ),
+            "sample/agent-endpoint-pricing-conversion-weekly-drop-01-sample.csv": (
+                "H4sIAPVXK2sC/41V246cOhB8j5Q/8SLfum3/x5HO48gBZ5eEgRFmNpm/T7vNsMxlozyBLChXV1V3"
+                "9534ldJPMcd+EG1c0us0X8TSp1mc5r5Nh3PuxHHq0pC6QxuHIYt2Gt/TnPtpPMz0g8hpWYZ0TONy"
+                "yOe2TTnX82Pq+jgeBnof28vhmMWcTikuh1O8pPmQ3+KcNug5vafxXK/Ll3F5S0vffv2ihJYaX/4H"
+                "TeTmLo4TgeQU5/aNeBxPU+7pJtlYYY2ipwTl6RG8dsKgplftDArfOAde/Def09cvznyA5mmIYxTj"
+                "94XKTcf+fKRflFAOy68QCkJwNgjAcmLRaGEba51dwZSFR4pdmvv3uPTvKYu8xLGj80JOesEsDRpk"
+                "YOJkPPCJNuULfyWplfvA/T2fBhFfSeGXH9O3fFM5EFlXftXAZL0yAqFgAnNrlKcbVlAf/qLnnilq"
+                "wtXMzFpgXGuEAVvkCdoTLlpSp+Ia3Pl0mobL6zSKviO+/XLZCUuAtpSppK7CArkUCnstSVjVSHeF"
+                "tGbn0reYk2jfYj++dHGJN0wLSyMLHFhXVSXCxvM9BEtMZRGiwoKEO9iN5h6UPiqIVG9gRKpUBc8n"
+                "nAPjya4V0blHTX9Ro6TltnKukyo3rCbxYnmxHOjGGo8rIOl6R3Hn/E1IgZXzmjl6GUiHwlF5pHYo"
+                "VN018fqJP136fROkYrkPLKmpSbJWABREC7Y8nNZbD4XHJnoaJCV8EQyc99VxsyqpnC70rYerNx7h"
+                "AbNL3/uXuc8/7zLPTSON4WhisceWaOoApEtjXAgraDDun6KpBHKza6UYE5BaVdb54YQyTQjqWryS"
+                "Mjxh+rznqY+4Gy2XGxxNDsVqWk/hb7TZsqmk/8SmHU2Ck8gmS7YdPZnESdKWJNCN87DNJgXmL8Xf"
+                "2ITEisv1ytUxQrB8keT+R3VVVJXg3gb089p5BCsfKqYhgppvkSwBpcJsqOF+4H2G6kiDULrI6JUr"
+                "xQBUuUlaixR9cGHzymB41GA3S/YR0LZKGxRbVVJVLnCUYgLVCrehb58spk8miXKB7V/9Lw4iZxWD"
+                "pQBgaYkVFtRjV62j5H44+xpWrHOUGpaWFYOqOkc/hAUPD8Ledr4rHyAvqLpDkNpHA0uMsjyc22a9"
+                "QnD/Ppk1ylprHaRI6a97ylGr0lo2Vm1ppaNHp57OPlOgwfLC987UvjKUAVvXADUsLWlNH1ToP1BZ"
+                "87nlCAAA"
+            ),
+            "sample/agent-endpoint-pricing-conversion-weekly-drop-01-sample.json": (
+                "H4sIAPVXK2sC/82Z3W7jNhCF7/MURq43Bocc/vVFelEUBlfiJurKkiHJ2TWKvntlW0IbhByPJaPo"
+                "XUz5R/pyZs7h8LenzZ9Pm81zVT7/soEv5z9/xPh9fPEshTQvv2r5fFntQlWfV4vQlaFpr4tFGOJr"
+                "253OF7rYx9AVb9crQxW7y9vb/aHtqyFelw9dVcTdsT//mtjiZW3flrGO5a4Idd2P66iu91G0zXvs"
+                "+qptdt34O5dPCA3ucrGPw1DHfWyGXX8sitj3/7zJO2mv3xzLKjS7erzQFKfd/vztysjr88RDDMPu"
+                "EE6x2/Vvobt+VlplPtxVF99jc5zv2W2t1dMdnJrhLQ5VMS4P3TE+bf768m+YVjFo9m0dmvAZZvNt"
+                "+Mjx0MV9ddynKEKSIliTpSi1l7cpWvRZitoYiiIaJQmKuEW0yKIIqNeIsoxd9R6G6j32H3n2Q2jK"
+                "8VMpoEK4JFJCl8pMsqGJTtJJ6tJpiugoW0UQHW/a8WQpwTKA/uwO9Wea4XV8rpc/2q/9HUWuM/K0"
+                "+SKXmiFPByoL02gSpp5VlYYpt+Cm/8ZNms4/vmeS2jQyA3RaT6oTp+elgWIeqNJIAQUvHQnU4Nxx"
+                "bgBVhmNCh7Y+vbbNZ6BVOT5bNZzYzTNDc0KRgglCcpqnJizIW9KCBNk8YSssjyUqjgV9DX38DLJ4"
+                "C1XzUoYh3KFNyNBUQmZxarSczjkXbLJzKlKbI09Sm2LuBrd4aqEX80wLk6SZZinzKMci9QyUUyWm"
+                "UIJ3pAnNtp8zIeUml7qJ0to1ffPHCCMOa4vcW6rIFaNj5humlKQDGSFpUaJyhkXSoF8sypyf3x82"
+                "dR6ldJKhSifyYVMJUpXgDJJhc5St5UV2ucp8yvjzjlyUM/IpUSSDEShOMELM53ZNokSNjixwKyVz"
+                "9+PXbH8W5KK0MF1+E6StcxwfV0u7Jdh5G5qBiU7zjMcZvQJmGb9VL13Vf18d2l0+YgqlGBHTUN6D"
+                "ZMSUXgOZipT1nkXTK/ufRsy0MmcUyZYJwICpTb5jgrgx5KCUCWrrPfDqHITwq7S5ZH+e2QHpvDxx"
+                "KkW61i0S6qQbp6OAqq1UzIwJwj3WgyhhZjiKfNOE2afpMneEA9HBSCIiGYys08zJEWj1+DqnPcik"
+                "gaIg0hFYzqyD4ElO4kCQo44xhgCva8KcaJcEzUeWuZGEOj0HpkIittONU9zIR2OoUEycfvkcbhlO"
+                "myl3n591KMlSp8pvzjWQ43aBaMjsrq1nGpEyfk255wYedxu7RKp9emD4EBWSyNGRFUDTlGCYY3dc"
+                "dRj0sHEHWE+YOsvVIa9OMHTmNB5JWzfz9uAmTw1r9kOpeceiKbGjQqfhzDVVXpxSe5om3Jprcpun"
+                "dnpF87xnl55pmpLISEJwji+M9wRIRZ8FCfosyFrmtB2Mtv+PEbE0AvPSNJzBpiHi+3yilOub4+6S"
+                "PPVVCMzUaeUqG1owklM5phqJg3RnFWdHpAhnJ3unRkvuMXFs39P9JZg+/f43FVTMm5kgAAA="
+            ),
+        },
+    },
+}
+
+
+def dataset_latest_week():
+    return max(DATASET_DROPS) if DATASET_DROPS else None
+
+
+def _dataset_blob(drop, name):
+    return gzip.decompress(
+        base64.b64decode(drop["files"][name]))
+
+
+def dataset_requirements(kind, week=None):
+    return {
+        "scheme": "exact", "network": "eip155:8453",
+        "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "amount": (DATASET_PASS_PRICE_ATOMIC if kind == "pass"
+                   else DATASET_DROP_PRICE_ATOMIC),
+        "payTo": TOPUP_PAY_TO, "maxTimeoutSeconds": 300,
+        "extra": {"name": "USD Coin", "version": "2"},
+    }
+
+
+def _ed_encode_point(ext):
+    x = ext[0] * pow(ext[2], _ED_Q - 2, _ED_Q) % _ED_Q
+    y = ext[1] * pow(ext[2], _ED_Q - 2, _ED_Q) % _ED_Q
+    bits = y | ((x & 1) << 255)
+    return bits.to_bytes(32, "little")
+
+
+_DATASET_KEY = None
+
+
+def _dataset_signing_key():
+    """(public_key_bytes, clamped_scalar, hash_prefix) or None
+    when REGISTRY_SECRET is unset (receipts then unsigned --
+    never the case on the live machine)."""
+    global _DATASET_KEY
+    if _DATASET_KEY is not None:
+        return _DATASET_KEY
+    if not SECRET:
+        return None
+    seed = hashlib.sha256(
+        b"manteclaw-dataset-receipt-ed25519-v1\x00"
+        + SECRET.encode()).digest()
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= (1 << 254)
+    pub = _ed_encode_point(_ed_mul(_ed_ext(_ED_B), a))
+    _DATASET_KEY = (pub, a, h[32:])
+    return _DATASET_KEY
+
+
+def dataset_receipt_public_key_b64():
+    key = _dataset_signing_key()
+    return (base64.b64encode(key[0]).decode()
+            if key else None)
+
+
+def _ed25519_sign(message):
+    key = _dataset_signing_key()
+    if not key:
+        return None
+    pub, a, prefix = key
+    r = int.from_bytes(
+        hashlib.sha512(prefix + message).digest(),
+        "little") % _ED_L
+    r_enc = _ed_encode_point(_ed_mul(_ed_ext(_ED_B), r))
+    k = int.from_bytes(
+        hashlib.sha512(r_enc + pub + message).digest(),
+        "little") % _ED_L
+    s = (r + k * a) % _ED_L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def dataset_sign_receipt(receipt):
+    sig = _ed25519_sign(canonical_receipt(receipt))
+    receipt["signature"] = (
+        base64.b64encode(sig).decode() if sig else None)
+    return receipt
+
+
+def dataset_entitlement(records, payer, week,
+                        downloads_used=0, now=None):
+    """Gate check over the payer's registry settlement
+    records (port of the tested prototype in
+    datasets/weekly-subscription/entitlement_gate.py,
+    extended to multiple records)."""
+    now = now or datetime.now(timezone.utc)
+    payer = (payer or "").lower()
+    if downloads_used >= DATASET_MAX_DOWNLOADS:
+        return {"ok": False, "reason": "download_limit",
+                "action": "403; contact seller for reissue"}
+    saw_expired_pass = False
+    for record in records or []:
+        if (record.get("payer") or "").lower() != payer:
+            continue
+        resource = record.get("resource", "")
+        if resource == f"/datasets/weekly/drop/{week}":
+            return {"ok": True, "via": "pay_per_drop",
+                    "call_id": record.get("call_id")}
+        if resource == "/datasets/weekly/pass-4w":
+            ts = _epoch_of(record.get("ts"))
+            if ts is None:
+                continue
+            expires = ts + DATASET_PASS_DAYS * 86400
+            if now.timestamp() <= expires:
+                return {
+                    "ok": True, "via": "pass_4w",
+                    "call_id": record.get("call_id"),
+                    "expires": datetime.fromtimestamp(
+                        expires, tz=timezone.utc).strftime(
+                            "%Y-%m-%dT%H:%M:%SZ")}
+            saw_expired_pass = True
+    if saw_expired_pass:
+        return {"ok": False, "reason": "pass_expired",
+                "action": "return 402 with renewal offer"}
+    return {"ok": False, "reason": "no_entitlement",
+            "action": "return 402 with drop + pass offers"}
+
+
+def dataset_zip_bytes(week, watermark_lines):
+    drop = DATASET_DROPS[week]
+    readme = _dataset_blob(drop, "README.md").decode()
+    readme += "\n---\n" + "\n".join(watermark_lines) + "\n"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in (drop["csv_name"], drop["json_name"]):
+            info = zipfile.ZipInfo(
+                name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(info, _dataset_blob(drop, name))
+        info = zipfile.ZipInfo(
+            "README.md", date_time=(1980, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        z.writestr(info, readme.encode())
+    return buf.getvalue()
+
+
+def dataset_sample_zip_bytes(week):
+    drop = DATASET_DROPS[week]
+    readme = _dataset_blob(
+        drop, "sample/README.md").decode()
+    readme += (
+        "\n---\nFREE SAMPLE (25 rows, watermarked): full drop "
+        f"is {drop['rows']} rows. Buy one drop for $4.00 USDC "
+        "or a 4-week pass for $12.00 USDC (no auto-renewal) "
+        f"via x402 on Base: {DATASET_BASE_URL}"
+        f"/datasets/weekly/{week} (catalog: "
+        f"{DATASET_BASE_URL}/datasets/weekly). Synthetic "
+        "data, disclosed in the README. License: use in your "
+        "own analysis/products; do not resell the raw "
+        "dataset.\n")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in (drop["sample_csv_name"],
+                     drop["sample_json_name"]):
+            info = zipfile.ZipInfo(
+                name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(
+                info, _dataset_blob(drop, "sample/" + name))
+        info = zipfile.ZipInfo(
+            "README.md", date_time=(1980, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        z.writestr(info, readme.encode())
+    return buf.getvalue()
+
+
+def dataset_catalog():
+    drops = []
+    for week in sorted(DATASET_DROPS, reverse=True):
+        d = DATASET_DROPS[week]
+        drops.append({
+            "week": week, "title": d["title"],
+            "rows": d["rows"], "synthetic": True,
+            "seed": d["seed"], "schema": d["schema"],
+            "price_usdc": "4.00",
+            "buy_url": f"{DATASET_BASE_URL}"
+                       f"/datasets/weekly/{week}",
+            "sample_url": f"{DATASET_BASE_URL}"
+                          f"/datasets/weekly/{week}/sample",
+            "sample_csv_url": f"{DATASET_BASE_URL}"
+                              f"/datasets/weekly/{week}"
+                              "/sample.csv",
+            "sample_rows": 25,
+        })
+    return {
+        "service": "Manteclaw weekly dataset drop",
+        "series": "Synthetic agent endpoint pricing and "
+                  "conversion benchmarks (same schema each "
+                  "week, fresh documented seed; SYNTHETIC "
+                  "modeled data, not real endpoints, calls "
+                  "or revenue)",
+        "cadence": "Mondays ~09:00 ET, ISO-week slug",
+        "offers": {
+            "pay_per_drop": {
+                "price_usdc": "4.00",
+                "how": "GET /datasets/weekly/<week> unpaid "
+                       "-> 402; retry with PAYMENT-SIGNATURE "
+                       "(x402 exact, Base USDC) -> signed "
+                       "receipt + single-use 15-minute "
+                       "download URL"},
+            "pass_4w": {
+                "price_usdc": "12.00",
+                "how": "GET /datasets/weekly/pass-4w unpaid "
+                       "-> 402; retry with PAYMENT-SIGNATURE "
+                       "-> entitlement for every drop "
+                       "released within 28 days of "
+                       "settlement",
+                "auto_renewal": False,
+                "note": "No auto-renewal: x402 has no pull "
+                        "payments. Buy a new pass when it "
+                        "expires."},
+        },
+        "entitlement": "Signed receipt + settlement record "
+                       "in this registry, payer-bound. "
+                       "Re-download: POST "
+                       "/datasets/weekly/<week>/challenge "
+                       "{payer} -> personal_sign the message "
+                       "-> POST /datasets/weekly/<week>/"
+                       "download {payer, nonce, signature} "
+                       "-> single-use 15-minute download "
+                       "URL. Max 5 completed downloads per "
+                       "payer per drop.",
+        "receipt_public_key_ed25519_b64":
+            dataset_receipt_public_key_b64(),
+        "license": "Use in your own analysis/products; do "
+                   "not resell the raw dataset.",
+        "drops": drops,
+        "latest_week": dataset_latest_week(),
+        "contact": "manteclaw@proton.me",
+    }
+
+
+# --- OpenAPI 3.1 spec (Dec 22, 2026): machine-readable contract
+# for agents/client generators. Tenant + public surface only;
+# internal rail routes (shared-secret) are deliberately omitted.
+RATE_LIMITS = {
+    "tenant_read": {"limit": 120, "window_seconds": 60,
+                    "scope": "per namespace"},
+    "tenant_write": {"limit": 60, "window_seconds": 60,
+                     "scope": "per namespace"},
+    "tenant_topup": {"limit": 60, "window_seconds": 60,
+                     "scope": "per namespace (separate bucket)"},
+    "public": {"limit": 120, "window_seconds": 60,
+               "scope": "per IP"},
+    "siwe": {"limit": 60, "window_seconds": 3600,
+             "scope": "per IP"},
+    "signup": {"limit": 3, "window_seconds": 86400,
+               "scope": "per IP"},
+}
+
+
+def openapi_spec():
+    err = {"$ref": "#/components/schemas/Error"}
+    def resp(desc, schema=None, headers=None):
+        r = {"description": desc}
+        if schema:
+            r["content"] = {"application/json": {"schema": schema}}
+        if headers:
+            r["headers"] = headers
+        return r
+    def obj(props, required=None):
+        o = {"type": "object", "properties": props}
+        if required:
+            o["required"] = required
+        return o
+    S = lambda t, **kw: {"type": t, **kw}
+    rl_headers = {
+        "X-RateLimit-Limit": {"schema": S("integer")},
+        "X-RateLimit-Remaining": {"schema": S("integer")},
+        "X-RateLimit-Reset": {"schema": S("integer"),
+            "description": "Epoch seconds when the oldest "
+                           "in-window hit expires."}}
+    r429 = resp("Rate limited; back off Retry-After seconds "
+                "and retry (writes are idempotent).", err,
+                {**rl_headers,
+                 "Retry-After": {"schema": S("integer")}})
+    r401 = resp("Missing/invalid tenant key (or session).", err)
+    ns_param = {"name": "namespace", "in": "path",
+                "required": True,
+                "schema": S("string", pattern=
+                            "^[a-z0-9][a-z0-9-]{2,31}$")}
+    def q(name, required=True, desc=None):
+        d = {"name": name, "in": "query", "required": required,
+             "schema": S("string")}
+        if desc:
+            d["description"] = desc
+        return d
+    def body(schema, required=True):
+        return {"required": required, "content":
+                {"application/json": {"schema": schema}}}
+    tenant_sec = [{"TenantKey": []}, {"BearerKey": []}]
+    session_sec = tenant_sec + [{"TenantSession": []}]
+    allowance = {"$ref": "#/components/schemas/Allowance"}
+    record_in = {"$ref": "#/components/schemas/RecordInput"}
+    paths = {
+        "/health": {"get": {
+            "summary": "Liveness", "responses":
+            {"200": resp("OK", obj({"ok": S("boolean"),
+                                    "service": S("string")}))}}},
+        "/status": {"get": {
+            "summary": "Service status, counts, pricing, links",
+            "responses": {"200": resp("Status"),
+                          "429": r429}}},
+        "/openapi.json": {"get": {
+            "summary": "This OpenAPI 3.1 spec",
+            "responses": {"200": resp("OpenAPI document")}}},
+        "/uptime": {"get": {
+            "summary": "Public uptime page (HTML): five rails + "
+                       "registry, live probes cached 60s",
+            "responses": {"200": resp("HTML status page"),
+                          "429": r429}}},
+        "/uptime.json": {"get": {
+            "summary": "Uptime snapshot JSON (same probes as "
+                       "/uptime)",
+            "responses": {"200": resp("Per-service status, "
+                                      "latency, checked_at"),
+                          "429": r429}}},
+        "/mcp": {"post": {
+            "summary": "Free MCP server (streamable HTTP, "
+                       "stateless JSON-RPC 2.0, no auth): "
+                       "initialize, tools/list, tools/call. "
+                       "Read-only public registry tools only; "
+                       "no tenant keys accepted.",
+            "responses": {"200": resp("JSON-RPC response"),
+                          "202": resp("Notification accepted"),
+                          "429": r429}}},
+        "/.well-known/mcp.json": {"get": {
+            "summary": "MCP server card (discovery)",
+            "responses": {"200": resp("Server card")}}},
+        "/llms.txt": {"get": {
+            "summary": "LLM discovery file (text/plain, no auth): "
+                       "docs, OpenAPI, signup, MCP, status",
+            "responses": {"200": resp("text/plain llms.txt")}}},
+        "/robots.txt": {"get": {
+            "summary": "robots.txt (text/plain, no auth)",
+            "responses": {"200": resp("text/plain robots.txt")}}},
+        "/.well-known/ai-catalog.json": {"get": {
+            "summary": "AI catalog / ARD discovery document "
+                       "(no auth); same document at "
+                       "/.well-known/ard.json",
+            "responses": {"200": resp("AI catalog")}}},
+        "/.well-known/ard.json": {"get": {
+            "summary": "ARD discovery document (no auth); same "
+                       "document at /.well-known/ai-catalog.json",
+            "responses": {"200": resp("AI catalog")}}},
+        "/public/counts": {"get": {
+            "summary": "Aggregate counts (no tenant data)",
+            "responses": {"200": resp("Counts"), "429": r429}}},
+        "/public/status": {"get": {
+            "summary": "Minimal settlement status by call_id",
+            "parameters": [q("call_id")],
+            "responses": {"200": resp("found/settled flags"),
+                          "400": resp("call_id_required", err),
+                          "429": r429}}},
+        "/badge/{namespace}.svg": {"get": {
+            "summary": "Dynamic seller badge SVG (live record "
+                       "count for the namespace; 'not found' "
+                       "badge for unknown namespaces). Static "
+                       "fallback: GET /badge.svg",
+            "parameters": [ns_param],
+            "responses": {"200": resp(
+                "image/svg+xml badge, Cache-Control "
+                "public, max-age=300")}}},
+        "/verify/{namespace}": {"get": {
+            "summary": "Public namespace verify page (HTML): "
+                       "live records/keys + paste-a-receipt "
+                       "verdict + badge embed snippet",
+            "parameters": [ns_param],
+            "responses": {"200": resp("text/html verify page"),
+                          "429": r429}}},
+        "/payers": {"get": {
+            "summary": "Public x402 payer leaderboard (HTML; "
+                       "prober excluded + labelled, addresses "
+                       "truncated, identified buyers honest)",
+            "responses": {"200": resp("text/html leaderboard"),
+                          "429": r429}}},
+        "/public/payers.json": {"get": {
+            "summary": "Payer leaderboard snapshot as JSON",
+            "responses": {"200": resp("Snapshot or null"),
+                          "429": r429}}},
+        "/public/tenants/{namespace}/keys": {"get": {
+            "summary": "Tenant's registered Ed25519 receipt keys",
+            "parameters": [ns_param],
+            "responses": {"200": resp("Keys"),
+                          "404": resp("namespace_not_found", err),
+                          "429": r429}}},
+        "/public/tenants/{namespace}/free-claim": {"get": {
+            "summary": "Free-claim binding record (public): "
+                       "namespace + root (SHA-256 binding hash "
+                       "over namespace, bound wallet, granted "
+                       "records, claim epoch) + records + "
+                       "claimed_epoch + source ('bind' or "
+                       "'legacy' backfill). Wallet itself is "
+                       "not published; full record incl. wallet "
+                       "is in the tenant-authed allowance.",
+            "parameters": [ns_param],
+            "responses": { "200": resp("Binding record"),
+                          "404": resp("namespace_not_found", err),
+                          "429": r429}}},
+        "/public/tenants/{namespace}/verify": {"post": {
+            "summary": "Verify a tenant-signed receipt (public)",
+            "parameters": [ns_param],
+            "requestBody": body(obj(
+                {"receipt": {"description":
+                    "Base64 receipt header value or receipt "
+                    "JSON object"}}, ["receipt"])),
+            "responses": {"200": resp(
+                "Verdict: valid, key_id, stored_in_registry"),
+                "400": resp("receipt_required", err),
+                "404": resp("namespace_not_found", err),
+                "413": resp("payload_too_large", err),
+                "429": r429}}},
+        "/v1/namespaces/{namespace}/availability": {"get": {
+            "summary": "Namespace availability check",
+            "parameters": [ns_param],
+            "responses": {"200": resp(obj(
+                {"namespace": S("string"),
+                 "available": S("boolean"),
+                 "reason": {"type": ["string", "null"]},
+                 "suggestions": {"type": "array",
+                     "items": S("string"),
+                     "description": "Available similar names "
+                         "when taken/reserved, else []"}})),
+                "429": r429}}},
+        "/v1/signup": {"post": {
+            "summary": "API-first tenant creation: namespace + "
+                       "API key (shown once, hash stored). "
+                       "Starts at 0 free; bind a wallet via "
+                       "SIWE to unlock 100 free (one claim "
+                       "per wallet).",
+            "requestBody": body(obj(
+                {"namespace": S("string")}, ["namespace"])),
+            "responses": {
+                "201": resp("Created; api_key + next_steps",
+                            obj({"namespace": S("string"),
+                                 "api_key": S("string"),
+                                 "next_steps": S("array"),
+                                 "openapi": S("string")})),
+                "400": resp("invalid_or_reserved_namespace", err),
+                "409": resp("namespace_taken + suggestions[] "
+                            "of available similar names", err),
+                "413": resp("payload_too_large", err),
+                "429": r429}}},
+        "/v1/siwe/nonce": {"post": {
+            "summary": "SIWE challenge: returns EIP-4361 "
+                       "message to personal_sign (single-use "
+                       "nonce, 10-min expiry)",
+            "requestBody": body(obj(
+                {"namespace": S("string"),
+                 "address": S("string", pattern=
+                              "^0x[0-9a-fA-F]{40}$"),
+                 "purpose": S("string", enum=
+                              ["bind", "signin", "rotate"])},
+                ["namespace", "address", "purpose"])),
+            "responses": {
+                "200": resp("message, nonce, expires_at, "
+                            "verify_endpoint"),
+                "400": resp("invalid_address/purpose", err),
+                "404": resp("namespace_not_found", err),
+                "429": r429}}},
+        "/v1/siwe/verify": {"post": {
+            "summary": "SIWE verify. purpose=bind (tenant key "
+                       "required) binds wallet + unlocks free "
+                       "100 if unclaimed; signin returns 1h "
+                       "session_token; rotate returns new "
+                       "api_key (old invalidated).",
+            "security": tenant_sec,
+            "requestBody": body(obj(
+                {"namespace": S("string"),
+                 "address": S("string"),
+                 "message": S("string"),
+                 "signature": S("string")},
+                ["namespace", "address", "message",
+                 "signature"])),
+            "responses": {
+                "200": resp("bound / signed_in / rotated + "
+                            "allowance"),
+                "400": resp("invalid_message", err),
+                "401": resp("nonce/signature/key failure", err),
+                "403": resp("wallet_not_bound", err),
+                "409": resp("wallet_already_bound", err),
+                "429": r429}}},
+    }
+    tenant_paths = {
+        "/records": {
+            "get": {"summary": "Read record by fingerprint, "
+                               "call_id or settlement_hash; "
+                               "payer= requires payer match",
+                    "parameters": [ns_param, q("key"),
+                                   q("payer", False)],
+                    "responses": {
+                        "200": resp("record", obj(
+                            {"record": {"$ref":
+                             "#/components/schemas/Record"}})),
+                        "401": r401,
+                        "403": resp("payer_mismatch", err),
+                        "404": resp("not_found", err),
+                        "429": r429}},
+            "post": {"summary": "Write settlement record. "
+                                "Fingerprint dedupe: re-write "
+                                "is stored:false, no allowance "
+                                "consumed. Optional "
+                                "Idempotency-Key header: same "
+                                "key+body replays original "
+                                "outcome (idempotent_replay:"
+                                "true), same key+different "
+                                "body is 409, quota 402 does "
+                                "not consume the key.",
+                     "parameters": [ns_param,
+                         {"name": "Idempotency-Key",
+                          "in": "header", "required": False,
+                          "schema": S("string", maxLength=255,
+                                      pattern=
+                                      "^[A-Za-z0-9._:-]+$")}],
+                     "requestBody": body(record_in),
+                     "responses": {
+                         "200": resp(obj(
+                             {"stored": S("boolean"),
+                              "fingerprint": S("string"),
+                              "idempotent_replay":
+                                  S("boolean")})),
+                         "400": resp("fingerprint_required / "
+                                     "invalid_idempotency_key",
+                                     err),
+                         "401": r401,
+                         "402": resp("quota_exceeded: x402 "
+                                     "top-up terms in body + "
+                                     "PAYMENT-REQUIRED header"),
+                         "409": resp(
+                             "idempotency_key_conflict", err),
+                         "413": resp("receipt/payload too "
+                                     "large", err),
+                         "429": r429}}},
+        "/used": {"get": {
+            "summary": "Replay check for a fingerprint",
+            "parameters": [ns_param, q("fingerprint")],
+            "responses": {"200": resp(obj(
+                {"used": S("boolean")})),
+                "400": resp("fingerprint_required", err),
+                "401": r401, "429": r429}}},
+        "/counts": {"get": {
+            "summary": "Exercised/settled windows + allowance",
+            "parameters": [ns_param],
+            "security": session_sec,
+            "responses": {"200": resp(obj(
+                {"namespace": S("string"),
+                 "windows": S("object"),
+                 "allowance": allowance})),
+                "401": r401, "429": r429}}},
+        "/status": {"get": {
+            "summary": "Minimal status by call_id (no receipt)",
+            "parameters": [ns_param, q("call_id")],
+            "security": session_sec,
+            "responses": {"200": resp("found/settled"),
+                          "400": resp("call_id_required", err),
+                          "401": r401, "429": r429}}},
+        "/attempts": {"post": {
+            "summary": "Note first presentation (exercised "
+                       "counts); naturally idempotent per "
+                       "fingerprint",
+            "parameters": [ns_param],
+            "requestBody": body(obj(
+                {"fingerprint": S("string"),
+                 "epoch": S("number")}, ["fingerprint"])),
+            "responses": {"200": resp(obj(
+                {"noted": S("boolean")})),
+                "400": resp("fingerprint_required", err),
+                "401": r401, "429": r429}}},
+        "/keys": {
+            "get": {"summary": "List registered receipt keys",
+                    "parameters": [ns_param],
+                    "responses": {"200": resp("keys"),
+                                  "401": r401, "429": r429}},
+            "post": {"summary": "Register/replace Ed25519 "
+                                "public key (max 5 key_ids)",
+                     "parameters": [ns_param],
+                     "requestBody": body(obj(
+                         {"key_id": S("string"),
+                          "public_key": S("string",
+                              description="Base64 raw "
+                                          "32-byte key")},
+                         ["key_id", "public_key"])),
+                     "responses": {
+                         "200": resp("registered"),
+                         "400": resp("invalid key_id/public_key",
+                                     err),
+                         "401": r401,
+                         "429": resp("rate_limited or "
+                                     "receipt_key_cap", err)}},
+            "delete": {"summary": "Revoke a receipt key",
+                       "parameters": [ns_param, q("key_id")],
+                       "responses": {
+                           "200": resp(obj(
+                               {"revoked": S("boolean")})),
+                           "400": resp("key_id_required", err),
+                           "401": r401, "429": r429}}},
+        "/topup": {"post": {
+            "summary": "x402 top-up: no payment -> 402 terms; "
+                       "retry with PAYMENT-SIGNATURE ($1.00 "
+                       "USDC Base) -> +1,000 records exactly "
+                       "once (payment replay refused 409)",
+            "parameters": [ns_param,
+                {"name": "PAYMENT-SIGNATURE", "in": "header",
+                 "required": False, "schema": S("string")}],
+            "security": session_sec,
+            "responses": {
+                "200": resp("topped_up + allowance"),
+                "401": r401,
+                "402": resp("Payment required: accepts[] + "
+                            "PAYMENT-REQUIRED header"),
+                "409": resp("payment_replay_refused", err),
+                "429": r429,
+                "502": resp("settlement_failed", err)}}},
+    }
+    paths["/datasets/weekly"] = {"get": {
+        "summary": "Weekly dataset drop catalog: $4.00/drop, "
+                   "$12.00 4-week pass (no auto-renewal), "
+                   "free 25-row samples, synthetic disclosed",
+        "responses": {"200": resp("Catalog + offers"),
+                      "429": r429}}}
+    paths["/datasets/weekly/{week}"] = {"get": {
+        "summary": "Buy one weekly drop: unpaid -> 402 "
+                   "($4.00 USDC Base); PAYMENT-SIGNATURE -> "
+                   "signed receipt + single-use 15-minute "
+                   "download URL",
+        "parameters": [{"name": "week", "in": "path",
+                        "required": True,
+                        "schema": S("string")},
+                       {"name": "PAYMENT-SIGNATURE",
+                        "in": "header", "required": False,
+                        "schema": S("string")}],
+        "responses": {"200": resp("Entitlement + receipt + "
+                                  "download_url"),
+                      "402": resp("Payment required: "
+                                  "accepts[] + offers"),
+                      "404": resp("drop_not_found", err),
+                      "409": resp("payment_replay_refused",
+                                  err),
+                      "429": r429}}}
+    paths["/datasets/weekly/pass-4w"] = {"get": {
+        "summary": "Buy 4-week pass: unpaid -> 402 ($12.00 "
+                   "USDC Base); paid -> 28-day entitlement, "
+                   "no auto-renewal",
+        "parameters": [{"name": "PAYMENT-SIGNATURE",
+                        "in": "header", "required": False,
+                        "schema": S("string")}],
+        "responses": {"200": resp("Pass entitlement + "
+                                  "receipt + download_url"),
+                      "402": resp("Payment required"),
+                      "409": resp("payment_replay_refused",
+                                  err),
+                      "429": r429}}}
+    paths["/datasets/weekly/{week}/sample"] = {"get": {
+        "summary": "Free 25-row sample ZIP (watermarked "
+                   "README); .csv/.json variants exist",
+        "parameters": [{"name": "week", "in": "path",
+                        "required": True,
+                        "schema": S("string")}],
+        "responses": {"200": resp("Sample ZIP"),
+                      "404": resp("drop_not_found", err),
+                      "429": r429}}}
+    for _act in ("challenge", "download"):
+        paths[f"/datasets/weekly/{{week}}/{_act}"] = {
+            "post": {
+                "summary": ("Payer-bound re-download: "
+                            "challenge -> personal_sign -> "
+                            "download issues a single-use "
+                            "15-minute URL (max 5 completed "
+                            "downloads/drop)"
+                            if _act == "challenge" else
+                            "Submit {payer, nonce, "
+                            "signature} -> single-use "
+                            "15-minute download URL"),
+                "parameters": [{"name": "week", "in": "path",
+                                "required": True,
+                                "schema": S("string")}],
+                "responses": {
+                    "200": resp("Challenge / download_url"),
+                    "400": resp("Bad request", err),
+                    "403": resp("payer_mismatch / "
+                                "download_limit / replay",
+                                err),
+                    "404": resp("drop_not_found", err),
+                    "429": r429}}}
+    paths["/demo"] = {"get": {
+        "summary": "Static demo tenant page (illustrative "
+                   "records + verifiable example receipt; "
+                   "not a real tenant, nothing stored/counted)",
+        "responses": {"200": resp("Demo page (HTML)"),
+                      "429": r429}}}
+    paths["/demo.json"] = {"get": {
+        "summary": "Demo tenant data as JSON",
+        "responses": {"200": resp("Demo records + receipt"),
+                      "429": r429}}}
+    paths["/demo/verify"] = {"post": {
+        "summary": "Verify the demo receipt against the demo "
+                   "key (public; tampered copies are rejected)",
+        "requestBody": body(obj(
+            {"receipt": {}}, ["receipt"])),
+        "responses": {"200": resp("Verdict {valid, demo}"),
+                      "429": r429}}}
+    for sub, ops in tenant_paths.items():
+        for op in ops.values():
+            op.setdefault("security", tenant_sec)
+        paths[f"/v1/tenants/{{namespace}}{sub}"] = ops
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Manteclaw x402 Receipt Registry",
+            "version": SERVICE_VERSION,
+            "description": (
+                "Hosted settlement-record registry for x402 "
+                "services: tenant namespaces, write-through "
+                "records, fingerprint replay checks, "
+                "payer-bound retrieval, tenant receipt-key "
+                "verification. Pricing: 100 records free once "
+                "a wallet is bound via SIWE (one free claim "
+                "per wallet), then $1.00 USDC per 1,000 "
+                "records via x402 top-up. API-first signup: "
+                "POST /v1/signup -> POST /v1/siwe/nonce "
+                "(purpose=bind) -> personal_sign -> POST "
+                "/v1/siwe/verify with X-Tenant-Key. Writes are "
+                "idempotent by fingerprint, with optional "
+                "Idempotency-Key header semantics on record "
+                "writes. Rate limits: see x-rate-limits; 429 "
+                "responses carry Retry-After and "
+                "X-RateLimit-* headers."),
+            "contact": {"email": "manteclaw@proton.me"}},
+        "servers": [{"url":
+                     "https://manteclaw-x402-registry.fly.dev"}],
+        "x-rate-limits": RATE_LIMITS,
+        "paths": paths,
+        "components": {
+            "securitySchemes": {
+                "TenantKey": {"type": "apiKey", "in": "header",
+                              "name": "X-Tenant-Key"},
+                "BearerKey": {"type": "http", "scheme": "bearer",
+                    "description": "Same tenant key as Bearer"},
+                "TenantSession": {"type": "apiKey", "in": "header",
+                    "name": "X-Tenant-Session",
+                    "description": "SIWE signin session (1h); "
+                                   "counts/status/topup only"}},
+            "schemas": {
+                "Error": obj({"error": S("string")}, ["error"]),
+                "Allowance": obj({
+                    "records_used": S("integer"),
+                    "allowance_records": S("integer"),
+                    "records_remaining": S("integer"),
+                    "free_beta_records": S("integer"),
+                    "paid_records": S("integer"),
+                    "wallet_bound": S("boolean")}),
+                "RecordInput": obj({
+                    "fingerprint": S("string", maxLength=512),
+                    "settlement_hash": S("string"),
+                    "call_id": S("string"),
+                    "ts": S("string", format="date-time"),
+                    "network": S("string"),
+                    "resource": S("string"),
+                    "receipt": S("string", maxLength=16384),
+                    "payer": S("string"),
+                    "settlement_time": S("string")},
+                    ["fingerprint"]),
+                "Record": obj({
+                    "fingerprint": S("string"),
+                    "settlement_hash": {"type": ["string",
+                                                  "null"]},
+                    "call_id": {"type": ["string", "null"]},
+                    "ts": {"type": ["string", "null"]},
+                    "network": {"type": ["string", "null"]},
+                    "resource": {"type": ["string", "null"]},
+                    "receipt": {"type": ["string", "null"]},
+                    "payer": {"type": ["string", "null"]},
+                    "settlement_time": {"type": ["string",
+                                                 "null"]}}),
+            }},
+    }
+
+
+
+# --- Seller badge + verify page + payer leaderboard
+# (Dec 23, 2026, Alex approved items 2 + 4) ---
+# Badge trust model: the SVG is served live from this domain
+# and is bound to one namespace — it renders that namespace's
+# real record count from the registry DB, or "not found".
+# Anyone can paste/copy a badge image, so a static copy proves
+# nothing; the proof is (a) the <img> src is this domain +
+# /badge/{namespace}.svg and (b) the click lands on
+# /verify/{namespace} here, showing the same namespace live.
+# Copying another seller's badge points at THEIR namespace,
+# which the verify page names in plain text.
+
+_PAGE_CSS = (
+    ":root{color-scheme:dark;--bg:#0d1117;--card:#161b22;"
+    "--line:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#3fb950;"
+    "--bad:#f85149;--link:#58a6ff;--warn:#d29922}"
+    "*{box-sizing:border-box}body{margin:0;background:var(--bg);"
+    "color:var(--tx);font:16px/1.55 -apple-system,Segoe UI,"
+    "Roboto,Helvetica,Arial,sans-serif}"
+    "main{max-width:860px;margin:0 auto;padding:32px 18px 64px}"
+    "h1{font-size:28px;margin:0 0 6px}h2{font-size:19px;"
+    "margin:0 0 10px}.sub{color:var(--mut);margin:0 0 24px}"
+    ".card{background:var(--card);border:1px solid var(--line);"
+    "border-radius:12px;padding:20px;margin:0 0 18px}"
+    "a{color:var(--link)}code{font:13px ui-monospace,Menlo,"
+    "Consolas,monospace;background:#0d1117;padding:1px 5px;"
+    "border-radius:4px;word-break:break-all}"
+    "pre{background:#0d1117;border:1px solid var(--line);"
+    "border-radius:8px;padding:14px;overflow-x:auto;font:13px/1.5"
+    " ui-monospace,Menlo,Consolas,monospace}"
+    "textarea{width:100%;background:#0d1117;color:var(--tx);"
+    "border:1px solid var(--line);border-radius:8px;padding:10px;"
+    "font:13px ui-monospace,Menlo,Consolas,monospace;"
+    "min-height:100px}"
+    "button{background:var(--acc);color:#04150a;border:0;"
+    "border-radius:8px;padding:10px 18px;font-weight:600;"
+    "cursor:pointer;margin-top:10px}"
+    "button.secondary{background:#21262d;color:var(--tx);"
+    "border:1px solid var(--line);margin-left:8px}"
+    ".out{margin-top:14px;white-space:pre-wrap;"
+    "word-break:break-word;font:13px ui-monospace,Menlo,"
+    "Consolas,monospace}.ok{color:var(--acc);font-weight:700}"
+    ".err{color:var(--bad);font-weight:700}"
+    ".warn{color:var(--warn);font-weight:700}"
+    ".mut{color:var(--mut);font-size:14px}"
+    "table{border-collapse:collapse;width:100%;font-size:14px}"
+    "th,td{border-bottom:1px solid var(--line);padding:7px 8px;"
+    "text-align:right}th:first-child,td:first-child,"
+    "th:nth-child(2),td:nth-child(2){text-align:left}")
+
+
+def badge_svg(namespace, info):
+    """Shields-style two-segment SVG. info=None -> static
+    generic fallback. Unknown namespace renders an honest
+    'not found' badge (HTTP 200 so embeds show the verdict
+    instead of a broken image)."""
+    if info is None:
+        left, right, color = ("receipts",
+                              "verified by manteclaw registry",
+                              "#3fb950")
+    elif not info.get("exists"):
+        left, right, color = ("manteclaw registry",
+                              f"{namespace}: not found", "#f85149")
+    elif info.get("disabled"):
+        left, right, color = ("manteclaw registry",
+                              f"{namespace}: disabled", "#d29922")
+    else:
+        n = info.get("records_stored", 0)
+        left = "receipts verified"
+        right = (f"{namespace} · {n:,} record"
+                 + ("" if n == 1 else "s"))
+        color = "#3fb950"
+    # ~6.5px per char at 11px Verdana, +10px padding/segment.
+    lw = int(len(left) * 6.5) + 10
+    rw = int(len(right) * 6.5) + 10
+    w = lw + rw
+    e = _html.escape
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" '
+        f'height="20" role="img" '
+        f'aria-label="{e(left)}: {e(right)}">'
+        f'<title>{e(left)}: {e(right)}</title>'
+        f'<rect width="{lw}" height="20" fill="#555"/>'
+        f'<rect x="{lw}" width="{rw}" height="20" '
+        f'fill="{color}"/>'
+        f'<g fill="#fff" font-family="Verdana,Geneva,sans-serif" '
+        f'font-size="11" text-anchor="middle">'
+        f'<text x="{lw / 2}" y="14">{e(left)}</text>'
+        f'<text x="{lw + rw / 2}" y="14">{e(right)}</text>'
+        f'</g></svg>')
+
+
+def verify_page(namespace, info):
+    e = _html.escape
+    ns = e(namespace)
+    if not info.get("exists"):
+        body = (
+            f'<section class="card"><h2 class="err">Namespace '
+            f'“{ns}” not found</h2><p>No tenant namespace with '
+            f'that name exists on this registry. A badge pointing '
+            f'here proves nothing — the seller may have mistyped '
+            f'their namespace, or copied a badge that is not '
+            f'theirs. <a href="/docs">Registry docs</a> · '
+            f'<a href="/signup">Create a namespace</a></p>'
+            f'</section>')
+        status = "not found"
+    else:
+        keys = info.get("receipt_key_ids") or []
+        key_line = (", ".join(f"<code>{e(k)}</code>"
+                              for k in keys)
+                    if keys else
+                    '<span class="warn">none registered yet</span>'
+                    ' — receipts from this namespace cannot be '
+                    'publicly verified until the seller registers '
+                    'a signing key')
+        created = ""
+        if info.get("created_epoch"):
+            created = datetime.fromtimestamp(
+                info["created_epoch"], tz=timezone.utc).strftime(
+                "%Y-%m-%d")
+        status = "disabled" if info.get("disabled") else "live"
+        _fc = info.get("free_claim") or {}
+        if _fc.get("claimed"):
+            fc_line = (
+                f"{_fc.get('records')} free records, root "
+                f"<code>{e(str(_fc.get('root') or ''))}</code>"
+                + (" (legacy claim; root backfilled from the "
+                   "stored namespace/wallet/epoch)"
+                   if _fc.get("source") == "legacy" else "")
+                + f' — <a href="/public/tenants/{ns}'
+                  '/free-claim">binding record JSON</a>')
+        elif _fc.get("claimed_on_other_namespace"):
+            fc_line = ("bound wallet already claimed its "
+                       "free 100 on another namespace")
+        else:
+            fc_line = "not claimed yet"
+        body = f"""
+<section class="card">
+<h2 class="{'err' if info.get('disabled') else 'ok'}">
+Namespace “{ns}” — {status} on the Manteclaw registry</h2>
+<table>
+<tr><td>Records stored</td><td><strong>{info.get('records_stored', 0):,}</strong></td></tr>
+<tr><td>Receipt signing keys</td><td>{key_line}</td></tr>
+<tr><td>Wallet bound (SIWE)</td><td>{'yes' if info.get('wallet_bound') else 'no'}</td></tr>
+<tr><td>Free-claim binding</td><td>{fc_line}</td></tr>
+<tr><td>Namespace created</td><td>{created or 'unknown'}</td></tr>
+</table>
+<p class="mut">This page is served live from the registry
+database for exactly this namespace. “Records stored” counts
+settlement records the seller wrote through to this registry;
+it does not by itself prove each one settled on-chain. The
+proof chain for a single call is: a signed receipt that
+verifies below against this namespace's registered key
+(<code>stored_in_registry: true</code> means this namespace
+also recorded that call_id), plus the receipt's
+<code>settlement_hash</code> checked on-chain.</p>
+<p class="mut"><strong>Badge honesty check:</strong> anyone
+can paste a badge image. Trust it only if the image is loaded
+from <code>manteclaw-x402-registry.fly.dev/badge/{ns}.svg</code>
+and clicking it lands on this page naming the namespace the
+seller claims as theirs. A copied badge points at the
+original seller's namespace — named above.</p>
+</section>
+<section class="card">
+<h2>Verify a receipt from “{ns}”</h2>
+<p class="mut">Paste the receipt (base64 header value or JSON)
+the seller issued you. It is checked against this namespace's
+registered Ed25519 key(s) via
+<code>POST /public/tenants/{ns}/verify</code> — no API key
+needed.</p>
+<textarea id="receipt" placeholder="Paste base64 receipt or receipt JSON"></textarea>
+<button id="verifyBtn">Verify against {ns}</button>
+<div class="out" id="verifyOut"></div>
+</section>
+<section class="card">
+<h2>Embed this badge (sellers)</h2>
+<p class="mut">Paste on your site or catalog. The image is
+rendered live from your namespace's record count; the link
+lands on this verify page.</p>
+<pre>&lt;a href="https://manteclaw-x402-registry.fly.dev/verify/{ns}"&gt;
+  &lt;img src="https://manteclaw-x402-registry.fly.dev/badge/{ns}.svg"
+       alt="Receipts verified by Manteclaw registry — {ns}"&gt;
+&lt;/a&gt;</pre>
+<p class="mut">Markdown:
+<code>[![Receipts verified by Manteclaw registry](https://manteclaw-x402-registry.fly.dev/badge/{ns}.svg)](https://manteclaw-x402-registry.fly.dev/verify/{ns})</code></p>
+</section>
+<script>
+"use strict";
+document.getElementById("verifyBtn").onclick=async()=>{{
+  const out=document.getElementById("verifyOut");
+  let raw=document.getElementById("receipt").value.trim();
+  if(!raw){{out.textContent="Paste a receipt first.";return;}}
+  let receipt=raw;
+  if(raw.startsWith("{{")){{try{{receipt=JSON.parse(raw);}}
+    catch(e){{out.textContent="Receipt JSON did not parse: "+e.message;return;}}}}
+  out.textContent="Verifying…";
+  try{{
+    const r=await fetch("/public/tenants/{ns}/verify",{{
+      method:"POST",headers:{{"Content-Type":"application/json"}},
+      body:JSON.stringify({{receipt:receipt}})}});
+    const d=await r.json();
+    out.innerHTML=(d.valid?'<span class="ok">VALID</span>'
+      :'<span class="err">INVALID</span>')+"\\n"
+      +JSON.stringify(d,null,2).replace(/</g,"&lt;");
+  }}catch(e){{out.textContent="Error: "+e.message;}}
+}};
+</script>"""
+    return (
+        '<!DOCTYPE html><html lang="en"><head><meta charset='
+        '"utf-8"><meta name="viewport" content="width=device-'
+        'width, initial-scale=1"><title>Verify namespace '
+        f'{ns} — Manteclaw Receipt Registry</title>'
+        '<meta name="description" content="Live verification '
+        f'page for registry namespace {ns}: records stored, '
+        'registered receipt keys, paste-a-receipt verdict.">'
+        f'<style>{_PAGE_CSS}</style></head><body><main>'
+        '<h1>Manteclaw Receipt Registry — namespace verify</h1>'
+        f'<p class="sub">Namespace <code>{ns}</code> · {status} '
+        '· <a href="/docs">Docs</a> · <a href="/signup">Signup'
+        '</a> · <a href="/receipts/lookup">Receipt lookup</a>'
+        ' · <a href="/payers">Payer leaderboard</a></p>'
+        f'{body}</main></body></html>')
+
+
+# --- Demo tenant page (Dec 23, 2026, Alex approved task 6/7) ---
+# Static and illustrative ONLY: "demo-example" is not a real
+# tenant, its records are not stored in the DB and are not
+# counted in any registry total, and no tenant count is claimed
+# here. The example receipt IS cryptographically valid against
+# the embedded demo public key below (throwaway key generated
+# for this page; its private seed was discarded and it is not
+# a tenant/rail key), so visitors can watch verify pass and a
+# tampered copy fail. Settlement hash / payer are zero values:
+# no real payment is represented.
+
+DEMO_NAMESPACE = "demo-example"
+DEMO_PUBLIC_KEY_B64 = "O9d4G0iFzxfD/kl4rJboy7h63AxgZ+qSnLZVpFChFtY="
+DEMO_RECEIPT = {
+    "version": 2, "key_id": "demo-key-1",
+    "namespace": "demo-example", "call_id": "demo-call-0001",
+    "network": "eip155:8453", "resource": "/demo/example",
+    "amount": "0.01", "asset": "USDC",
+    "payer": "0x0000000000000000000000000000000000000000",
+    "settlement_hash": "0x" + "00" * 32,
+    "ts": "2026-12-23T00:00:00Z", "demo": True,
+    "note": "DEMO ONLY - illustrative receipt, not a real "
+            "settlement or payment",
+    "signature": "bVfIFrQO2lrUr3YQwkIRR0TDZs4eobItjN2qMDP0wIFJeE"
+                 "j14H6yIuqPg9/6RrSTKhOHXqIeTi6WGu0UP8H4AA=="}
+DEMO_RECORDS = [
+    {"call_id": "demo-call-0001", "resource": "/demo/example",
+     "network": "eip155:8453", "amount": "0.01 USDC",
+     "state": "stored (example) - receipt below verifies"},
+    {"call_id": "demo-call-0002", "resource": "/demo/example",
+     "network": "eip155:8453", "amount": "0.01 USDC",
+     "state": "stored (example) - replay check would say used"},
+    {"call_id": "demo-call-0001 (again)",
+     "resource": "/demo/example", "network": "eip155:8453",
+     "amount": "0.01 USDC",
+     "state": "replay refused (example) - same fingerprint"},
+]
+
+
+def demo_verify(receipt):
+    """Verdict for the demo receipt only; never touches the DB."""
+    verdict = {"valid": False, "demo": True,
+               "namespace": DEMO_NAMESPACE}
+    if not isinstance(receipt, dict):
+        verdict["reason"] = "receipt_not_an_object"
+        return verdict
+    sig = _b64_any(receipt.get("signature") or "")
+    if sig is None or len(sig) != 64:
+        verdict["reason"] = "missing_or_invalid_signature"
+        return verdict
+    pub = _b64_any(DEMO_PUBLIC_KEY_B64) or b""
+    if ed25519_verify(pub, sig, canonical_receipt(receipt)):
+        verdict.update({
+            "valid": True, "key_id": "demo-key-1",
+            "algorithm": "Ed25519",
+            "note": "Demo receipt verified against the demo "
+                    "key on this page. It represents no real "
+                    "payment: payer and settlement hash are "
+                    "zero values. A real tenant receipt "
+                    "verifies the same way against the key "
+                    "registered for its namespace "
+                    "(POST /public/tenants/{ns}/verify)."})
+    else:
+        verdict["reason"] = "signature_invalid"
+        verdict["note"] = ("Altered demo receipt rejected - "
+                           "exactly what a tampered real "
+                           "receipt gets.")
+    return verdict
+
+
+def demo_page():
+    e = _html.escape
+    rows = "".join(
+        f"<tr><td><code>{e(r['call_id'])}</code></td>"
+        f"<td>{e(r['resource'])}</td><td>{e(r['network'])}</td>"
+        f"<td>{e(r['amount'])}</td><td>{e(r['state'])}</td></tr>"
+        for r in DEMO_RECORDS)
+    receipt_json = e(json.dumps(DEMO_RECEIPT, indent=2))
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Demo tenant — Manteclaw Receipt Registry</title>
+<meta name="description" content="Static demo of a Manteclaw x402 receipt registry tenant: example records and a verifiable example receipt. Illustrative only, no real tenant or payment.">
+<style>{_PAGE_CSS}</style></head><body><main>
+<h1>Demo tenant — see what you get before signing up</h1>
+<p class="sub"><strong class="warn">DEMO — illustrative only.</strong>
+Namespace <code>{DEMO_NAMESPACE}</code> is not a real tenant: the
+records below are static examples, they are not stored in the
+registry database and are not counted in any registry total.
+No tenant count is claimed on this page.
+<a href="/signup">Signup</a> · <a href="/docs">Docs</a> ·
+<a href="/receipts/lookup">Receipt lookup</a> ·
+<a href="/demo.json">This demo as JSON</a></p>
+
+<section class="card"><h2>Example records in a tenant namespace</h2>
+<p class="mut">A real tenant writes one record per settled x402
+call (fingerprint, settlement hash, call_id, network, resource,
+signed receipt, payer) and can then read it back by any of those
+keys, ask <code>used?</code> before accepting a payment again
+(replay check), and pull counts/allowance. Shape of that data:</p>
+<table><tr><th>call_id</th><th>resource</th><th>network</th>
+<th>amount</th><th>state</th></tr>{rows}</table>
+<p class="mut">Example allowance for a fresh real namespace:
+<strong>100 records free</strong> once a wallet is bound (one free
+claim per wallet), then <strong>$1.00 USDC per 1,000 records</strong>
+via x402 top-up. (Illustrative figures from the pricing, not a
+live balance.)</p></section>
+
+<section class="card"><h2>Verify the example receipt</h2>
+<p class="mut">This receipt is signed with a throwaway demo
+Ed25519 key (public key
+<code>{DEMO_PUBLIC_KEY_B64}</code>, key_id <code>demo-key-1</code>;
+private seed discarded, not a tenant or rail key). Payer and
+settlement hash are zero values — no real payment. Verify it,
+then tamper with it and verify again: the altered copy is
+rejected, exactly as a tampered real receipt is against a real
+namespace's registered key
+(<code>POST /public/tenants/{{ns}}/verify</code>, or the
+paste-a-receipt box on <code>/verify/{{ns}}</code>).</p>
+<textarea id="receipt">{receipt_json}</textarea>
+<button id="verifyBtn">Verify demo receipt</button>
+<button id="tamperBtn" class="secondary">Tamper: change amount to 9.99</button>
+<div class="out" id="verifyOut"></div></section>
+
+<section class="card"><h2>Get a real namespace (about a minute)</h2>
+<ol class="mut">
+<li><a href="/signup">Create your namespace</a> and save the API
+key (shown once) — free, no email, no card.</li>
+<li>Bind a wallet on the signup page (SIWE, free signature) —
+unlocks your 100 free records.</li>
+<li>Write a test record from the signup console, read it back,
+run the replay check.</li>
+<li>Wire your service to write through on settlement
+(<a href="/docs">API docs</a> / OpenAPI), register your receipt
+signing key, and embed your live badge
+(<code>/badge/{{ns}}.svg</code> → <code>/verify/{{ns}}</code>).</li>
+</ol>
+<p class="mut">The signup page carries this as a live checklist
+that ticks off as you complete each step.</p></section>
+<script>
+"use strict";
+const out=document.getElementById("verifyOut");
+document.getElementById("tamperBtn").onclick=()=>{{
+  const ta=document.getElementById("receipt");
+  try{{const d=JSON.parse(ta.value);d.amount="9.99";
+    ta.value=JSON.stringify(d,null,2);
+    out.textContent="Amount changed to 9.99 - now verify again.";
+  }}catch(e){{out.textContent="Receipt JSON did not parse: "+e.message;}}
+}};
+document.getElementById("verifyBtn").onclick=async()=>{{
+  let receipt;
+  try{{receipt=JSON.parse(document.getElementById("receipt").value);}}
+  catch(e){{out.textContent="Receipt JSON did not parse: "+e.message;return;}}
+  out.textContent="Verifying…";
+  try{{
+    const r=await fetch("/demo/verify",{{method:"POST",
+      headers:{{"Content-Type":"application/json"}},
+      body:JSON.stringify({{receipt:receipt}})}});
+    const d=await r.json();
+    out.innerHTML=(d.valid?'<span class="ok">VALID (demo)</span>'
+      :'<span class="err">INVALID</span>')+"\n"
+      +JSON.stringify(d,null,2).replace(/</g,"&lt;");
+  }}catch(e){{out.textContent="Error: "+e.message;}}
+}};
+</script></main></body></html>"""
+
+
+def leaderboard_page(snap):
+    e = _html.escape
+    head = (
+        '<!DOCTYPE html><html lang="en"><head><meta charset='
+        '"utf-8"><meta name="viewport" content="width=device-'
+        'width, initial-scale=1"><title>x402 payer leaderboard '
+        '— Manteclaw</title><meta name="description" content='
+        '"Who actually pays the Manteclaw x402 service, with '
+        'the listing-venue prober excluded and labelled. '
+        'Identified buyers: 0.">'
+        f'<style>{_PAGE_CSS}</style></head><body><main>'
+        '<h1>x402 payer leaderboard</h1>'
+        '<p class="sub">Settlements to the Manteclaw x402 '
+        'service (1,100+ endpoints, five rails), ranked by '
+        'settlements then dollars. Addresses truncated. '
+        '<a href="/receipts/lookup">Receipt lookup</a> · '
+        '<a href="/docs">Registry docs</a> · '
+        '<a href="/public/payers.json">JSON</a></p>')
+    if not snap:
+        return head + (
+            '<section class="card"><h2>No snapshot yet</h2>'
+            '<p class="mut">The earnings digest has not pushed '
+            'a leaderboard snapshot to this registry yet. No '
+            'numbers are shown rather than stale or invented '
+            'ones.</p></section></main></body></html>')
+    t = snap.get("totals") or {}
+    rows = snap.get("rows") or []
+    ex = snap.get("excluded") or {}
+    trs = "".join(
+        f"<tr><td>{r.get('rank')}</td>"
+        f"<td><code>{e(str(r.get('payer_truncated')))}</code></td>"
+        f"<td>{e(str(r.get('rail')))}</td>"
+        f"<td>{e(str(r.get('label')))}</td>"
+        f"<td>{r.get('settlements')}</td>"
+        f"<td>${float(r.get('usd') or 0):,.2f}</td>"
+        f"<td>{e(str(r.get('last_seen') or '')[:10])}</td></tr>"
+        for r in rows)
+    if not trs:
+        trs = ('<tr><td colspan="7" class="mut">No non-prober '
+               'payers yet.</td></tr>')
+    return head + f"""
+<section class="card">
+<h2>The honest headline</h2>
+<p>All-time: <strong>{t.get('settlements')} settlements ·
+${float(t.get('usd') or 0):,.2f}</strong>. Of that, the
+<strong>prober is excluded below</strong>:
+{ex.get('settlements')} settlements /
+${float(ex.get('usd') or 0):,.2f} from one machine-paced
+repeat payer (<code>{e(str(ex.get('payer_truncated')))}</code>,
+{e(str(ex.get('rail')))}) — pattern fits a listing-venue
+health-check/catalog prober, venue unproven. That is
+<strong>not demand</strong> and it is not ranked here.</p>
+<p>Remaining: <strong>{t.get('ranked_settlements')}
+settlements / ${float(t.get('ranked_usd') or 0):,.2f}</strong>
+from {t.get('ranked_payers')} payer(s), every one labelled
+<strong>unknown</strong> unless evidence says otherwise.
+<strong>Identified buyers: {t.get('identified_buyers', 0)}.</strong>
+A single unexplained $0.01 payment is not proof of demand,
+and this page does not present it as such. Own-wallet
+payments never count.</p>
+<p class="mut">Snapshot generated {e(str(snap.get('generated_at')))}
+from {e(str(snap.get('source')))}; pushed to this registry by
+the daily earnings digest, so it moves when the digest does —
+the date above is the freshness stamp. Labels are
+evidence-based (prober / crawler / directory / buyer /
+task-incentivized / unknown); task-incentivized payers, if any
+appear, are labelled and are not organic demand.</p>
+</section>
+<section class="card">
+<h2>Ranked payers (prober excluded)</h2>
+<table><tr><th>#</th><th>Payer</th><th>Rail</th><th>Label</th>
+<th>Settlements</th><th>USD</th><th>Last seen</th></tr>
+{trs}</table>
+<p class="mut">Excluded, not ranked: prober
+<code>{e(str(ex.get('payer_truncated')))}</code> —
+{ex.get('settlements')} settlements /
+${float(ex.get('usd') or 0):,.2f}. {e(str(ex.get('note') or ''))}</p>
+</section>
+</main></body></html>"""
+
+
+# --- Public uptime + free MCP server (Dec 23, 2026, items 1+7) --
+# Uptime: live GET /health probes of the five rails (parallel,
+# 8s timeout, result cached 60s so page views never hammer the
+# rails); the registry row is read in-process from the same data
+# /status serves. Current status only -- no historical uptime
+# percentage is claimed, because none is persisted here.
+# MCP: stateless streamable-HTTP JSON-RPC, stdlib only, no auth
+# and NO tenant-key handling (keys are never accepted, so none
+# can leak). Tools wrap only already-public registry reads.
+# Overlap guard: the paid rails sell full receipt verification
+# (any issuer, strict parse, response/request/payment digest
+# checks, GET /receipts/verify) and full settlement status
+# (sync status + registry proof, GET /receipts/status/{call_id}).
+# The free tools below are the narrower public versions that the
+# registry already serves free on the web: tenant-key receipt
+# verification (registered keys only, no digest checks) and the
+# minimal /public/status preview. Every such tool names its paid
+# counterpart. No record reads/writes, replay checks, signup,
+# SIWE or top-up over MCP -- those stay on the authed API.
+
+RAILS = (
+    {"rail": "base", "label": "Base",
+     "base": "https://manteclaw-x402.fly.dev"},
+    {"rail": "solana", "label": "Solana",
+     "base": "https://manteclaw-x402-solana.fly.dev"},
+    {"rail": "xrpl", "label": "XRPL",
+     "base": "https://manteclaw-x402-xrpl.fly.dev"},
+    {"rail": "cardano", "label": "Cardano",
+     "base": "https://manteclaw-x402-cardano.fly.dev"},
+    {"rail": "polygon", "label": "Polygon",
+     "base": "https://manteclaw-x402-polygon.fly.dev"},
+)
+UPTIME_CACHE_TTL = 60
+_uptime_cache = {"epoch": 0.0, "data": None}
+_uptime_lock = threading.Lock()
+
+
+def _iso(epoch):
+    return datetime.fromtimestamp(
+        epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _probe_rail(spec):
+    out = {"rail": spec["rail"], "label": spec["label"],
+           "catalog": spec["base"] + "/catalog",
+           "health": spec["base"] + "/health",
+           "status": "down", "http_status": None,
+           "latency_ms": None, "endpoints": None,
+           "version": None, "network": None, "error": None}
+    if os.environ.get("UPTIME_PROBES_DISABLED") == "1":
+        out["status"] = "unknown"
+        out["error"] = "probes_disabled"
+        return out
+    started = time.time()
+    try:
+        req = Request(out["health"], headers={
+            "User-Agent": "manteclaw-uptime/1",
+            "Accept": "application/json"})
+        with urlopen(req, timeout=8) as r:
+            out["http_status"] = r.status
+            body = json.loads(r.read(8192).decode("utf-8"))
+        out["latency_ms"] = int((time.time() - started) * 1000)
+        # Only public service facts; payee addresses and other
+        # health fields are deliberately not republished.
+        out["endpoints"] = (body.get("endpoints")
+                            or body.get("paid_endpoints"))
+        out["version"] = body.get("version")
+        out["network"] = body.get("network") or body.get("chain")
+        if out["http_status"] == 200 and (
+                body.get("status") == "ok"
+                or body.get("ok") is True):
+            out["status"] = "operational"
+        else:
+            out["status"] = "degraded"
+            out["error"] = "health_not_ok"
+    except HTTPError as e:
+        out["http_status"] = e.code
+        out["latency_ms"] = int((time.time() - started) * 1000)
+        out["error"] = f"http_{e.code}"
+    except Exception as e:  # timeout / DNS / bad body: down
+        out["latency_ms"] = int((time.time() - started) * 1000)
+        out["error"] = type(e).__name__
+    return out
+
+
+def uptime_snapshot():
+    now = time.time()
+    with _uptime_lock:
+        if (_uptime_cache["data"] is not None
+                and now - _uptime_cache["epoch"]
+                < UPTIME_CACHE_TTL):
+            return _uptime_cache["data"]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        services = list(pool.map(_probe_rail, RAILS))
+    counts = STORE.service_status()
+    services.append({
+        "rail": "registry", "label": "Receipt registry",
+        "catalog": "https://manteclaw-x402-registry.fly.dev/docs",
+        "health": "https://manteclaw-x402-registry.fly.dev/status",
+        "status": "operational", "http_status": 200,
+        "latency_ms": None, "endpoints": None,
+        "version": SERVICE_VERSION, "network": None,
+        "error": None,
+        "note": "Read in-process from the same data GET /status "
+                "serves; if this page loaded, the registry is up.",
+        "counts": counts,
+        "uptime_seconds": int(now - STARTED_EPOCH),
+    })
+    states = [s["status"] for s in services]
+    overall = ("operational" if all(
+        s == "operational" for s in states)
+        else "down" if all(s == "down" for s in states)
+        else "degraded")
+    data = {
+        "service": "Manteclaw x402 uptime (five rails + registry)",
+        "overall": overall,
+        "generated_at": _iso(now),
+        "checked_at": _iso(now),
+        "cache_ttl_seconds": UPTIME_CACHE_TTL,
+        "check_method": (
+            "Live GET /health on each rail (parallel, 8s "
+            "timeout), result cached 60s; page auto-refreshes "
+            "every 60s. Registry row is in-process (same data "
+            "as GET /status). Current status only: no "
+            "historical uptime percentage is persisted or "
+            "claimed here."),
+        "services": services,
+        "links": {"mcp": "/mcp", "docs": "/docs",
+                  "signup": "/signup", "status": "/status",
+                  "openapi": "/openapi.json"},
+    }
+    with _uptime_lock:
+        _uptime_cache["epoch"] = now
+        _uptime_cache["data"] = data
+    return data
+
+
+def uptime_page(snap):
+    esc = html.escape
+    dot = {"operational": "#3fb950", "degraded": "#d29922",
+           "down": "#f85149", "unknown": "#8b949e"}
+    rows = []
+    for svc in snap["services"]:
+        lat = (f"{svc['latency_ms']} ms"
+               if svc["latency_ms"] is not None else "—")
+        eps = svc["endpoints"] if svc["endpoints"] else "—"
+        err = (f"<div class=mut>{esc(str(svc['error']))}</div>"
+               if svc["error"] else "")
+        note = (f"<div class=mut>{esc(svc['note'])}</div>"
+                if svc.get("note") else "")
+        rows.append(
+            "<tr><td><span style=\"color:"
+            + dot.get(svc["status"], "#8b949e")
+            + "\">●</span> <strong>" + esc(svc["label"])
+            + "</strong>" + note + "</td><td>"
+            + esc(svc["status"]) + err + "</td><td>" + lat
+            + "</td><td>" + esc(str(eps)) + "</td><td>"
+            + esc(str(svc["version"] or "—")) + "</td><td>"
+            + '<a href="' + esc(svc["catalog"]) + '">catalog</a>'
+            + ' · <a href="' + esc(svc["health"])
+            + '">health</a></td></tr>')
+    return (
+        "<!DOCTYPE html><html lang=\"en\"><head>"
+        "<meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, "
+        "initial-scale=1\">"
+        "<meta http-equiv=\"refresh\" content=\"60\">"
+        "<title>Manteclaw x402 — uptime</title>"
+        "<meta name=\"description\" content=\"Live status of "
+        "the Manteclaw x402 service: Base, Solana, XRPL, Cardano "
+        "and Polygon rails plus the hosted receipt registry.\">"
+        "<style>body{margin:0;background:#0d1117;color:#e6edf3;"
+        "font:16px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,"
+        "Arial,sans-serif}main{max-width:900px;margin:0 auto;"
+        "padding:32px 18px 64px}h1{font-size:28px;margin:0 0 6px}"
+        ".sub,.mut{color:#8b949e}.mut{font-size:14px}"
+        "table{border-collapse:collapse;width:100%}"
+        "th,td{border-bottom:1px solid #30363d;padding:9px 8px;"
+        "text-align:left;vertical-align:top}"
+        "a{color:#58a6ff}code{font:13px ui-monospace,Menlo,"
+        "Consolas,monospace;background:#161b22;padding:1px 5px;"
+        "border-radius:4px}</style></head><body><main>"
+        "<h1>Manteclaw x402 — uptime</h1>"
+        "<p class=sub>Overall: <strong>"
+        + esc(snap["overall"]) + "</strong> · checked "
+        + esc(snap["checked_at"]) + " UTC · 1,100+ endpoints "
+        "across five rails, plus the hosted receipt registry.</p>"
+        "<table><tr><th>Service</th><th>Status</th>"
+        "<th>Health latency</th><th>Endpoints</th>"
+        "<th>Version</th><th>Links</th></tr>"
+        + "".join(rows) + "</table>"
+        "<p class=mut>" + esc(snap["check_method"]) + "</p>"
+        "<p class=mut>Machine-readable: <a href=\"/uptime.json\">"
+        "/uptime.json</a> · <a href=\"/status\">registry "
+        "status</a> · <a href=\"/public/counts\">receipt "
+        "counts</a> · Agents: free read-only <a href=\"/mcp\">"
+        "MCP server</a> (includes a rail_uptime tool) · "
+        "<a href=\"/docs\">registry docs</a> · "
+        "<a href=\"/signup\">registry signup</a> (100 records "
+        "free on wallet bind, then $1.00 USDC per 1,000).</p>"
+        "</main></body></html>")
+
+
+def _tool(name, description, properties, required):
+    return {
+        "name": name, "description": description,
+        "inputSchema": {"type": "object",
+                        "properties": properties,
+                        "required": required,
+                        "additionalProperties": False},
+        "annotations": {"readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": True},
+    }
+
+
+_NS_ARG = {"type": "string",
+           "pattern": "^[a-z0-9][a-z0-9-]{2,31}$",
+           "description": "Registry tenant namespace"}
+MCP_TOOLS = [
+    _tool("registry_status",
+          "Hosted receipt-registry status: version, uptime, "
+          "aggregate counts (settlements, tenant records, "
+          "namespaces, settled top-ups), pricing and links. "
+          "Aggregates only, no tenant or payer data. Use when "
+          "checking the registry is live or what it costs "
+          "before signing up.",
+          {}, []),
+    _tool("registry_counts",
+          "Aggregate settled-call counts per rail (Base, "
+          "Solana, XRPL, Cardano, Polygon) and total, over "
+          "24h/7d/30d/all-time windows. receipts_verified is "
+          "honestly null (verification is client-side). Use "
+          "when sizing real settled volume across the rails.",
+          {}, []),
+    _tool("rail_uptime",
+          "Live uptime snapshot of all five x402 rails plus "
+          "the receipt registry: per-service status, health "
+          "latency, endpoint count and version, probed via "
+          "GET /health and cached 60s. Current status only, "
+          "no historical percentage. Use when deciding "
+          "whether a rail is up before paying it. Same data "
+          "as https://manteclaw-x402-registry.fly.dev/uptime",
+          {"rail": {"type": "string",
+                    "enum": ["base", "solana", "xrpl",
+                             "cardano", "polygon",
+                             "registry"],
+                    "description": "Optional: only this "
+                                   "service"}}, []),
+    _tool("settlement_status_preview",
+          "Minimal public settlement lookup by receipt "
+          "call_id: found/settled, rail, resource, amount, "
+          "settlement hash and time. Never returns the "
+          "receipt or payer. This is the free preview already "
+          "served at /public/status. Use when you hold a "
+          "call_id and need a quick settled-or-not check. "
+          "Paid counterpart: GET /receipts/status/{call_id} "
+          "on any rail ($0.02 on Base) adds shared-registry "
+          "sync status and the full registry-backed verdict.",
+          {"call_id": {"type": "string", "maxLength": 128,
+                       "description": "call_id (UUID) from "
+                                      "a signed receipt"}},
+          ["call_id"]),
+    _tool("verify_tenant_receipt",
+          "Verify a receipt issued by a registry tenant "
+          "against that namespace's registered Ed25519 keys: "
+          "valid/invalid, key_id, and whether the call_id is "
+          "also stored in the registry. Tenant keys only, no "
+          "digest recomputation. Use when a service that "
+          "hosts its receipts here gave you a receipt and "
+          "its namespace. Paid counterpart: GET "
+          "/receipts/verify on any rail ($0.01 on Base) "
+          "verifies any issuer with strict parsing and "
+          "response/request/payment digest checks.",
+          {"namespace": _NS_ARG,
+           "receipt": {"description": "Base64 "
+                       "X-MANTECLAW-RECEIPT-style header "
+                       "value, or the receipt JSON object"}},
+          ["namespace", "receipt"]),
+    _tool("tenant_receipt_keys",
+          "A tenant namespace's registered Ed25519 receipt "
+          "public keys (key_id, public_key, registered "
+          "time), for verifying its receipts yourself. "
+          "Public keys only. Use when you want to verify "
+          "offline instead of calling verify_tenant_receipt.",
+          {"namespace": _NS_ARG}, ["namespace"]),
+    _tool("namespace_availability",
+          "Check whether a registry namespace name is "
+          "available to claim (3-32 chars, lowercase, "
+          "digits, hyphens; reserved names refused). "
+          "Read-only: creates nothing. Use when picking a "
+          "namespace before signup.",
+          {"namespace": _NS_ARG}, ["namespace"]),
+    _tool("registry_pricing_and_signup",
+          "Registry pricing and the exact signup path: 100 "
+          "records free once a wallet is bound via SIWE "
+          "(one free claim per wallet), then $1.00 USDC per "
+          "1,000 records via x402 top-up; API-first signup, "
+          "OpenAPI, SDK and docs links. This tool creates "
+          "nothing and never handles API keys. Use when "
+          "deciding whether to host your x402 settlement "
+          "records here.",
+          {}, []),
+]
+MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26",
+                 "2024-11-05")
+MCP_INSTRUCTIONS = (
+    "Free read-only tools for the Manteclaw x402 receipt "
+    "registry (hosted settlement records for x402 services: "
+    "100 records free on wallet bind, then $1.00 USDC per "
+    "1,000 records). No auth, no API keys accepted. For the "
+    "paid APIs (1,100+ endpoints across Base, Solana, XRPL, "
+    "Cardano, Polygon) see the rail catalogs; full receipt "
+    "verification and settlement status are paid endpoints "
+    "there. Registry docs: "
+    "https://manteclaw-x402-registry.fly.dev/docs")
+
+
+REGISTRY_BASE_URL = "https://manteclaw-x402-registry.fly.dev"
+
+
+def llms_txt():
+    return (
+        "# Manteclaw x402 Receipt Registry\n\n"
+        "> Hosted signed-receipt settlement registry for x402 "
+        "services: tenant namespaces, write-through settlement "
+        "records, fingerprint replay checks, payer-bound "
+        "retrieval, tenant receipt-key verification. 100 records "
+        "free once a wallet is bound via SIWE (one free claim per "
+        "wallet), then $1.00 USDC per 1,000 records via x402 "
+        "top-up.\n\n"
+        "## Docs and signup\n\n"
+        f"- Docs: {REGISTRY_BASE_URL}/docs\n"
+        f"- OpenAPI 3.1: {REGISTRY_BASE_URL}/openapi.json\n"
+        f"- Signup (interactive): {REGISTRY_BASE_URL}/signup\n"
+        "- API-first signup: POST /v1/signup, then POST "
+        "/v1/siwe/nonce (purpose=bind), personal_sign, POST "
+        "/v1/siwe/verify with X-Tenant-Key\n"
+        f"- Demo tenant: {REGISTRY_BASE_URL}/demo\n\n"
+        "## Machine-readable discovery\n\n"
+        f"- AI catalog: {REGISTRY_BASE_URL}"
+        "/.well-known/ai-catalog.json\n"
+        f"- MCP server card: {REGISTRY_BASE_URL}"
+        "/.well-known/mcp.json\n"
+        f"- MCP server (free, read-only, no key): "
+        f"{REGISTRY_BASE_URL}/mcp\n"
+        f"- Status: {REGISTRY_BASE_URL}/status\n"
+        f"- Uptime: {REGISTRY_BASE_URL}/uptime\n"
+        f"- Public counts: {REGISTRY_BASE_URL}/public/counts\n\n"
+        "## Notes\n\n"
+        "- Tenant record endpoints require X-Tenant-Key; "
+        "discovery, docs, status and counts are public.\n"
+        "- x402 endpoint catalogs for the five rails live on "
+        "the rail hosts, e.g. https://manteclaw-x402.fly.dev"
+        "/llms.txt\n")
+
+
+def robots_txt():
+    return ("User-agent: *\nAllow: /\n\n"
+            f"# Discovery: {REGISTRY_BASE_URL}/llms.txt\n"
+            f"# Docs: {REGISTRY_BASE_URL}/docs\n")
+
+
+def ai_catalog():
+    """ARD / AI-catalog discovery document (same shape as the
+    Base rail host's catalog: specVersion/host/entries)."""
+    return {
+        "specVersion": "1.0",
+        "host": {"displayName": "Manteclaw x402 Receipt Registry",
+                 "identifier": "manteclaw-x402-registry.fly.dev"},
+        "entries": [
+            {"identifier": "urn:ai:manteclaw-x402-registry"
+                           ".fly.dev:api:receipt-registry",
+             "displayName": "Manteclaw x402 Receipt Registry",
+             "type": "application/vnd.x402.api+json",
+             "url": f"{REGISTRY_BASE_URL}/docs",
+             "description": "Hosted settlement-record registry "
+                            "for x402 services: tenant "
+                            "namespaces, write-through records, "
+                            "fingerprint replay checks, "
+                            "payer-bound retrieval, tenant "
+                            "receipt-key verification. 100 "
+                            "records free on wallet bind (SIWE, "
+                            "one claim per wallet), then $1.00 "
+                            "USDC per 1,000 records via x402.",
+             "representativeQueries": [
+                 "x402 signed receipt registry settlement records",
+                 "replay check fingerprint x402 payments",
+                 "hosted receipt verification for x402 sellers"]},
+            {"identifier": "urn:ai:manteclaw-x402-registry"
+                           ".fly.dev:openapi:receipt-registry",
+             "displayName": "Receipt Registry OpenAPI 3.1 spec",
+             "type": "application/vnd.oai.openapi+json",
+             "url": f"{REGISTRY_BASE_URL}/openapi.json",
+             "description": "Machine-readable API spec: signup, "
+                            "SIWE wallet bind, tenant records, "
+                            "top-up, public counts/status.",
+             "representativeQueries": [
+                 "receipt registry API signup tenant namespace"]},
+            {"identifier": "urn:ai:manteclaw-x402-registry"
+                           ".fly.dev:mcp:receipt-registry",
+             "displayName": "Receipt Registry MCP server",
+             "type": "application/vnd.mcp.server+json",
+             "url": f"{REGISTRY_BASE_URL}/mcp",
+             "description": "Free read-only MCP tools (streamable "
+                            "HTTP, no key): registry status, "
+                            "counts, rail uptime, settlement "
+                            "status preview, tenant receipt "
+                            "verification, namespace availability.",
+             "representativeQueries": [
+                 "x402 registry status MCP tools no API key"]},
+        ],
+        "links": {"docs": f"{REGISTRY_BASE_URL}/docs",
+                  "openapi": f"{REGISTRY_BASE_URL}/openapi.json",
+                  "signup": f"{REGISTRY_BASE_URL}/signup",
+                  "status": f"{REGISTRY_BASE_URL}/status",
+                  "llms_txt": f"{REGISTRY_BASE_URL}/llms.txt",
+                  "mcp": f"{REGISTRY_BASE_URL}/mcp"},
+        "version": SERVICE_VERSION,
+    }
+
+
+def mcp_server_card():
+    return {
+        "name": "io.github.manteclaw/x402-receipt-registry",
+        "title": "Manteclaw x402 Receipt Registry",
+        "description": "Free read-only MCP tools for the "
+                       "hosted x402 receipt registry: status, "
+                       "counts, rail uptime, tenant receipt "
+                       "verification, namespace availability.",
+        "version": SERVICE_VERSION,
+        "websiteUrl": "https://manteclaw-x402-registry.fly.dev",
+        "repository": {
+            "url": "https://github.com/manteclaw/"
+                   "x402-shared-settlement-registry",
+            "source": "github"},
+        "remotes": [{"type": "streamable-http",
+                     "url": "https://manteclaw-x402-registry"
+                            ".fly.dev/mcp"}],
+        "tools": [t["name"] for t in MCP_TOOLS],
+    }
+
+
+def _mcp_call(name, args):
+    """Returns (result_dict, is_error). Public reads only."""
+    if not isinstance(args, dict):
+        return {"error": "arguments_must_be_an_object"}, True
+    if name == "registry_status":
+        now = time.time()
+        return {"ok": True, "version": SERVICE_VERSION,
+                "uptime_seconds": int(now - STARTED_EPOCH),
+                "started_at": _iso(STARTED_EPOCH),
+                "generated_at": _iso(now),
+                "counts": STORE.service_status(),
+                "pricing": {
+                    "free_records": Store.TENANT_RECORD_QUOTA,
+                    "free_rule": "100 free on wallet bind "
+                                 "(SIWE), one claim per "
+                                 "wallet",
+                    "topup_usdc": "1.00",
+                    "topup_records": Store.TOPUP_RECORDS},
+                "links": {
+                    "signup": "https://manteclaw-x402-registry"
+                              ".fly.dev/signup",
+                    "docs": "https://manteclaw-x402-registry"
+                            ".fly.dev/docs",
+                    "openapi": "https://manteclaw-x402-registry"
+                               ".fly.dev/openapi.json",
+                    "uptime": "https://manteclaw-x402-registry"
+                              ".fly.dev/uptime"}}, False
+    if name == "registry_counts":
+        out = STORE.public_counts()
+        out["generated_at"] = _iso(time.time())
+        out["notes"] = [
+            "receipts_verified is null: verification is "
+            "client-side and not observable here.",
+            "Aggregates only: no payer, fingerprint or "
+            "receipt data."]
+        return out, False
+    if name == "rail_uptime":
+        snap = uptime_snapshot()
+        rail = args.get("rail")
+        if rail:
+            snap = dict(snap, services=[
+                s for s in snap["services"]
+                if s["rail"] == rail])
+            if not snap["services"]:
+                return {"error": "unknown_rail",
+                        "rail": rail}, True
+        return snap, False
+    if name == "settlement_status_preview":
+        cid = str(args.get("call_id") or "").strip()[:128]
+        if not cid:
+            return {"error": "call_id_required"}, True
+        out = STORE.public_status(cid)
+        if out is None:
+            return {"found": False, "call_id": cid,
+                    "settled": False,
+                    "note": "No settlement with this call_id "
+                            "in the shared registry; it may "
+                            "not have settled or may predate "
+                            "the registry (Dec 19, 2026). "
+                            "Full verdict: paid GET "
+                            "/receipts/status/{call_id} on "
+                            "any rail."}, False
+        return out, False
+    if name in ("verify_tenant_receipt", "tenant_receipt_keys",
+                "namespace_availability"):
+        ns = str(args.get("namespace") or "").strip()
+        if name == "namespace_availability":
+            if (not re.match(r"^[a-z0-9][a-z0-9-]{2,31}$", ns)
+                    or ns in Handler._RESERVED_NS):
+                return {"namespace": ns, "available": False,
+                        "reason": "invalid_or_reserved",
+                        "suggestions": (
+                            Handler._ns_suggestions(ns)
+                            if re.match(
+                                r"^[a-z0-9][a-z0-9-]{2,31}$", ns)
+                            else [])}, False
+            taken = STORE.tenant_exists(ns)
+            return {"namespace": ns, "available": not taken,
+                    "reason": "taken" if taken else None,
+                    "suggestions": (Handler._ns_suggestions(ns)
+                                    if taken else []),
+                    "signup": "POST /v1/signup "
+                              "{\"namespace\": \"" + ns
+                              + "\"} then bind a wallet "
+                              "(SIWE) to unlock 100 free "
+                              "records"}, False
+        if not STORE.tenant_exists(ns):
+            return {"error": "namespace_not_found",
+                    "namespace": ns}, True
+        if name == "tenant_receipt_keys":
+            return {"namespace": ns,
+                    "keys": STORE.tenant_receipt_keys(ns)}, False
+        raw = args.get("receipt")
+        if isinstance(raw, str) and len(raw) > 16384:
+            return {"error": "receipt_too_large"}, True
+        receipt = raw if isinstance(raw, dict) else None
+        if receipt is None and isinstance(raw, str):
+            decoded = _b64_any(raw.strip())
+            if decoded is not None:
+                try:
+                    receipt = json.loads(
+                        decoded.decode("utf-8"))
+                except Exception:
+                    receipt = None
+        if not isinstance(receipt, dict):
+            return {"error": "receipt_required",
+                    "rule": "receipt as base64 header value "
+                            "or JSON object"}, True
+        return STORE.tenant_verify_receipt(ns, receipt), False
+    if name == "registry_pricing_and_signup":
+        return {
+            "pricing": "100 records free once a wallet is "
+                       "bound (SIWE; one free claim per "
+                       "wallet across namespaces), then "
+                       "$1.00 USDC per 1,000 records via "
+                       "x402 top-up. No card, no "
+                       "subscription.",
+            "signup_api_first": [
+                "POST /v1/signup {namespace} -> api_key "
+                "(shown once, hash stored)",
+                "POST /v1/siwe/nonce {namespace, address, "
+                "purpose:'bind'} -> message to "
+                "personal_sign (EIP-191)",
+                "POST /v1/siwe/verify with X-Tenant-Key "
+                "-> wallet bound, 100 free unlocked",
+                "POST /v1/tenants/{namespace}/records "
+                "with X-Tenant-Key (+ optional "
+                "Idempotency-Key)"],
+            "signup_page": "https://manteclaw-x402-registry"
+                           ".fly.dev/signup",
+            "docs": "https://manteclaw-x402-registry.fly.dev"
+                    "/docs",
+            "openapi": "https://manteclaw-x402-registry"
+                       ".fly.dev/openapi.json",
+            "sdk": "https://github.com/manteclaw/"
+                   "x402-receipt-registry-client",
+            "note": "Keep the API key server-side; it is "
+                    "never accepted over MCP."}, False
+    return {"error": "unknown_tool", "tool": name}, True
+
+
+def mcp_handle(obj):
+    """One JSON-RPC message -> (http_status, response|None)."""
+    if not isinstance(obj, dict):
+        return 400, {"jsonrpc": "2.0", "id": None, "error": {
+            "code": -32600, "message": "Invalid Request"}}
+    method = obj.get("method")
+    mid = obj.get("id")
+    params = obj.get("params") or {}
+    if not isinstance(method, str):
+        return 400, {"jsonrpc": "2.0", "id": mid, "error": {
+            "code": -32600, "message": "Invalid Request"}}
+    if mid is None:  # notification: accept, no response body
+        return 202, None
+
+    def ok(result):
+        return 200, {"jsonrpc": "2.0", "id": mid,
+                     "result": result}
+    if method == "initialize":
+        want = params.get("protocolVersion")
+        return ok({
+            "protocolVersion": (want if want in MCP_PROTOCOLS
+                                else "2025-03-26"),
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {
+                "name": "manteclaw-x402-registry",
+                "title": "Manteclaw x402 Receipt Registry",
+                "version": SERVICE_VERSION},
+            "instructions": MCP_INSTRUCTIONS})
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": MCP_TOOLS})
+    if method == "prompts/list":
+        return ok({"prompts": []})
+    if method == "resources/list":
+        return ok({"resources": []})
+    if method == "resources/templates/list":
+        return ok({"resourceTemplates": []})
+    if method == "tools/call":
+        result, is_error = _mcp_call(
+            params.get("name"), params.get("arguments") or {})
+        return ok({
+            "content": [{"type": "text",
+                         "text": json.dumps(result)}],
+            "structuredContent": result,
+            "isError": is_error})
+    return 200, {"jsonrpc": "2.0", "id": mid, "error": {
+        "code": -32601,
+        "message": f"Method not found: {method}"}}
+
+
+MCP_INFO_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manteclaw x402 Receipt Registry — MCP server</title>
+<meta name="description" content="Free read-only MCP server for the hosted Manteclaw x402 receipt registry: status, counts, rail uptime, tenant receipt verification, namespace availability. Streamable HTTP, no auth.">
+<style>body{margin:0;background:#0d1117;color:#e6edf3;font:16px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}main{max-width:860px;margin:0 auto;padding:32px 18px 64px}h1{font-size:28px;margin:0 0 6px}.sub,.mut{color:#8b949e}a{color:#58a6ff}code,pre{font:13px ui-monospace,Menlo,Consolas,monospace;background:#161b22;padding:1px 5px;border-radius:4px}pre{padding:14px;overflow-x:auto}li{margin:6px 0}</style>
+</head><body><main>
+<h1>Receipt Registry — MCP server</h1>
+<p class="sub">Free, read-only MCP tools for the hosted Manteclaw x402 receipt registry. Streamable HTTP at <code>https://manteclaw-x402-registry.fly.dev/mcp</code> — no auth, no API key (keys are never accepted here). Server card: <a href="/.well-known/mcp.json">/.well-known/mcp.json</a> · <a href="/uptime">rail uptime</a> · <a href="/docs">registry docs</a> · <a href="/signup">signup</a> (100 records free on wallet bind, then $1.00 USDC per 1,000).</p>
+<h2>Tools</h2>
+<ul>
+<li><code>registry_status</code> — version, aggregate counts, pricing</li>
+<li><code>registry_counts</code> — settled counts per rail (Base, Solana, XRPL, Cardano, Polygon)</li>
+<li><code>rail_uptime</code> — live health of all five rails + registry</li>
+<li><code>settlement_status_preview</code> — minimal settled-or-not lookup by call_id (full verdict is a paid rail endpoint)</li>
+<li><code>verify_tenant_receipt</code> — verify a tenant-issued receipt against its registered Ed25519 keys</li>
+<li><code>tenant_receipt_keys</code> — a namespace's registered public keys</li>
+<li><code>namespace_availability</code> — is a namespace free to claim?</li>
+<li><code>registry_pricing_and_signup</code> — pricing + exact API-first signup steps</li>
+</ul>
+<h2>Connect</h2>
+<pre>{"mcpServers": {"manteclaw-x402-registry": {"url": "https://manteclaw-x402-registry.fly.dev/mcp"}}}</pre>
+<p class="mut">More free tools: <a href="https://manteclaw-mcp-lite.fly.dev/mcp">Manteclaw MCP Lite</a> (100 discovery tools). Paid APIs: 1,100+ endpoints across the five rail catalogs, linked from <a href="/uptime">/uptime</a>.</p>
+</main></body></html>"""
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -223,19 +6105,159 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # keep logs quiet
         pass
 
-    def _send(self, code, obj):
+    _rate_headers = None
+
+    def _send(self, code, obj, extra_headers=None):
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        merged = dict(self._rate_headers or {})
+        merged.update(extra_headers or {})
+        for k, v in merged.items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_402_topup(self, namespace, error="Payment required"):
+        req = topup_requirements(namespace)
+        body = {
+            "x402Version": 2, "error": error,
+            "resource": {
+                "url": ("https://manteclaw-x402-registry.fly.dev"
+                        f"/v1/tenants/{namespace}/topup"),
+                "description": (
+                    "Top up receipt-registry record allowance: "
+                    "$1.00 USDC per 1,000 records (Base). Free "
+                    "beta: 100 records once a wallet is bound "
+                    "(one free claim per wallet). Retry "
+                    "this POST with PAYMENT-SIGNATURE and your "
+                    "X-Tenant-Key; settlement credits +1,000 "
+                    "records exactly once."),
+                "mimeType": "application/json"},
+            "accepts": [req],
+            "allowance": STORE.tenant_allowance(namespace),
+        }
+        hdr = base64.b64encode(json.dumps(body).encode()).decode()
+        return self._send(402, body,
+                          {"PAYMENT-REQUIRED": hdr})
+
+    def _send_html(self, html, cache="public, max-age=300"):
+        body = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; "
+            "connect-src 'self' https://manteclaw-x402.fly.dev; "
+            "img-src 'self' data:; base-uri 'none'; "
+            "form-action 'none'; frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_text(self, text):
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "public, max-age=300")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_svg(self, svg):
+        body = svg.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         "image/svg+xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        # Short cache: count stays near-live, hotlinking a
+        # seller page does not hammer the registry.
+        self.send_header("Cache-Control", "public, max-age=300")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy", "default-src 'none'; "
+            "style-src 'unsafe-inline'; sandbox")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_empty(self, code, extra_headers=None):
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        merged = dict(self._rate_headers or {})
+        merged.update(extra_headers or {})
+        for k, v in merged.items():
+            self.send_header(k, v)
+        self.end_headers()
+
+    _public_hits = {}
+
+    def _rate_check(self, bucket, key, limit, window):
+        """Sliding-window check. Returns (ok, retry_after).
+        Sets X-RateLimit-* headers for the next _send so
+        agents can pace themselves before hitting a 429."""
+        now = time.time()
+        hits = [t for t in bucket.get(key, [])
+                if now - t < window]
+        if len(hits) >= limit:
+            bucket[key] = hits
+            retry = max(1, int(hits[0] + window - now) + 1)
+            self._rate_headers = {
+                "X-RateLimit-Limit": str(limit),
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(int(hits[0] + window)),
+                "Retry-After": str(retry)}
+            return (False, retry)
+        hits.append(now)
+        bucket[key] = hits
+        self._rate_headers = {
+            "X-RateLimit-Limit": str(limit),
+            "X-RateLimit-Remaining": str(limit - len(hits)),
+            "X-RateLimit-Reset": str(int(hits[0] + window))}
+        return (True, 0)
+
+    def _send_rate_limited(self, scope, retry, error="rate_limited"):
+        lim = RATE_LIMITS[scope]
+        return self._send(429, {
+            "error": error, "scope": scope,
+            "limit": lim["limit"],
+            "window_seconds": lim["window_seconds"],
+            "retry_after_seconds": retry,
+            "note": "Back off Retry-After seconds and retry; "
+                    "record writes are idempotent by "
+                    "fingerprint / Idempotency-Key."})
+
+    def _public_rate_ok(self):
+        ip = self.client_address[0] if self.client_address else "?"
+        ok, retry = self._rate_check(
+            self._public_hits, ip,
+            RATE_LIMITS["public"]["limit"],
+            RATE_LIMITS["public"]["window_seconds"])
+        self._last_retry = retry
+        return ok
+
+    def _bearer_token(self):
+        auth = self.headers.get("Authorization") or ""
+        scheme, _, token = auth.partition(" ")
+        if scheme.lower() != "bearer":
+            return ""
+        return token.strip()
 
     def _authed(self):
         if not SECRET:
             return False
         presented = self.headers.get("X-Registry-Secret") or ""
-        return hmac.compare_digest(presented, SECRET)
+        if hmac.compare_digest(presented, SECRET):
+            return True
+        # Bearer alias (Alex approved Dec 22, 2026): same secret,
+        # constant-time compare, no weakening.
+        return hmac.compare_digest(self._bearer_token(), SECRET)
 
     def _body(self):
         try:
@@ -249,14 +6271,918 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return obj if isinstance(obj, dict) else None
 
+    _RESERVED_NS = frozenset({
+        "manteclaw", "admin", "api", "public", "health",
+        "registry", "docs", "receipts", "v1", "www", "root",
+        "support", "billing", "system", "internal", "tenant",
+        "tenants", "signup", "lookup", "status", "counts",
+        "demo", "sample", "demo-example"})
+    _NS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,31}$")
+
+    @classmethod
+    def _ns_suggestions(cls, ns, limit=5):
+        """Available similar names for a taken/reserved ns
+        (Alex Dec 23, 2026). Variants only; each verified
+        available (valid, unreserved, unclaimed) at response
+        time. Availability is already publicly checkable, so
+        this leaks nothing new; existing rate limits apply."""
+        base = ns.strip("-")[:24] or "namespace"
+        cands = [base + "-app", base + "-x402", "get-" + base,
+                 base + "-hq", base + "-1", base + "-api",
+                 "try-" + base, base + "-dev", base + "-2",
+                 base + "-io", "use-" + base, base + "-registry",
+                 base + "-3", base + "-01", base + "-labs"]
+        out = []
+        for c in cands:
+            c = c[:32].strip("-")
+            if (c != ns and c not in out
+                    and cls._NS_RE.match(c)
+                    and c not in cls._RESERVED_NS
+                    and not STORE.tenant_exists(c)):
+                out.append(c)
+                if len(out) >= limit:
+                    break
+        return out
+    _tenant_hits = {}
+    _signup_hits = {}
+
+    def _rate_ok(self, bucket, key, limit, window):
+        ok, retry = self._rate_check(bucket, key, limit, window)
+        self._last_retry = retry
+        return ok
+
+    def _tenant_route(self, path):
+        # /v1/tenants/{namespace}/{action}
+        parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[0] == "v1" \
+                and parts[1] == "tenants":
+            return parts[2], parts[3]
+        return None, None
+
+    def _tenant_authed(self, namespace):
+        presented = self.headers.get("X-Tenant-Key") or ""
+        if STORE.tenant_authed(namespace, presented):
+            return True
+        # Bearer alias (Alex approved Dec 22, 2026): same tenant
+        # key, hashed + constant-time compared in tenant_authed.
+        return STORE.tenant_authed(namespace, self._bearer_token())
+
+    def _tenant_key_or_session(self, namespace):
+        return self._tenant_authed(namespace) or STORE.session_authed(
+            namespace, self.headers.get("X-Tenant-Session") or "")
+
+    def _topup(self, namespace):
+        # Drain any body so keep-alive stays sane.
+        try:
+            _n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            _n = 0
+        if _n > 0:
+            self.rfile.read(_n)
+        sig = (self.headers.get("PAYMENT-SIGNATURE")
+               or self.headers.get("X-PAYMENT") or "")
+        if not sig:
+            return self._send_402_topup(namespace)
+        try:
+            payload = json.loads(base64.b64decode(sig).decode())
+        except Exception:
+            return self._send(400, {
+                "error": "invalid_payment_signature_header"})
+        if not isinstance(payload, dict):
+            return self._send(400, {
+                "error": "invalid_payment_signature_header"})
+        req = topup_requirements(namespace)
+        accepted = payload.get("accepted") or {}
+        for k in ("scheme", "network", "asset", "amount", "payTo"):
+            if str(accepted.get(k, "")).lower() != str(req[k]).lower():
+                return self._send_402_topup(
+                    namespace,
+                    error=f"payment_requirements_mismatch: {k}")
+        auth = ((payload.get("payload") or {})
+                .get("authorization") or {})
+        payer = auth.get("from")
+        fingerprint = hashlib.sha256(json.dumps(
+            payload, sort_keys=True,
+            separators=(",", ":")).encode()).hexdigest()
+        if not STORE.claim_topup(namespace, fingerprint, payer):
+            return self._send(409, {
+                "error": "payment_replay_refused",
+                "note": "This payment already credited (or is "
+                        "crediting) an allowance; settlements "
+                        "are single-use.",
+                "allowance": STORE.tenant_allowance(namespace)})
+        verify = facilitator_call("/verify", payload, req)
+        if not verify.get("isValid"):
+            STORE.fail_topup(fingerprint)
+            return self._send_402_topup(
+                namespace,
+                error="payment_invalid: "
+                      + str(verify.get("invalidReason")
+                            or verify.get("errorReason")
+                            or "verify_failed"))
+        settle = facilitator_call("/settle", payload, req)
+        if not settle.get("success"):
+            # Keep the pending claim: settlement outcome may be
+            # uncertain; never double-credit on retry.
+            return self._send(502, {
+                "error": "settlement_failed",
+                "reason": str(settle.get("errorReason")
+                              or "unknown"),
+                "note": "No allowance credited. If the payment "
+                        "settled on-chain, contact "
+                        "manteclaw@proton.me with the tx hash; "
+                        "do not pay again with a new payment "
+                        "until reconciled."})
+        tx = settle.get("transaction")
+        if not STORE.settle_topup(namespace, fingerprint, tx):
+            return self._send(409, {
+                "error": "payment_replay_refused"})
+        return self._send(200, {
+            "topped_up": True,
+            "records_credited": Store.TOPUP_RECORDS,
+            "amount_usdc": "1.00",
+            "settlement_hash": tx,
+            "payer": settle.get("payer") or payer,
+            "allowance": STORE.tenant_allowance(namespace)})
+
+
+    # --- Weekly dataset subscription (Dec 23, 2026) ---
+    def _send_bytes(self, code, body, content_type, filename):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header(
+            "Content-Disposition",
+            f'attachment; filename="{filename}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        merged = dict(self._rate_headers or {})
+        for k, v in merged.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _dataset_issue_token(self, payer, week, call_id):
+        token = _secrets.token_urlsafe(32)
+        expires = time.time() + DATASET_TOKEN_TTL_SECONDS
+        STORE.dataset_create_token(
+            hashlib.sha256(token.encode()).hexdigest(),
+            payer, week, call_id, expires)
+        return {
+            "download_url": f"{DATASET_BASE_URL}"
+                            f"/datasets/weekly/download/"
+                            f"{token}",
+            "download_expires_at": datetime.fromtimestamp(
+                expires, tz=timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"),
+            "download_note": "Single-use, expires in 15 "
+                             "minutes. Max 5 completed "
+                             "downloads per payer per drop; "
+                             "re-download via the challenge/"
+                             "download endpoints with a "
+                             "personal_sign from the payer "
+                             "wallet.",
+        }
+
+    def _send_402_dataset(self, kind, week,
+                          error="Payment required"):
+        req = dataset_requirements(kind, week)
+        if kind == "pass":
+            url = f"{DATASET_BASE_URL}/datasets/weekly/pass-4w"
+            desc = ("4-week pass for the Manteclaw weekly "
+                    "dataset drop (synthetic agent endpoint "
+                    "pricing/conversion benchmarks, 1,800 "
+                    "rows/drop, fresh seed weekly): $12.00 "
+                    "USDC via x402 on Base, entitlement for "
+                    "every drop released within 28 days of "
+                    "settlement, no auto-renewal. Retry with "
+                    "PAYMENT-SIGNATURE.")
+            price = "12.00"
+        else:
+            d = DATASET_DROPS[week]
+            url = f"{DATASET_BASE_URL}/datasets/weekly/{week}"
+            desc = (f"{d['title']} ({week}): {d['rows']} "
+                    "synthetic modeled rows (CSV+JSON+README "
+                    "ZIP), seed documented in README. $4.00 "
+                    "USDC via x402 on Base. Retry with "
+                    "PAYMENT-SIGNATURE; settlement returns a "
+                    "signed receipt + single-use 15-minute "
+                    "download URL. Free 25-row sample: "
+                    f"{url}/sample")
+            price = "4.00"
+        body = {
+            "x402Version": 2, "error": error,
+            "resource": {"url": url, "description": desc,
+                         "mimeType": "application/json"},
+            "accepts": [req],
+            "price_usdc": price,
+            "offers": {
+                "pay_per_drop_usdc": "4.00",
+                "pass_4w_usdc": "12.00",
+                "pass_4w_url": f"{DATASET_BASE_URL}"
+                               "/datasets/weekly/pass-4w",
+                "pass_note": "4-week pass covers every drop "
+                             "released within 28 days; no "
+                             "auto-renewal.",
+                "catalog_url": f"{DATASET_BASE_URL}"
+                               "/datasets/weekly",
+            },
+            "synthetic": True,
+        }
+        if week in DATASET_DROPS:
+            body["sample_url"] = (
+                f"{DATASET_BASE_URL}/datasets/weekly/"
+                f"{week}/sample")
+            body["week"] = week
+        hdr = base64.b64encode(
+            json.dumps(body).encode()).decode()
+        return self._send(402, body,
+                          {"PAYMENT-REQUIRED": hdr})
+
+    def _dataset_pay(self, kind, week):
+        """kind: drop (week set) | pass (week = latest drop
+        for the immediate download URL). Unpaid -> 402;
+        PAYMENT-SIGNATURE -> facilitator verify+settle ->
+        entitlement record + signed receipt + download URL.
+        Mirrors _topup's single-use claim discipline."""
+        sig = (self.headers.get("PAYMENT-SIGNATURE")
+               or self.headers.get("X-PAYMENT") or "")
+        if not sig:
+            return self._send_402_dataset(kind, week)
+        try:
+            payload = json.loads(base64.b64decode(sig).decode())
+        except Exception:
+            return self._send(400, {
+                "error": "invalid_payment_signature_header"})
+        if not isinstance(payload, dict):
+            return self._send(400, {
+                "error": "invalid_payment_signature_header"})
+        req = dataset_requirements(kind, week)
+        accepted = payload.get("accepted") or {}
+        for k in ("scheme", "network", "asset", "amount",
+                  "payTo"):
+            if str(accepted.get(k, "")).lower() \
+                    != str(req[k]).lower():
+                return self._send_402_dataset(
+                    kind, week,
+                    error="payment_requirements_mismatch: "
+                          + k)
+        auth = ((payload.get("payload") or {})
+                .get("authorization") or {})
+        payer = auth.get("from")
+        if not payer or not re.match(
+                r"^0x[0-9a-fA-F]{40}$", str(payer)):
+            return self._send_402_dataset(
+                kind, week, error="payment_invalid: payer")
+        resource = ("/datasets/weekly/pass-4w"
+                    if kind == "pass"
+                    else f"/datasets/weekly/drop/{week}")
+        fingerprint = hashlib.sha256(json.dumps(
+            payload, sort_keys=True,
+            separators=(",", ":")).encode()).hexdigest()
+        if not STORE.dataset_claim_payment(
+                fingerprint, payer, resource, req["amount"]):
+            return self._send(409, {
+                "error": "payment_replay_refused",
+                "note": "This payment already bought (or is "
+                        "buying) an entitlement; settlements "
+                        "are single-use. Re-download via the "
+                        "challenge/download endpoints."})
+        verify = facilitator_call("/verify", payload, req)
+        if not verify.get("isValid"):
+            STORE.dataset_fail_payment(fingerprint)
+            return self._send_402_dataset(
+                kind, week,
+                error="payment_invalid: "
+                      + str(verify.get("invalidReason")
+                            or verify.get("errorReason")
+                            or "verify_failed"))
+        settle = facilitator_call("/settle", payload, req)
+        if not settle.get("success"):
+            return self._send(502, {
+                "error": "settlement_failed",
+                "reason": str(settle.get("errorReason")
+                              or "unknown"),
+                "note": "No entitlement credited. If the "
+                        "payment settled on-chain, contact "
+                        "manteclaw@proton.me with the tx "
+                        "hash; do not pay again with a new "
+                        "payment until reconciled."})
+        tx = settle.get("transaction")
+        if not STORE.dataset_settle_payment(fingerprint, tx):
+            return self._send(409, {
+                "error": "payment_replay_refused"})
+        payer = settle.get("payer") or payer
+        now = datetime.now(timezone.utc)
+        ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        call_id = str(uuid.uuid4())
+        receipt = {
+            "version": 2,
+            "kind": "dataset_entitlement",
+            "call_id": call_id,
+            "ts": ts,
+            "network": "eip155:8453",
+            "resource": resource,
+            "payer": payer,
+            "amount_usdc": ("12.00" if kind == "pass"
+                            else "4.00"),
+            "asset": req["asset"],
+            "pay_to": req["payTo"],
+            "settlement_hash": tx,
+            "issuer": "manteclaw-x402-registry",
+            "public_key":
+                dataset_receipt_public_key_b64(),
+        }
+        if kind == "pass":
+            receipt["pass_expires"] = (
+                now + timedelta(days=DATASET_PASS_DAYS)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            receipt["week"] = week
+        dataset_sign_receipt(receipt)
+        STORE.record({
+            "fingerprint": fingerprint,
+            "settlement_hash": tx,
+            "call_id": call_id,
+            "ts": ts,
+            "network": "eip155:8453",
+            "resource": resource,
+            "rail": "base",
+            "receipt": base64.b64encode(
+                json.dumps(receipt).encode()).decode(),
+            "payer": payer,
+            "settlement_time": ts,
+        })
+        out = {
+            "entitled": True,
+            "via": "pass_4w" if kind == "pass"
+                   else "pay_per_drop",
+            "week": week,
+            "payer": payer,
+            "amount_usdc": receipt["amount_usdc"],
+            "settlement_hash": tx,
+            "call_id": call_id,
+            "receipt": receipt,
+            "redownload": "POST /datasets/weekly/<week>/"
+                          "challenge {payer} -> personal_sign"
+                          " -> POST /datasets/weekly/<week>"
+                          "/download {payer, nonce, "
+                          "signature}",
+        }
+        if kind == "pass":
+            out["pass_expires"] = receipt["pass_expires"]
+        out.update(self._dataset_issue_token(
+            payer, week, call_id))
+        return self._send(200, out)
+
+    def _dataset_challenge(self, week):
+        body = self._body() or {}
+        payer = str(body.get("payer") or "")
+        if not re.match(r"^0x[0-9a-fA-F]{40}$", payer):
+            return self._send(400, {
+                "error": "payer_required",
+                "note": "POST {\"payer\": \"0x...\"} with "
+                        "the wallet that paid."})
+        nonce = _secrets.token_hex(16)
+        expires = time.time() + DATASET_CHALLENGE_TTL_SECONDS
+        expires_iso = datetime.fromtimestamp(
+            expires, tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+        message = (
+            f"{SIWE_DOMAIN} wants you to prove wallet "
+            "ownership for a dataset download.\n\n"
+            f"Payer: {payer}\nWeek: {week}\n"
+            f"Nonce: {nonce}\nExpires: {expires_iso}\n\n"
+            "Signing is free; no transaction, no gas. This "
+            "signature only releases a single-use download "
+            "link for an entitlement already paid by this "
+            "wallet.")
+        STORE.dataset_create_challenge(
+            nonce, payer, week, message, expires)
+        return self._send(200, {
+            "message": message, "nonce": nonce,
+            "expires_at": expires_iso,
+            "sign_with": "EIP-191 personal_sign",
+            "then": f"POST /datasets/weekly/{week}/download "
+                    "{\"payer\", \"nonce\", \"signature\"}"})
+
+    def _dataset_download_issue(self, week):
+        body = self._body() or {}
+        payer = str(body.get("payer") or "")
+        nonce = str(body.get("nonce") or "")
+        signature = str(body.get("signature") or "")
+        if not payer or not nonce or not signature:
+            return self._send(400, {
+                "error": "payer_nonce_signature_required"})
+        challenge, replayed = \
+            STORE.dataset_consume_challenge(nonce)
+        if challenge is None:
+            return self._send(403, {
+                "error": "challenge_replayed" if replayed
+                         else "challenge_unknown",
+                "note": "Request a fresh challenge."})
+        if time.time() > challenge["expires_epoch"]:
+            return self._send(403, {
+                "error": "challenge_expired",
+                "note": "Request a fresh challenge."})
+        if challenge["week"] != week or \
+                challenge["payer"] != payer.lower():
+            return self._send(403, {
+                "error": "challenge_mismatch"})
+        recovered = recover_address(
+            challenge["message"], signature)
+        if not recovered or recovered.lower() != payer.lower():
+            return self._send(403, {
+                "error": "payer_mismatch",
+                "note": "Entitlement is payer-bound; sign "
+                        "with the wallet that paid."})
+        gate = dataset_entitlement(
+            STORE.dataset_entitlements(payer), payer, week,
+            downloads_used=STORE.dataset_downloads_used(
+                payer, week))
+        if not gate["ok"]:
+            if gate["reason"] == "download_limit":
+                return self._send(403, {
+                    "error": "download_limit",
+                    "note": "Max 5 completed downloads per "
+                            "payer per drop; contact "
+                            "manteclaw@proton.me for "
+                            "reissue."})
+            return self._send_402_dataset(
+                "drop", week,
+                error="no_entitlement: " + gate["reason"])
+        out = {"entitled": True, "via": gate["via"],
+               "week": week, "payer": payer,
+               "downloads_used":
+                   STORE.dataset_downloads_used(payer, week),
+               "max_downloads": DATASET_MAX_DOWNLOADS}
+        if gate.get("expires"):
+            out["pass_expires"] = gate["expires"]
+        out.update(self._dataset_issue_token(
+            payer, week, gate.get("call_id")))
+        return self._send(200, out)
+
+    def _dataset_redeem(self, token):
+        status, info = STORE.dataset_redeem_token(
+            hashlib.sha256(token.encode()).hexdigest(),
+            DATASET_MAX_DOWNLOADS)
+        if status != "ok":
+            code = 404 if status == "unknown" else 403
+            return self._send(code, {
+                "error": "download_" + status,
+                "note": "Download links are single-use and "
+                        "expire in 15 minutes; request a new "
+                        "one via the challenge/download "
+                        "endpoints (max 5 completed "
+                        "downloads per payer per drop)."})
+        week = info["week"]
+        drop = DATASET_DROPS[week]
+        body = dataset_zip_bytes(week, [
+            f"Licensed copy: week {week}, call_id "
+            f"{info['call_id']}, payer {info['payer']}.",
+            "Watermarked README: this copy is bound to the "
+            "entitlement above. License: use in your own "
+            "analysis/products; do not resell the raw "
+            "dataset.",
+            "Synthetic data, disclosed above. Weekly "
+            f"series + re-downloads: {DATASET_BASE_URL}"
+            "/datasets/weekly",
+        ])
+        return self._send_bytes(
+            200, body, "application/zip", drop["zip_name"])
+
+    def _dataset_get(self, path):
+        """All GET /datasets/weekly* routes. Returns True if
+        handled."""
+        if path == "/datasets/weekly":
+            if not self._public_rate_ok():
+                self._send_rate_limited(
+                    "public", self._last_retry)
+                return True
+            self._send(200, dataset_catalog(), {
+                "Cache-Control": "public, max-age=300"})
+            return True
+        m = re.match(
+            r"^/datasets/weekly/download/([^/]+)$", path)
+        if m:
+            if not self._public_rate_ok():
+                self._send_rate_limited(
+                    "public", self._last_retry)
+                return True
+            self._dataset_redeem(m.group(1))
+            return True
+        if path == "/datasets/weekly/pass-4w":
+            if not self._public_rate_ok():
+                self._send_rate_limited(
+                    "public", self._last_retry)
+                return True
+            self._dataset_pay("pass", dataset_latest_week())
+            return True
+        m = re.match(
+            r"^/datasets/weekly/([^/]+)"
+            r"(/sample(\.csv|\.json)?)?$", path)
+        if m:
+            week, sample, ext = m.group(1), m.group(2), \
+                m.group(3)
+            if week not in DATASET_DROPS:
+                self._send(404, {
+                    "error": "drop_not_found",
+                    "available_weeks":
+                        sorted(DATASET_DROPS, reverse=True),
+                    "catalog_url": f"{DATASET_BASE_URL}"
+                                   "/datasets/weekly"})
+                return True
+            if not self._public_rate_ok():
+                self._send_rate_limited(
+                    "public", self._last_retry)
+                return True
+            drop = DATASET_DROPS[week]
+            if sample and ext == ".csv":
+                self._send_bytes(
+                    200,
+                    _dataset_blob(
+                        drop,
+                        "sample/" + drop["sample_csv_name"]),
+                    "text/csv", drop["sample_csv_name"])
+            elif sample and ext == ".json":
+                self._send_bytes(
+                    200,
+                    _dataset_blob(
+                        drop,
+                        "sample/" + drop["sample_json_name"]),
+                    "application/json",
+                    drop["sample_json_name"])
+            elif sample:
+                self._send_bytes(
+                    200, dataset_sample_zip_bytes(week),
+                    "application/zip",
+                    drop["zip_name"].replace(
+                        ".zip", "-sample.zip"))
+            else:
+                self._dataset_pay("drop", week)
+            return True
+        return False
+
+    def _dataset_post(self, path):
+        """POST challenge/download routes. True if handled."""
+        m = re.match(
+            r"^/datasets/weekly/([^/]+)/(challenge|download)$",
+            path)
+        if not m:
+            return False
+        week, action = m.group(1), m.group(2)
+        if week not in DATASET_DROPS:
+            # Drain body for keep-alive sanity.
+            self._body()
+            self._send(404, {
+                "error": "drop_not_found",
+                "available_weeks":
+                    sorted(DATASET_DROPS, reverse=True)})
+            return True
+        if not self._public_rate_ok():
+            self._body()
+            self._send_rate_limited(
+                "public", self._last_retry)
+            return True
+        if action == "challenge":
+            self._dataset_challenge(week)
+        else:
+            self._dataset_download_issue(week)
+        return True
+
+
     def do_GET(self):
+        self._rate_headers = None
+        self._last_retry = 0
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         if path == "/health":
             return self._send(200, {
                 "ok": True,
-                "service": "x402 shared settlement registry",
+                "service": "Manteclaw x402 shared settlement registry",
             })
+        # Public discovery (Dec 23, 2026): probes for these must
+        # never hit the auth catch-all below (401) -- serve them,
+        # and answer unknown /.well-known/* with a proper 404.
+        if path == "/llms.txt":
+            return self._send_text(llms_txt())
+        if path == "/robots.txt":
+            return self._send_text(robots_txt())
+        if path in ("/.well-known/ai-catalog.json",
+                    "/.well-known/ard.json"):
+            return self._send(200, ai_catalog(), {
+                "Cache-Control": "public, max-age=300"})
+        if (path.startswith("/.well-known/")
+                and path not in ("/.well-known/mcp.json",
+                                 "/.well-known/mcp/server-card.json")):
+            return self._send(404, {
+                "error": "not_found",
+                "discovery": ["/llms.txt",
+                              "/.well-known/ai-catalog.json",
+                              "/.well-known/ard.json",
+                              "/.well-known/mcp.json",
+                              "/openapi.json", "/docs"]})
+        if path.startswith("/datasets/weekly"):
+            if self._dataset_get(path):
+                return
+            return self._send(404, {"error": "not_found"})
+        if path == "/status":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            now = time.time()
+            fmt = lambda t: datetime.fromtimestamp(
+                t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            counts = STORE.service_status()
+            uptime = int(now - STARTED_EPOCH)
+            if "text/html" in (self.headers.get("Accept") or ""):
+                rows = "".join(
+                    f"<tr><td>{k}</td><td>{v}</td></tr>"
+                    for k, v in counts.items())
+                return self._send_html(
+                    "<!DOCTYPE html><html lang=\"en\"><head>"
+                    "<meta charset=\"utf-8\"><title>Registry "
+                    "status</title></head><body style=\"font:"
+                    "16px/1.55 sans-serif;max-width:640px;margin:"
+                    "40px auto;padding:0 18px\">"
+                    "<h1>Manteclaw x402 receipt registry — "
+                    "status</h1>"
+                    f"<p>OK · version {SERVICE_VERSION} · "
+                    f"uptime {uptime}s since {fmt(STARTED_EPOCH)}"
+                    f" · generated {fmt(now)}</p>"
+                    f"<table>{rows}</table>"
+                    "<p>Pricing: 100 records free once a wallet "
+                    "is bound (one free claim per wallet), then "
+                    "$1.00 USDC per 1,000 records via x402 "
+                    "top-up.</p>"
+                    '<p><a href="/signup">Signup</a> · '
+                    '<a href="/docs">Docs</a> · '
+                    '<a href="/openapi.json">OpenAPI</a> · '
+                    '<a href="/public/counts">Counts JSON</a>'
+                    "</p></body></html>",
+                    cache="no-store")
+            return self._send(200, {
+                "ok": True,
+                "service": "Manteclaw x402 shared settlement "
+                           "registry",
+                "version": SERVICE_VERSION,
+                "uptime_seconds": uptime,
+                "started_at": fmt(STARTED_EPOCH),
+                "generated_at": fmt(now),
+                "counts": counts,
+                "pricing": {
+                    "free_records": Store.TENANT_RECORD_QUOTA,
+                    "free_rule": "100 free records unlock on "
+                                 "wallet bind (SIWE); one free "
+                                 "claim per wallet across "
+                                 "namespaces; extra namespaces "
+                                 "start at 0 free",
+                    "topup_usdc": "1.00",
+                    "topup_records": Store.TOPUP_RECORDS,
+                },
+                "links": {"signup": "/signup", "demo": "/demo",
+                          "docs": "/docs",
+                          "openapi": "/openapi.json",
+                          "counts": "/public/counts",
+                          "uptime": "/uptime",
+                          "datasets_weekly":
+                              "/datasets/weekly",
+                          "mcp": "/mcp"},
+                "rate_limits": RATE_LIMITS,
+            })
+        if path == "/badge.svg":
+            return self._send_svg(badge_svg(None, None))
+        _bg = re.match(r"^/badge/([^/]+)\.svg$", path)
+        if _bg:
+            ns = _bg.group(1)
+            return self._send_svg(
+                badge_svg(ns, STORE.public_tenant_badge(ns)))
+        _vf = re.match(r"^/verify/([^/]+)$", path)
+        if _vf:
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            ns = _vf.group(1)[:64]
+            return self._send_html(
+                verify_page(ns, STORE.public_tenant_badge(ns)),
+                cache="no-store")
+        if path == "/payers":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            return self._send_html(
+                leaderboard_page(STORE.get_payer_leaderboard()),
+                cache="no-store")
+        if path == "/public/payers.json":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            snap = STORE.get_payer_leaderboard()
+            if snap is None:
+                return self._send(200, {
+                    "snapshot": None,
+                    "note": "No leaderboard snapshot pushed yet; "
+                            "no numbers rather than stale ones."})
+            return self._send(200, snap)
+        if path in ("/", "/receipts/lookup"):
+            return self._send_html(LOOKUP_PAGE)
+        if path in ("/uptime", "/uptime.json",
+                    "/public/uptime"):
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            snap = uptime_snapshot()
+            if path == "/uptime":
+                return self._send_html(
+                    uptime_page(snap), cache="no-store")
+            return self._send(200, snap,
+                              {"Cache-Control": "no-store"})
+        if path == "/mcp":
+            if "text/event-stream" in (
+                    self.headers.get("Accept") or ""):
+                return self._send(405, {
+                    "jsonrpc": "2.0", "id": None, "error": {
+                        "code": -32000,
+                        "message": "Method Not Allowed: "
+                                   "stateless MCP, POST "
+                                   "JSON-RPC to /mcp"}},
+                    {"Allow": "POST"})
+            return self._send_html(MCP_INFO_PAGE)
+        if path in ("/.well-known/mcp.json",
+                    "/.well-known/mcp/server-card.json",
+                    "/mcp.json"):
+            return self._send(200, mcp_server_card(), {
+                "Cache-Control": "public, max-age=300"})
+        if path == "/public/counts":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            out = STORE.public_counts()
+            out["service"] = ("Manteclaw x402 receipt registry "
+                              "counts (all rails)")
+            out["generated_at"] = datetime.fromtimestamp(
+                time.time(), tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+            out["notes"] = [
+                "receipts_verified is null: verification is done "
+                "by callers against the published key and is not "
+                "observable here; no number is estimated.",
+                "Aggregates only: no payer, fingerprint or "
+                "receipt data is exposed on public routes.",
+            ]
+            return self._send(200, out)
+        if path == "/public/status":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            qs = parse_qs(parsed.query)
+            call_id = (qs.get("call_id") or [None])[0]
+            if not call_id:
+                return self._send(400, {"error": "call_id_required"})
+            out = STORE.public_status(call_id.strip()[:128])
+            if out is None:
+                return self._send(200, {
+                    "found": False, "call_id": call_id,
+                    "settled": False,
+                    "note": ("No settlement with this call_id is "
+                             "in the shared registry. It may not "
+                             "have settled, or may predate the "
+                             "shared registry (Dec 19, 2026).")})
+            return self._send(200, out)
+        _pf = re.match(
+            r"^/public/tenants/([^/]+)/free-claim$", path)
+        if _pf:
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            ns = _pf.group(1)
+            if not STORE.tenant_exists(ns):
+                return self._send(
+                    404, {"error": "namespace_not_found"})
+            rec = STORE.free_claim_record(ns, public=True)
+            if rec is None:
+                rec = {"namespace": ns, "claimed": False}
+            rec["note"] = (
+                "Free-claim binding record: root binds "
+                "namespace + bound wallet + granted records + "
+                "claim epoch. The wallet is not published "
+                "here; its holder can recompute the root. "
+                "source 'legacy' = claim predates binding "
+                "records; root backfilled from stored fields.")
+            return self._send(200, rec)
+        _pk = re.match(
+            r"^/public/tenants/([^/]+)/keys$", path)
+        if _pk:
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            ns = _pk.group(1)
+            if not STORE.tenant_exists(ns):
+                return self._send(
+                    404, {"error": "namespace_not_found"})
+            return self._send(200, {
+                "namespace": ns,
+                "keys": STORE.tenant_receipt_keys(ns),
+                "verify": f"POST /public/tenants/{ns}/verify "
+                          "with {receipt: <base64 or object>}"})
+        if path == "/openapi.json":
+            return self._send(200, openapi_spec(), {
+                "Cache-Control": "public, max-age=300",
+                "Link": '</docs>; rel="service-doc"'})
+        if path == "/docs":
+            return self._send_html(DOCS_PAGE)
+        if path == "/signup":
+            return self._send_html(SIGNUP_PAGE, cache="no-store")
+        if path in ("/demo", "/sample"):
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            return self._send_html(demo_page())
+        if path == "/demo.json":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            return self._send(200, {
+                "demo": True, "namespace": DEMO_NAMESPACE,
+                "note": "Static illustrative demo. Not a real "
+                        "tenant; records are not stored or "
+                        "counted; no tenant count is claimed.",
+                "records": DEMO_RECORDS,
+                "receipt": DEMO_RECEIPT,
+                "receipt_public_key_b64": DEMO_PUBLIC_KEY_B64,
+                "verify": "POST /demo/verify {receipt}",
+                "signup": "/signup", "docs": "/docs"})
+        _av = re.match(r"^/v1/namespaces/([^/]+)/availability$", path)
+        if _av:
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            ns = _av.group(1)
+            if not self._NS_RE.match(ns) or ns in self._RESERVED_NS:
+                return self._send(200, {"namespace": ns,
+                    "available": False, "reason": "invalid_or_reserved",
+                    "suggestions": (self._ns_suggestions(ns)
+                        if self._NS_RE.match(ns) else [])})
+            taken = STORE.tenant_exists(ns)
+            return self._send(200, {"namespace": ns,
+                "available": not taken,
+                "reason": "taken" if taken else None,
+                "suggestions": (self._ns_suggestions(ns)
+                                if taken else []),
+                "signup": "POST /v1/signup "
+                          "{\"namespace\": \"" + ns + "\"}"})
+        _ns, _action = self._tenant_route(path)
+        if _ns is not None:
+            _ok = (self._tenant_key_or_session(_ns)
+                   if _action in ("counts", "status")
+                   else self._tenant_authed(_ns))
+            if not _ok:
+                return self._send(401, {"error": "unauthorized"})
+            if not self._rate_ok(
+                    self._tenant_hits, _ns + ":read",
+                    RATE_LIMITS["tenant_read"]["limit"],
+                    RATE_LIMITS["tenant_read"]["window_seconds"]):
+                return self._send_rate_limited(
+                    "tenant_read", self._last_retry)
+            qs = parse_qs(parsed.query)
+            if _action == "records":
+                rec = STORE.tenant_lookup(
+                    _ns, (qs.get("key") or [None])[0],
+                    payer=(qs.get("payer") or [None])[0])
+                if rec is None:
+                    return self._send(404, {"error": "not_found"})
+                if rec == "payer_mismatch":
+                    return self._send(
+                        403, {"error": "payer_mismatch"})
+                return self._send(200, {"record": rec})
+            if _action == "used":
+                fp = (qs.get("fingerprint") or [None])[0]
+                if not fp:
+                    return self._send(
+                        400, {"error": "fingerprint_required"})
+                return self._send(
+                    200, {"used": STORE.tenant_used(_ns, fp)})
+            if _action == "counts":
+                return self._send(200, {
+                    "namespace": _ns,
+                    "windows": STORE.tenant_counts(_ns),
+                    "allowance": STORE.tenant_allowance(_ns)})
+            if _action == "status":
+                cid = (qs.get("call_id") or [None])[0]
+                if not cid:
+                    return self._send(
+                        400, {"error": "call_id_required"})
+                out = STORE.tenant_status(_ns, cid)
+                if out is None:
+                    return self._send(200, {
+                        "found": False, "call_id": cid,
+                        "settled": False})
+                return self._send(200, out)
+            if _action == "keys":
+                return self._send(200, {
+                    "namespace": _ns,
+                    "keys": STORE.tenant_receipt_keys(_ns)})
+            return self._send(404, {"error": "not_found"})
         if not self._authed():
             return self._send(401, {"error": "unauthorized"})
         qs = parse_qs(parsed.query)
@@ -285,23 +7211,494 @@ class Handler(BaseHTTPRequestHandler):
             if not rail:
                 return self._send(400, {"error": "rail_required"})
             return self._send(200, {
-                "service": "x402 call counts (shared registry)",
+                "service": "Manteclaw x402 call counts (shared registry)",
                 "rail": rail,
                 "generated_at": datetime.fromtimestamp(
                     time.time(), tz=timezone.utc).strftime(
                     "%Y-%m-%dT%H:%M:%SZ"),
                 "windows": STORE.counts(rail),
             })
+        if path == "/attribution":
+            try:
+                hours = float((qs.get("hours") or ["24"])[0])
+            except Exception:
+                hours = 24.0
+            hours = min(max(hours, 1.0), 24.0 * 90)
+            try:
+                corr = float((qs.get("corr_hours") or ["24"])[0])
+            except Exception:
+                corr = 24.0
+            corr = min(max(corr, 1.0), 24.0 * 30)
+            out = STORE.attribution(hours, corr)
+            out["service"] = ("Manteclaw x402 request attribution"
+                              " (shared registry)")
+            out["generated_at"] = datetime.fromtimestamp(
+                time.time(), tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+            return self._send(200, out)
+        if path == "/sample-claims":
+            out = STORE.sample_claims()
+            out["service"] = ("Manteclaw x402 free-sample claims "
+                              "(shared registry)")
+            out["generated_at"] = datetime.fromtimestamp(
+                time.time(), tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+            return self._send(200, out)
+        if path == "/observability":
+            try:
+                hours = float((qs.get("hours") or ["24"])[0])
+            except Exception:
+                hours = 24.0
+            hours = min(max(hours, 1.0), 24.0 * 90)
+            out = STORE.observability(hours)
+            out["service"] = ("Manteclaw x402 observability"
+                              " (shared registry)")
+            out["generated_at"] = datetime.fromtimestamp(
+                time.time(), tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+            return self._send(200, out)
+        if path == "/tenant-attribution":
+            ns = (qs.get("namespace") or [""])[0].strip()
+            if not ns:
+                return self._send(
+                    400, {"error": "namespace_required"})
+            out = STORE.tenant_attribution(ns)
+            out["service"] = ("Manteclaw x402 tenant attribution "
+                              "(shared registry, internal)")
+            out["generated_at"] = datetime.fromtimestamp(
+                time.time(), tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+            return self._send(200, out)
+        if path == "/tenant-stats":
+            try:
+                hours = float((qs.get("hours") or ["24"])[0])
+            except Exception:
+                hours = 24.0
+            hours = min(max(hours, 1.0), 24.0 * 90)
+            out = STORE.tenant_stats(hours)
+            out["service"] = ("Manteclaw x402 tenant stats "
+                              "(shared registry)")
+            out["generated_at"] = datetime.fromtimestamp(
+                time.time(), tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+            return self._send(200, out)
         return self._send(404, {"error": "not_found"})
 
     def do_POST(self):
+        self._rate_headers = None
+        self._last_retry = 0
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        if path.startswith("/datasets/weekly"):
+            if self._dataset_post(path):
+                return
+            self._body()
+            return self._send(404, {"error": "not_found"})
+        if path == "/demo/verify":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            obj = self._body() or {}
+            receipt = obj.get("receipt")
+            if isinstance(receipt, str):
+                try:
+                    receipt = json.loads(receipt)
+                except Exception:
+                    receipt = None
+            return self._send(200, demo_verify(receipt))
+        if path == "/mcp":
+            try:
+                _n = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                _n = 0
+            if _n > 65536:
+                return self._send(413, {
+                    "jsonrpc": "2.0", "id": None, "error": {
+                        "code": -32600,
+                        "message": "payload_too_large"}})
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            raw = self.rfile.read(_n) if _n > 0 else b""
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+            except Exception:
+                return self._send(400, {
+                    "jsonrpc": "2.0", "id": None, "error": {
+                        "code": -32700,
+                        "message": "Parse error"}})
+            if isinstance(obj, list):
+                return self._send(400, {
+                    "jsonrpc": "2.0", "id": None, "error": {
+                        "code": -32600,
+                        "message": "Batch requests not "
+                                   "supported; send one "
+                                   "JSON-RPC message"}})
+            code, resp = mcp_handle(obj)
+            if resp is None:
+                return self._send_empty(code)
+            return self._send(code, resp)
+        if path in ("/v1/siwe/nonce", "/v1/siwe/verify"):
+            try:
+                _n = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                _n = 0
+            if _n > 65536:
+                return self._send(413, {"error": "payload_too_large"})
+            ip = (self.client_address[0]
+                  if self.client_address else "?")
+            if not self._rate_ok(
+                    self._signup_hits, "siwe:" + ip,
+                    RATE_LIMITS["siwe"]["limit"],
+                    RATE_LIMITS["siwe"]["window_seconds"]):
+                return self._send_rate_limited(
+                    "siwe", self._last_retry)
+            obj = self._body() or {}
+            ns = str(obj.get("namespace") or "").strip()
+            addr = str(obj.get("address") or "").strip()
+            if not re.match(r"^0x[0-9a-fA-F]{40}$", addr):
+                return self._send(400, {"error": "invalid_address"})
+            if not STORE.tenant_exists(ns):
+                return self._send(404,
+                                  {"error": "namespace_not_found"})
+            if path == "/v1/siwe/nonce":
+                purpose = str(obj.get("purpose") or "")
+                if purpose not in ("bind", "signin", "rotate"):
+                    return self._send(400,
+                                      {"error": "invalid_purpose"})
+                nonce = _secrets.token_hex(16)
+                now = time.time()
+                fmt = lambda t: datetime.fromtimestamp(
+                    t, tz=timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ")
+                msg = siwe_message(ns, addr, purpose, nonce,
+                                   fmt(now), fmt(now + 600))
+                STORE.create_siwe_nonce(ns, addr, purpose, msg,
+                                        nonce, now + 600)
+                return self._send(200, {
+                    "message": msg, "nonce": nonce,
+                    "namespace": ns, "address": addr,
+                    "purpose": purpose,
+                    "sign_with": "EIP-191 personal_sign",
+                    "expires_in_seconds": 600,
+                    "expires_at": fmt(now + 600),
+                    "verify": {
+                        "endpoint": "POST /v1/siwe/verify",
+                        "body": {"namespace": ns,
+                                 "address": addr,
+                                 "message": "<message above>",
+                                 "signature": "<0x signature>"},
+                        "headers": (
+                            {"X-Tenant-Key": "<api_key>"}
+                            if purpose == "bind" else {})}})
+            msg = str(obj.get("message") or "")
+            m = re.search(r"(?m)^Nonce: ([0-9a-f]{32})$", msg)
+            if not m or not msg.startswith(
+                    SIWE_DOMAIN + " wants you to sign in"):
+                return self._send(400, {"error": "invalid_message"})
+            purpose = STORE.consume_siwe_nonce(
+                m.group(1), ns, addr, msg)
+            if purpose is None:
+                return self._send(401, {
+                    "error": "nonce_invalid_expired_or_used"})
+            recovered = recover_address(
+                msg, str(obj.get("signature") or ""))
+            if not recovered or recovered.lower() != addr.lower():
+                return self._send(401,
+                                  {"error": "signature_invalid"})
+            bound = STORE.bound_wallet(ns)
+            if purpose == "bind":
+                if not self._tenant_authed(ns):
+                    return self._send(401, {
+                        "error": "api_key_required_to_bind"})
+                if bound and bound.lower() != addr.lower():
+                    return self._send(409, {
+                        "error": "wallet_already_bound"})
+                bound_ok, free_granted = STORE.bind_wallet(
+                    ns, addr)
+                if not bound_ok:
+                    return self._send(409, {
+                        "error": "wallet_already_bound"})
+                allowance = STORE.tenant_allowance(ns)
+                return self._send(200, {
+                    "bound": True, "namespace": ns,
+                    "address": addr,
+                    "free_records_granted": free_granted,
+                    "free_records": allowance["free_records"],
+                    "note": (
+                        "100 free records unlocked."
+                        if free_granted else
+                        "No free grant: this wallet already "
+                        "claimed its free 100 on another "
+                        "namespace (or this namespace already "
+                        "had them). Paid top-up: $1.00 USDC "
+                        "per 1,000 records."),
+                    "allowance": allowance})
+            if not bound or bound.lower() != addr.lower():
+                return self._send(403, {
+                    "error": "wallet_not_bound"})
+            if purpose == "signin":
+                return self._send(200, {
+                    "signed_in": True, "namespace": ns,
+                    "address": addr,
+                    "session_token": STORE.create_session(
+                        ns, addr),
+                    "expires_in_seconds": 3600,
+                    "allowance": STORE.tenant_allowance(ns)})
+            key = STORE.rotate_tenant_key(ns)
+            if key is None:
+                return self._send(404,
+                                  {"error": "namespace_not_found"})
+            return self._send(200, {
+                "rotated": True, "namespace": ns,
+                "api_key": key,
+                "note": "Shown once. Old key invalidated."})
+        _pv = re.match(
+            r"^/public/tenants/([^/]+)/verify$", path)
+        if _pv:
+            try:
+                _n = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                _n = 0
+            if _n > 65536:
+                return self._send(413, {"error": "payload_too_large"})
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            ns = _pv.group(1)
+            if not STORE.tenant_exists(ns):
+                return self._send(
+                    404, {"error": "namespace_not_found"})
+            obj = self._body() or {}
+            raw = obj.get("receipt")
+            receipt = raw if isinstance(raw, dict) else None
+            if receipt is None and isinstance(raw, str):
+                decoded = _b64_any(raw.strip())
+                if decoded is not None:
+                    try:
+                        receipt = json.loads(
+                            decoded.decode("utf-8"))
+                    except Exception:
+                        receipt = None
+            if not isinstance(receipt, dict):
+                return self._send(400, {
+                    "error": "receipt_required",
+                    "rule": "receipt as base64 header value or "
+                            "JSON object"})
+            return self._send(
+                200, STORE.tenant_verify_receipt(ns, receipt))
+        if path == "/v1/signup" or \
+                self._tenant_route(path)[0] is not None:
+            try:
+                _n = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                _n = 0
+            if _n > 65536:
+                return self._send(413, {"error": "payload_too_large"})
+            if path == "/v1/signup":
+                obj = self._body()
+                ns = ((obj or {}).get("namespace") or "").strip()
+                if not self._NS_RE.match(ns) \
+                        or ns in self._RESERVED_NS:
+                    return self._send(400, {
+                        "error": "invalid_or_reserved_namespace",
+                        "suggestions": (self._ns_suggestions(ns)
+                            if self._NS_RE.match(ns) else []),
+                        "rule": "3-32 chars, lowercase letters, "
+                                "digits, hyphens; reserved names "
+                                "refused"})
+                ip = (self.client_address[0]
+                      if self.client_address else "?")
+                if not self._rate_ok(
+                        self._signup_hits, ip,
+                        RATE_LIMITS["signup"]["limit"],
+                        RATE_LIMITS["signup"]["window_seconds"]):
+                    return self._send_rate_limited(
+                        "signup", self._last_retry,
+                        error="signup_rate_limited")
+                key = STORE.create_tenant(ns)
+                if key is None:
+                    return self._send(409, {
+                        "error": "namespace_taken",
+                        "namespace": ns,
+                        "suggestions": self._ns_suggestions(ns)})
+                return self._send(201, {
+                    "namespace": ns, "api_key": key,
+                    "note": "Shown once. Only its SHA-256 hash "
+                            "is stored. Send it as X-Tenant-Key.",
+                    "docs": "/docs",
+                    "openapi": "/openapi.json",
+                    "next_steps": [
+                        {"step": "bind_wallet_unlock_free_100",
+                         "nonce": "POST /v1/siwe/nonce "
+                             "{namespace, address, "
+                             "purpose:'bind'}",
+                         "sign": "EIP-191 personal_sign of "
+                                 "returned message",
+                         "verify": "POST /v1/siwe/verify "
+                             "{namespace, address, message, "
+                             "signature} with X-Tenant-Key "
+                             "header"},
+                        {"step": "write_records",
+                         "endpoint": "POST /v1/tenants/"
+                             + ns + "/records",
+                         "headers": ["X-Tenant-Key",
+                                     "Idempotency-Key "
+                                     "(optional)"]},
+                        {"step": "topup_when_needed",
+                         "endpoint": "POST /v1/tenants/"
+                             + ns + "/topup",
+                         "terms": "402 challenge, then "
+                             "PAYMENT-SIGNATURE; $1.00 USDC "
+                             "Base = +1,000 records"}],
+                    "quota_records": 0,
+                    "free_records": 0,
+                    "free_beta_max_records":
+                        STORE.TENANT_RECORD_QUOTA,
+                    "free_unlock": "Bind a wallet (SIWE "
+                        "purpose=bind via POST /v1/siwe/nonce, "
+                        "or Step 3 on /signup) to unlock 100 "
+                        "free records — one free claim per "
+                        "wallet across namespaces; extra "
+                        "namespaces on a claimed wallet start "
+                        "at 0 free. Unbound namespaces can "
+                        "still top up.",
+                    "pricing": "100 records free after wallet "
+                        "bind, then $1.00 USDC per 1,000 "
+                        "records via x402 top-up",
+                    "topup": "$1.00 USDC per 1,000 extra "
+                             "records via x402: POST "
+                             f"/v1/tenants/{ns}/topup"})
+            _ns, _action = self._tenant_route(path)
+            _ok = (self._tenant_key_or_session(_ns)
+                   if _action == "topup"
+                   else self._tenant_authed(_ns))
+            if not _ok:
+                return self._send(401, {"error": "unauthorized"})
+            _scope = ("tenant_topup" if _action == "topup"
+                      else "tenant_write")
+            if not self._rate_ok(
+                    self._tenant_hits,
+                    _ns + ":" + _scope,
+                    RATE_LIMITS[_scope]["limit"],
+                    RATE_LIMITS[_scope]["window_seconds"]):
+                return self._send_rate_limited(
+                    _scope, self._last_retry)
+            if _action == "topup":
+                return self._topup(_ns)
+            obj = self._body()
+            if obj is None:
+                return self._send(
+                    400, {"error": "json_object_required"})
+            if _action == "records":
+                if not obj.get("fingerprint"):
+                    return self._send(
+                        400, {"error": "fingerprint_required"})
+                if len(str(obj.get("receipt") or "")) > 16384:
+                    return self._send(
+                        413, {"error": "receipt_too_large"})
+                rec = {k: (str(v)[:512] if isinstance(v, str)
+                           and k != "receipt" else v)
+                       for k, v in obj.items()}
+                idem = (self.headers.get("Idempotency-Key")
+                        or "").strip()
+                if idem and not re.match(
+                        r"^[A-Za-z0-9._:-]{1,255}$", idem):
+                    return self._send(400, {
+                        "error": "invalid_idempotency_key",
+                        "rule": "1-255 chars: letters, digits, "
+                                "dot, underscore, colon, hyphen"})
+                if idem:
+                    result, replayed = \
+                        STORE.tenant_record_idempotent(
+                            _ns, rec, idem)
+                else:
+                    result, replayed = \
+                        STORE.tenant_record(_ns, rec), False
+                if result == "conflict":
+                    return self._send(409, {
+                        "error": "idempotency_key_conflict",
+                        "note": "This Idempotency-Key was "
+                                "already used with a different "
+                                "body; use a new key for a new "
+                                "write."})
+                if result == "quota":
+                    return self._send_402_topup(
+                        _ns, error="quota_exceeded: record "
+                                   "allowance exhausted; top up "
+                                   "to write more")
+                return self._send(200, {
+                    "stored": result == "stored",
+                    "fingerprint": rec.get("fingerprint"),
+                    "idempotent_replay": replayed})
+            if _action == "keys":
+                key_id = str(obj.get("key_id") or "").strip()
+                if not re.match(r"^[A-Za-z0-9._-]{1,64}$", key_id):
+                    return self._send(400, {
+                        "error": "invalid_key_id",
+                        "rule": "1-64 chars: letters, digits, "
+                                "dot, underscore, hyphen"})
+                pub = _b64_any(str(obj.get("public_key") or ""))
+                if pub is None or len(pub) != 32:
+                    return self._send(400, {
+                        "error": "invalid_public_key",
+                        "rule": "base64 of the raw 32-byte "
+                                "Ed25519 public key"})
+                result = STORE.tenant_register_receipt_key(
+                    _ns, key_id,
+                    base64.b64encode(pub).decode("ascii"))
+                if result == "cap":
+                    return self._send(429, {
+                        "error": "receipt_key_cap",
+                        "cap": Store.TENANT_RECEIPT_KEY_CAP,
+                        "note": "Revoke a key first: DELETE "
+                                f"/v1/tenants/{_ns}/keys"
+                                "?key_id=<id>"})
+                return self._send(200, {
+                    "registered": True, "namespace": _ns,
+                    "key_id": key_id, "algorithm": "Ed25519",
+                    "public_key":
+                        base64.b64encode(pub).decode("ascii"),
+                    "verify": f"POST /public/tenants/{_ns}/verify"})
+            if _action == "attempts":
+                fp = obj.get("fingerprint")
+                if not fp:
+                    return self._send(
+                        400, {"error": "fingerprint_required"})
+                epoch = obj.get("epoch")
+                if not isinstance(epoch, (int, float)):
+                    epoch = time.time()
+                return self._send(200, {
+                    "noted": STORE.tenant_note_attempt(
+                        _ns, str(fp)[:512], epoch)})
+            return self._send(404, {"error": "not_found"})
         if not self._authed():
             return self._send(401, {"error": "unauthorized"})
         obj = self._body()
         if obj is None:
             return self._send(400, {"error": "json_object_required"})
+        if path == "/payer-leaderboard":
+            # Snapshot push from the earnings digest. Defence in
+            # depth: refuse any full-length EVM address anywhere
+            # in the payload — public page is truncated-only.
+            raw = json.dumps(obj)
+            if len(raw) > 65536:
+                return self._send(413,
+                                  {"error": "payload_too_large"})
+            if re.search(r"0x[0-9a-fA-F]{40}", raw):
+                return self._send(400, {
+                    "error": "full_address_refused",
+                    "rule": "leaderboard payload must carry "
+                            "truncated addresses only"})
+            if not isinstance(obj.get("rows"), list) \
+                    or not isinstance(obj.get("totals"), dict):
+                return self._send(400, {
+                    "error": "rows_and_totals_required"})
+            STORE.set_payer_leaderboard(obj)
+            return self._send(200, {
+                "stored": True,
+                "rows": len(obj["rows"]),
+                "generated_at": obj.get("generated_at")})
         if path == "/records":
             if not obj.get("fingerprint"):
                 return self._send(400, {"error": "fingerprint_required"})
@@ -316,7 +7713,68 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {
                 "noted": STORE.note_attempt(
                     fp, obj.get("rail"), epoch)})
+        if path == "/challenges":
+            if not obj.get("challenge_id"):
+                return self._send(400, {"error": "challenge_id_required"})
+            return self._send(200, {
+                "stored": STORE.store_challenge(obj)})
+        if path == "/challenges/consume":
+            cid = obj.get("challenge_id")
+            if not cid:
+                return self._send(400, {"error": "challenge_id_required"})
+            ch, replayed = STORE.consume_challenge(cid)
+            if ch is None:
+                return self._send(404, {"error": "challenge_not_found"})
+            return self._send(200, {
+                "challenge": ch, "replayed": replayed})
+        if path == "/sample-claim":
+            if not obj.get("day") or not obj.get("wallet"):
+                return self._send(400, {"error": "day_and_wallet_required"})
+            return self._send(200, {
+                "claimed": STORE.claim_sample(
+                    obj.get("day"), obj.get("wallet"),
+                    obj.get("rail"))})
+        if path == "/hits":
+            if not obj.get("endpoint"):
+                return self._send(400, {"error": "endpoint_required"})
+            return self._send(200, {
+                "noted": STORE.note_hit(
+                    obj.get("src"), obj.get("endpoint"),
+                    obj.get("payer"), obj.get("rail"))})
+        if path == "/events":
+            if not obj.get("kind"):
+                return self._send(400, {"error": "kind_required"})
+            return self._send(200, {
+                "noted": STORE.note_event(
+                    obj.get("kind"), obj.get("reason"),
+                    obj.get("rail"), obj.get("fingerprint"))})
         return self._send(404, {"error": "not_found"})
+
+
+    def do_DELETE(self):
+        self._rate_headers = None
+        self._last_retry = 0
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        _ns, _action = self._tenant_route(path)
+        if _ns is None or _action != "keys":
+            return self._send(404, {"error": "not_found"})
+        if not self._tenant_authed(_ns):
+            return self._send(401, {"error": "unauthorized"})
+        if not self._rate_ok(
+                self._tenant_hits, _ns + ":tenant_write",
+                RATE_LIMITS["tenant_write"]["limit"],
+                RATE_LIMITS["tenant_write"]["window_seconds"]):
+            return self._send_rate_limited(
+                "tenant_write", self._last_retry)
+        qs = parse_qs(parsed.query)
+        key_id = (qs.get("key_id") or [None])[0]
+        if not key_id:
+            return self._send(400, {"error": "key_id_required"})
+        return self._send(200, {
+            "revoked": STORE.tenant_revoke_receipt_key(
+                _ns, key_id),
+            "namespace": _ns, "key_id": key_id})
 
 
 def main():

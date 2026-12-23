@@ -116,6 +116,59 @@ Starts the server on a scratch port with a throwaway secret and a
 temp database, and exercises auth, record/lookup/used, attempts,
 and counts end to end. Localhost only, no external network.
 
+
+## Hosted instance: MCP server + uptime page
+
+The hosted registry at
+[manteclaw-x402-registry.fly.dev](https://manteclaw-x402-registry.fly.dev)
+(tenant namespaces, 100 records free on wallet bind, then
+$1.00 USDC per 1,000 records) also serves:
+
+- **Free MCP server** (streamable HTTP, no auth, read-only):
+  `https://manteclaw-x402-registry.fly.dev/mcp` — tools:
+  `registry_status`, `registry_counts`, `rail_uptime`,
+  `settlement_status_preview`, `verify_tenant_receipt`,
+  `tenant_receipt_keys`, `namespace_availability`,
+  `registry_pricing_and_signup`. No tenant keys are accepted
+  over MCP; record writes/reads, signup and top-up stay on the
+  authenticated API. Server card:
+  `/.well-known/mcp.json`; registry metadata in `server.json`.
+- **Free-claim binding record**:
+  `GET /public/tenants/{namespace}/free-claim` — when a wallet
+  binds and claims the free 100 records (one claim per wallet),
+  the claim row stores namespace + wallet + `root`, where root
+  is a SHA-256 binding hash over namespace, bound wallet,
+  granted records, and claim epoch (exact canonical form in the
+  response's `root_definition`). The public record omits the
+  wallet (bound wallets were never public here; the holder can
+  recompute the root); the full record including wallet is in
+  the tenant's authenticated allowance. Claims predating
+  binding records are marked `source: "legacy"` with the root
+  backfilled from their stored fields. Also shown on
+  `/verify/{namespace}`.
+- **Public uptime page**: `/uptime` (JSON: `/uptime.json`) —
+  live `GET /health` probes of the five Manteclaw x402 rails
+  (Base, Solana, XRPL, Cardano, Polygon) plus the registry,
+  cached 60 seconds. Current status only; no historical
+  uptime percentage is claimed.
+
+## Weekly dataset drop (x402, Base)
+
+The hosted registry also sells the Manteclaw weekly dataset drop
+(synthetic agent endpoint pricing/conversion benchmarks, 1,800
+modeled rows per drop, same schema weekly, fresh documented seed;
+synthetic disclosed): **$4.00 USDC per drop**
+(`GET /datasets/weekly/<week>`) or a **$12.00 4-week pass**
+(`GET /datasets/weekly/pass-4w`, 28 days from settlement, no
+auto-renewal), x402 exact scheme on Base. Catalog:
+`GET /datasets/weekly`; free 25-row sample:
+`GET /datasets/weekly/<week>/sample`. Entitlement is an
+Ed25519-signed receipt plus a payer-bound settlement record in
+this registry; delivery is a single-use 15-minute download URL
+(ZIP with call_id-watermarked README, max 5 completed downloads
+per payer per drop; re-downloads via a `personal_sign` challenge
+at `POST /datasets/weekly/<week>/challenge|download`).
+
 ## License
 
 MIT — see `LICENSE`.

@@ -44,6 +44,7 @@ class TestRegistry(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         env = dict(os.environ, REGISTRY_SECRET=SECRET,
+                   UPTIME_PROBES_DISABLED="1",
                    REGISTRY_DB=os.path.join(cls.tmp, "reg.sqlite3"),
                    PORT=str(PORT))
         cls.proc = subprocess.Popen(
@@ -110,6 +111,157 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(all_time["exercised"], 1)
         # verification is client-side: reported as null, never estimated
         self.assertIsNone(all_time["receipts_verified"])
+
+    def _mcp(self, method, params=None, mid=1):
+        return req("POST", "/mcp",
+                   {"jsonrpc": "2.0", "id": mid, "method": method,
+                    "params": params or {}}, secret=None)
+
+    def test_mcp_and_uptime(self):
+        code, body = self._mcp("initialize", {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}})
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            body["result"]["serverInfo"]["name"],
+            "manteclaw-x402-registry")
+        code, body = self._mcp("tools/list", mid=2)
+        names = [t["name"] for t in body["result"]["tools"]]
+        self.assertIn("registry_status", names)
+        self.assertIn("verify_tenant_receipt", names)
+        self.assertIn("rail_uptime", names)
+        # no key-handling / write tools over MCP
+        for banned in ("signup", "record", "topup", "used"):
+            self.assertNotIn(banned, names)
+        code, body = self._mcp("tools/call", {
+            "name": "namespace_availability",
+            "arguments": {"namespace": "some-free-name"}}, mid=3)
+        self.assertFalse(body["result"]["isError"])
+        self.assertTrue(
+            body["result"]["structuredContent"]["available"])
+        req("POST", "/records",
+            {"fingerprint": "fp-mcp", "settlement_hash": "0xdef",
+             "call_id": "call-mcp", "ts": "2026-01-01T00:00:00Z",
+             "network": "eip155:137", "resource": "/example",
+             "receipt": "{}"})
+        code, body = self._mcp("tools/call", {
+            "name": "settlement_status_preview",
+            "arguments": {"call_id": "call-mcp"}}, mid=4)
+        self.assertTrue(
+            body["result"]["structuredContent"]["found"])
+        # notification -> 202, empty body handled by raw request
+        r = urllib.request.Request(
+            BASE + "/mcp", method="POST",
+            data=json.dumps(
+                {"jsonrpc": "2.0",
+                 "method": "notifications/initialized"}
+            ).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            self.assertEqual(resp.status, 202)
+            self.assertEqual(resp.read(), b"")
+        code, body = req("GET", "/uptime.json", secret=None)
+        self.assertEqual(code, 200)
+        rails = [x["rail"] for x in body["services"]]
+        self.assertEqual(rails, ["base", "solana", "xrpl",
+                                 "cardano", "polygon",
+                                 "registry"])
+        code, body = req("GET", "/.well-known/mcp.json",
+                         secret=None)
+        self.assertEqual(code, 200)
+        self.assertIn("rail_uptime", body["tools"])
+
+    def test_demo_and_signup_checklist(self):
+        def raw(path):
+            with urllib.request.urlopen(BASE + path,
+                                        timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        for path in ("/demo", "/sample"):
+            code, body = raw(path)
+            self.assertEqual(code, 200)
+            self.assertIn("illustrative only", body)
+            self.assertIn("not a real tenant", body)
+        code, body = req("GET", "/demo.json", secret=None)
+        self.assertEqual(code, 200)
+        self.assertTrue(body["demo"])
+        code, verdict = req(
+            "POST", "/demo/verify",
+            {"receipt": body["receipt"]}, secret=None)
+        self.assertTrue(verdict["valid"])
+        tampered = dict(body["receipt"], amount="9.99")
+        code, verdict = req(
+            "POST", "/demo/verify",
+            {"receipt": tampered}, secret=None)
+        self.assertFalse(verdict["valid"])
+        # demo names are reserved, never real tenants
+        code, avail = req(
+            "GET", "/v1/namespaces/demo/availability",
+            secret=None)
+        self.assertFalse(avail["available"])
+        code, page = raw("/signup")
+        self.assertEqual(code, 200)
+        for needle in ("Signup \u2192 first write", "ck1", "ck4",
+                       "markCheck(2)", "/demo"):
+            self.assertIn(needle, page)
+
+
+class TestFreeClaimBinding(unittest.TestCase):
+    """Free-claim binding record (Dec 23, 2026): namespace +
+    wallet + root stored at bind; public form omits wallet;
+    legacy rows backfilled with source='legacy'."""
+
+    def test_bind_record_public_form_and_legacy(self):
+        sys.path.insert(0, HERE)
+        import registry_server as rs
+        tmp = tempfile.mkdtemp()
+        db = os.path.join(tmp, "reg.sqlite3")
+        store = rs.Store(db)
+        wallet = "0x" + "ab" * 20
+        self.assertIsNotNone(store.create_tenant("claim-ns"))
+        self.assertIsNone(store.free_claim_record("claim-ns"))
+        bound, granted = store.bind_wallet("claim-ns", wallet)
+        self.assertTrue(bound and granted)
+        rec = store.free_claim_record("claim-ns")
+        self.assertEqual(rec["wallet"], wallet)
+        self.assertEqual(rec["records"], 100)
+        self.assertEqual(rec["source"], "bind")
+        self.assertEqual(
+            rec["root"],
+            rs.free_claim_root("claim-ns", wallet, 100,
+                               rec["claimed_epoch"]))
+        pub = store.free_claim_record("claim-ns", public=True)
+        self.assertNotIn("wallet", pub)
+        self.assertEqual(pub["root"], rec["root"])
+        # allowance (owner surface) carries the full record
+        self.assertEqual(
+            store.tenant_allowance("claim-ns")["free_claim"]
+            ["root"], rec["root"])
+        # same wallet, second namespace: no second grant, and
+        # the record says claimed elsewhere without naming it
+        self.assertIsNotNone(store.create_tenant("claim-ns-2"))
+        bound, granted = store.bind_wallet("claim-ns-2", wallet)
+        self.assertTrue(bound)
+        self.assertFalse(granted)
+        other = store.free_claim_record("claim-ns-2")
+        self.assertTrue(other["claimed_on_other_namespace"])
+        self.assertNotIn("root", other)
+        # legacy row (root NULL, as pre-Dec-23 claims were):
+        # reopening the store backfills root, marked legacy
+        legacy_wallet = "0x" + "cd" * 20
+        store.create_tenant("legacy-ns")
+        store._db.execute(
+            "INSERT INTO free_claims (wallet, namespace, epoch)"
+            " VALUES (?,?,?)",
+            (legacy_wallet, "legacy-ns", 1766000000.5))
+        store._db.commit()
+        store2 = rs.Store(db)
+        legacy = store2.free_claim_record("legacy-ns")
+        self.assertEqual(legacy["source"], "legacy")
+        self.assertEqual(legacy["records"], 100)
+        self.assertEqual(
+            legacy["root"],
+            rs.free_claim_root("legacy-ns", legacy_wallet, 100,
+                               1766000000.5))
 
 
 if __name__ == "__main__":
