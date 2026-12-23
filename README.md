@@ -65,6 +65,20 @@ One honest-accounting detail: the counts report
 against the issuer's published key, so the registry cannot observe
 it — it reports null rather than estimating a number it cannot know.
 
+**Finality / reorg status (hosted instance, Dec 23, 2026).** Each
+record carries a chain-checked settlement status — `observed`,
+`finalized`, `reorged`, or `unknown` — with its transition history,
+exposed by `call_id` at `GET /public/status` (also the lookup page
+and the MCP `settlement_status_preview` tool). `finalized` requires
+chain evidence: Base/Polygon receipt block at or below the RPC
+`finalized` block tag; Solana `confirmationStatus: finalized`; XRPL
+validated ledger; Cardano ≥2160 confirmations. `reorged` means a tx
+previously seen in a block is now absent (a never-seen hash that is
+not found stays `unknown`). A background sweeper re-checks
+non-finalized records; a stale record is also re-checked on lookup
+(`?refresh=1` forces it, 30s minimum interval). Finalized is
+terminal. Pre-feature records read `unknown` until first checked.
+
 ## Setup
 
 No dependencies — Python 3 standard library only.

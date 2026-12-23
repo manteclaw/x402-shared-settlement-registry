@@ -56,7 +56,11 @@ Endpoints (JSON in/out):
        (no auth; rail/network/resource/amount/asset/settlement
        hash+time only — never the receipt, payer or fingerprint.
        Receipt retrieval itself stays payer-authenticated on the
-       rails; a call_id alone is not a credential.)
+       rails; a call_id alone is not a credential.) Includes
+       finality/reorg status + transitions by call_id (Dec 23,
+       2026): observed | finalized | reorged | unknown, chain-
+       checked per record (see finality section below);
+       ?refresh=1 forces a re-check (min interval applies).
   POST /records                    -> record a settled call
        body: {fingerprint, settlement_hash, call_id, ts, network,
               resource, receipt}   -> {"stored": bool}
@@ -451,6 +455,236 @@ def _lookup_failure_check(exc):
 # --- end Task 3/7 verdict helper ---
 
 
+
+# --- Settlement finality / reorg status (Dec 23, 2026, Task 1/7) ---
+# Per-record chain status, exposed by call_id (/public/status, the
+# lookup page, MCP settlement_status_preview) with its transition
+# history. Honest states, never inferred from age alone:
+#   observed  - the rail reported the settlement, or a chain check
+#               saw the tx in a block that is not yet finalized.
+#   finalized - chain evidence only: Base/Polygon receipt block <=
+#               the RPC "finalized" block tag; Solana signature
+#               status confirmationStatus == "finalized"; XRPL tx
+#               in a validated ledger (validated == final on XRPL);
+#               Cardano >= 2160 confirmations via Koios (the
+#               Ouroboros security parameter k).
+#   reorged   - a tx previously SEEN in a block (block recorded)
+#               is now absent from the chain. A never-seen hash
+#               that is not found is "unknown", not "reorged":
+#               absence alone cannot distinguish reorg from a
+#               hash that never existed or RPC lag.
+#   unknown   - not yet checked (pre-feature records), unsupported
+#               rail, invalid/missing hash, tx failed on-chain, or
+#               the RPC check itself failed. An RPC failure never
+#               downgrades a previously established status.
+# Re-checks: a background sweeper (main()) re-checks non-finalized
+# records oldest-checked-first, and /public/status re-checks a
+# stale (>120s) non-finalized record on lookup (?refresh=1 lowers
+# that to 30s). Finalized is terminal: it is not re-checked.
+# RPC endpoints are public defaults, overridable by env
+# (BASE_RPC_URL, POLYGON_RPC_URL, SOLANA_RPC_URL, XRPL_RPC_URL,
+# CARDANO_API_URL). FINALITY_SWEEP_DISABLED=1 stops the sweeper.
+
+FINALITY_STATES = ("observed", "finalized", "reorged", "unknown")
+_FINALITY_RPC_DEFAULTS = {
+    "base": ("BASE_RPC_URL", "https://mainnet.base.org"),
+    "polygon": ("POLYGON_RPC_URL",
+                "https://polygon-bor-rpc.publicnode.com"),
+    "solana": ("SOLANA_RPC_URL",
+               "https://api.mainnet-beta.solana.com"),
+    "xrpl": ("XRPL_RPC_URL", "https://xrplcluster.com/"),
+    "cardano": ("CARDANO_API_URL", "https://api.koios.rest/api/v1"),
+}
+_CARDANO_FINALITY_CONFIRMATIONS = 2160
+
+
+def _finality_post(url, payload, timeout=6):
+    last = None
+    for _attempt in range(2):  # one retry: public RPCs blip
+        try:
+            req = Request(
+                url, data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json",
+                         "User-Agent": "manteclaw-registry/1.0",
+                         "Accept-Encoding": "gzip"})
+            with urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                if resp.headers.get(
+                        "Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+            return json.loads(raw)
+        except Exception as exc:
+            last = exc
+    raise last
+
+
+def _finality_rpc(rail, payload, transport=None):
+    env_name, default = _FINALITY_RPC_DEFAULTS[rail]
+    url = os.environ.get(env_name, "").strip() or default
+    return (transport or _finality_post)(url, payload)
+
+
+def _fin(status, detail, block=None, block_hash=None):
+    return {"status": status, "detail": detail, "block": block,
+            "block_hash": block_hash}
+
+
+def check_finality(rail, settlement_hash, prior_block=None,
+                   prior_block_hash=None, transport=None):
+    """One chain check. Returns {status, detail, block,
+    block_hash}; status in FINALITY_STATES. Never raises."""
+    h = str(settlement_hash or "").strip()
+    if rail not in _FINALITY_RPC_DEFAULTS:
+        return _fin("unknown", "unsupported_rail")
+    if not h or set(h.lower().replace("0x", "", 1)) <= {"0"}:
+        return _fin("unknown", "missing_or_zero_settlement_hash")
+    absent = ("reorged", "previously_seen_tx_now_absent") \
+        if prior_block is not None else \
+        ("unknown", "tx_not_found_never_seen_in_block")
+    try:
+        if rail in ("base", "polygon"):
+            if not re.fullmatch(r"0x[0-9a-fA-F]{64}", h):
+                return _fin("unknown", "invalid_settlement_hash")
+            out = _finality_rpc(rail, {
+                "jsonrpc": "2.0", "id": 1,
+                "method": "eth_getTransactionReceipt",
+                "params": [h]}, transport)
+            receipt = out.get("result")
+            if not receipt:
+                return _fin(*absent)
+            block = int(receipt["blockNumber"], 16)
+            block_hash = receipt.get("blockHash")
+            if receipt.get("status") == "0x0":
+                return _fin("unknown", "tx_failed_on_chain",
+                            block, block_hash)
+            reincluded = bool(prior_block_hash and block_hash
+                              and prior_block_hash.lower()
+                              != block_hash.lower())
+            try:
+                fin = _finality_rpc(rail, {
+                    "jsonrpc": "2.0", "id": 2,
+                    "method": "eth_getBlockByNumber",
+                    "params": ["finalized", False]}, transport)
+                fin_block = int(fin["result"]["number"], 16)
+            except Exception:
+                return _fin("observed",
+                            "receipt_seen_finalized_check_failed",
+                            block, block_hash)
+            if block <= fin_block:
+                return _fin("finalized",
+                            "receipt_block_<=_finalized_block_tag"
+                            + ("_after_reorg_reinclusion"
+                               if reincluded else ""),
+                            block, block_hash)
+            return _fin("observed",
+                        "receipt_seen_not_yet_finalized"
+                        + ("_after_reorg_reinclusion"
+                           if reincluded else ""),
+                        block, block_hash)
+        if rail == "solana":
+            if not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,88}", h):
+                return _fin("unknown", "invalid_settlement_hash")
+            out = _finality_rpc(rail, {
+                "jsonrpc": "2.0", "id": 1,
+                "method": "getSignatureStatuses",
+                "params": [[h], {"searchTransactionHistory": True}]},
+                transport)
+            st = (out.get("result") or {}).get("value", [None])[0]
+            if not st:
+                return _fin(*absent)
+            if st.get("err"):
+                return _fin("unknown", "tx_failed_on_chain",
+                            st.get("slot"))
+            if st.get("confirmationStatus") == "finalized":
+                return _fin("finalized",
+                            "solana_confirmation_status_finalized",
+                            st.get("slot"))
+            return _fin("observed",
+                        "solana_confirmation_status_"
+                        + str(st.get("confirmationStatus")
+                              or "processed"),
+                        st.get("slot"))
+        if rail == "xrpl":
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", h):
+                return _fin("unknown", "invalid_settlement_hash")
+            out = _finality_rpc(rail, {
+                "method": "tx",
+                "params": [{"transaction": h, "binary": False}]},
+                transport)
+            result = out.get("result") or {}
+            if result.get("error") == "txnNotFound" \
+                    or "hash" not in result:
+                if result.get("error") not in (None, "txnNotFound"):
+                    return _fin("unknown", "rpc_unavailable")
+                return _fin(*absent)
+            if result.get("validated"):
+                return _fin("finalized", "xrpl_validated_ledger",
+                            result.get("ledger_index"))
+            return _fin("observed", "xrpl_tx_not_yet_validated",
+                        result.get("ledger_index"))
+        # cardano via Koios (public, no key)
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", h):
+            return _fin("unknown", "invalid_settlement_hash")
+        env_name, default = _FINALITY_RPC_DEFAULTS["cardano"]
+        base = (os.environ.get(env_name, "").strip()
+                or default).rstrip("/")
+        rows = (transport or _finality_post)(
+            base + "/tx_info", {"_tx_hashes": [h]})
+        if not rows:
+            return _fin(*absent)
+        conf = rows[0].get("num_confirmations")
+        if conf is None and rows[0].get("block_height"):
+            # Koios leaves num_confirmations null for older txs;
+            # derive it from the tip height instead of guessing.
+            try:
+                tip = (transport or _finality_post)(
+                    base + "/tip", {})
+                conf = (tip[0]["block_height"]
+                        - rows[0]["block_height"] + 1)
+            except Exception:
+                return _fin(
+                    "observed",
+                    "cardano_seen_confirmations_unknown",
+                    rows[0].get("block_height"))
+        conf = conf or 0
+        if conf >= _CARDANO_FINALITY_CONFIRMATIONS:
+            return _fin("finalized",
+                        f"cardano_confirmations_{conf}>=2160",
+                        rows[0].get("block_height"))
+        return _fin("observed",
+                    f"cardano_confirmations_{conf}<2160",
+                    rows[0].get("block_height"))
+    except Exception:
+        return _fin("unknown", "rpc_unavailable")
+
+
+def _finality_view(status, detail, checked_epoch, block, block_hash,
+                   transitions_json):
+    """Public shape. NULL status = pre-feature record: unknown,
+    never backfilled by guesswork."""
+    try:
+        transitions = json.loads(transitions_json) \
+            if transitions_json else []
+    except Exception:
+        transitions = []
+    return {
+        "status": status if status in FINALITY_STATES else "unknown",
+        "detail": detail or "not_yet_chain_checked",
+        "checked_at": (datetime.fromtimestamp(
+            checked_epoch, tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ") if checked_epoch else None),
+        "block": block,
+        "block_hash": block_hash,
+        "transitions": transitions,
+        "mechanism": ("base/polygon: receipt block <= finalized "
+                      "block tag; solana: confirmationStatus="
+                      "finalized; xrpl: validated ledger; "
+                      "cardano: >=2160 confirmations (Koios). "
+                      "reorged = previously seen in a block, "
+                      "now absent. Finalized is terminal."),
+    }
+
+
 class Store:
     def __init__(self, path):
         os.makedirs(os.path.dirname(os.path.abspath(path)),
@@ -486,6 +720,20 @@ class Store:
                 "ALTER TABLE records ADD COLUMN received_epoch REAL")
         except Exception:
             pass  # column already exists
+        # Finality/reorg status (Dec 23, 2026, Task 1/7): additive
+        # columns; pre-feature rows keep NULL status and are
+        # presented as "unknown" until a chain check runs.
+        for _col, _typ in (("finality_status", "TEXT"),
+                           ("finality_detail", "TEXT"),
+                           ("finality_checked_epoch", "REAL"),
+                           ("finality_block", "INTEGER"),
+                           ("finality_block_hash", "TEXT"),
+                           ("finality_transitions", "TEXT")):
+            try:
+                self._db.execute(
+                    f"ALTER TABLE records ADD COLUMN {_col} {_typ}")
+            except Exception:
+                pass  # column already exists
         # Observability events reported by the rails: pending_sync
         # observations (a retrieval found a local record the shared
         # registry did not hold yet) and payer-bound recovery
@@ -560,6 +808,18 @@ class Store:
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_tenant_records_tx"
             " ON tenant_records(tenant, settlement_hash)")
+        for _col, _typ in (("finality_status", "TEXT"),
+                           ("finality_detail", "TEXT"),
+                           ("finality_checked_epoch", "REAL"),
+                           ("finality_block", "INTEGER"),
+                           ("finality_block_hash", "TEXT"),
+                           ("finality_transitions", "TEXT")):
+            try:
+                self._db.execute(
+                    "ALTER TABLE tenant_records ADD COLUMN"
+                    f" {_col} {_typ}")
+            except Exception:
+                pass  # column already exists
         try:
             self._db.execute(
                 "ALTER TABLE tenants ADD COLUMN"
@@ -744,18 +1004,26 @@ class Store:
     def record(self, rec):
         rail = rec.get("rail") or rail_for_network(rec.get("network"))
         with self._lock:
+            _fin0 = "observed" if rec.get("settlement_hash") \
+                else "unknown"
             cur = self._db.execute(
                 "INSERT OR IGNORE INTO records (fingerprint,"
                 " settlement_hash, call_id, ts, network, resource,"
                 " rail, receipt, payer, settlement_time,"
-                " received_epoch)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " received_epoch, finality_status, finality_detail,"
+                " finality_transitions)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (rec.get("fingerprint"), rec.get("settlement_hash"),
                  rec.get("call_id"), rec.get("ts"),
                  rec.get("network"), rec.get("resource"), rail,
                  rec.get("receipt"), rec.get("payer"),
                  rec.get("settlement_time") or rec.get("ts"),
-                 time.time()))
+                 time.time(), _fin0,
+                 "reported_by_rail_not_yet_chain_checked",
+                 json.dumps([{"status": _fin0,
+                              "at": datetime.now(timezone.utc)
+                              .strftime("%Y-%m-%dT%H:%M:%SZ"),
+                              "detail": "reported_by_rail"}])))
             self._db.commit()
             return cur.rowcount > 0
 
@@ -766,7 +1034,10 @@ class Store:
             row = self._db.execute(
                 "SELECT fingerprint, settlement_hash, call_id, ts,"
                 " network, resource, rail, receipt, payer,"
-                " settlement_time FROM records"
+                " settlement_time, finality_status, finality_detail,"
+                " finality_checked_epoch, finality_block,"
+                " finality_block_hash, finality_transitions"
+                " FROM records"
                 " WHERE fingerprint=? OR call_id=? OR settlement_hash=?"
                 " LIMIT 1", (key, key, key)).fetchone()
         if not row:
@@ -777,6 +1048,7 @@ class Store:
             "resource": row[5], "rail": row[6], "receipt": row[7],
             "payer": row[8],
             "settlement_time": row[9] or row[3],
+            "finality": _finality_view(*row[10:16]),
         }
 
     def is_used(self, fingerprint):
@@ -1097,18 +1369,27 @@ class Store:
             " WHERE tenant=?", (tenant,)).fetchone()[0]
         if n >= self._allowance_locked(tenant):
             return "quota"
+        _fin0 = "observed" if rec.get("settlement_hash") \
+            else "unknown"
         self._db.execute(
             "INSERT INTO tenant_records (tenant, fingerprint,"
             " settlement_hash, call_id, ts, network, resource,"
-            " receipt, payer, settlement_time, received_epoch)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " receipt, payer, settlement_time, received_epoch,"
+            " finality_status, finality_detail,"
+            " finality_transitions)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tenant, rec.get("fingerprint"),
              rec.get("settlement_hash"), rec.get("call_id"),
              rec.get("ts"), rec.get("network"),
              rec.get("resource"), rec.get("receipt"),
              rec.get("payer"),
              rec.get("settlement_time") or rec.get("ts"),
-             time.time()))
+             time.time(), _fin0,
+             "reported_by_tenant_not_yet_chain_checked",
+             json.dumps([{"status": _fin0,
+                          "at": datetime.now(timezone.utc)
+                          .strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "detail": "reported_by_tenant"}])))
         return "stored"
 
     def tenant_record(self, tenant, rec):
@@ -1155,7 +1436,10 @@ class Store:
             row = self._db.execute(
                 "SELECT fingerprint, settlement_hash, call_id, ts,"
                 " network, resource, receipt, payer,"
-                " settlement_time FROM tenant_records"
+                " settlement_time, finality_status, finality_detail,"
+                " finality_checked_epoch, finality_block,"
+                " finality_block_hash, finality_transitions"
+                " FROM tenant_records"
                 " WHERE tenant=? AND (fingerprint=? OR call_id=?"
                 " OR settlement_hash=?) LIMIT 1",
                 (tenant, key, key, key)).fetchone()
@@ -1170,6 +1454,7 @@ class Store:
             "call_id": row[2], "ts": row[3], "network": row[4],
             "resource": row[5], "receipt": row[6],
             "payer": row[7], "settlement_time": row[8] or row[3],
+            "finality": _finality_view(*row[9:15]),
         }
 
     def tenant_used(self, tenant, fingerprint):
@@ -1816,28 +2101,155 @@ class Store:
             min(top_epochs) if top_epochs else None)
         return out
 
-    def public_status(self, call_id):
-        """Minimal public settlement status by call_id. Never
-        returns the stored receipt, payer or fingerprint."""
+    # -- finality/reorg (Dec 23, 2026, Task 1/7) --
+
+    def _apply_finality_locked(self, table, where, params, old,
+                               result):
+        """Persist one check. old = (status, transitions_json).
+        An RPC failure never downgrades an established status; a
+        status change appends a capped transition entry."""
+        now = time.time()
+        if result["detail"] == "rpc_unavailable" \
+                and old[0] in ("observed", "finalized", "reorged"):
+            self._db.execute(
+                f"UPDATE {table} SET finality_checked_epoch=?"
+                f" WHERE {where}", (now, *params))
+            return
+        transitions = []
+        try:
+            transitions = json.loads(old[1]) if old[1] else []
+        except Exception:
+            transitions = []
+        if result["status"] != old[0]:
+            transitions.append({
+                "status": result["status"],
+                "at": datetime.fromtimestamp(
+                    now, tz=timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"),
+                "detail": result["detail"],
+                "block": result["block"]})
+            transitions = transitions[-20:]
+        self._db.execute(
+            f"UPDATE {table} SET finality_status=?,"
+            " finality_detail=?, finality_checked_epoch=?,"
+            " finality_block=?, finality_block_hash=?,"
+            f" finality_transitions=? WHERE {where}",
+            (result["status"], result["detail"], now,
+             result["block"], result["block_hash"],
+             json.dumps(transitions), *params))
+
+    def recheck_finality(self, table="records", tenant=None,
+                         fingerprint=None):
+        """Chain-check one stored record and persist the result.
+        Returns the new finality view, or None if not found.
+        Finalized records are terminal and not re-checked."""
+        if table not in ("records", "tenant_records"):
+            return None
+        where = "fingerprint=?"
+        params = [fingerprint]
+        if table == "tenant_records":
+            where = "tenant=? AND fingerprint=?"
+            params = [tenant, fingerprint]
+        with self._lock:
+            row = self._db.execute(
+                "SELECT settlement_hash, network,"
+                " finality_status, finality_detail,"
+                " finality_checked_epoch, finality_block,"
+                " finality_block_hash, finality_transitions"
+                + (", rail" if table == "records" else "")
+                + f" FROM {table} WHERE {where} LIMIT 1",
+                params).fetchone()
+        if not row:
+            return None
+        if row[2] == "finalized":
+            return _finality_view(*row[2:8])
+        rail = (row[8] if table == "records" else None) \
+            or rail_for_network(row[1])
+        result = check_finality(rail, row[0], prior_block=row[5],
+                                prior_block_hash=row[6])
+        with self._lock:
+            self._apply_finality_locked(
+                table, where, params, (row[2], row[7]), result)
+            self._db.commit()
+            row = self._db.execute(
+                "SELECT finality_status, finality_detail,"
+                " finality_checked_epoch, finality_block,"
+                " finality_block_hash, finality_transitions"
+                f" FROM {table} WHERE {where} LIMIT 1",
+                params).fetchone()
+        return _finality_view(*row)
+
+    def finality_sweep_once(self, limit=20):
+        """Re-check the oldest-checked non-finalized records
+        (internal + tenant). Returns how many were checked."""
+        checked = 0
+        for table in ("records", "tenant_records"):
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT fingerprint"
+                    + (", tenant" if table == "tenant_records"
+                       else "")
+                    + f" FROM {table}"
+                    " WHERE settlement_hash IS NOT NULL"
+                    " AND (finality_status IS NULL"
+                    " OR finality_status != 'finalized')"
+                    " ORDER BY COALESCE(finality_checked_epoch, 0)"
+                    " LIMIT ?", (limit,)).fetchall()
+            for row in rows:
+                self.recheck_finality(
+                    table=table,
+                    tenant=row[1] if len(row) > 1 else None,
+                    fingerprint=row[0])
+                checked += 1
+        return checked
+
+    def public_status(self, call_id, refresh=False):
+        """Minimal public settlement status by call_id, including
+        finality/reorg status + transitions. Never returns the
+        stored receipt, payer or fingerprint. A stale
+        non-finalized record is chain re-checked on lookup
+        (>120s since last check, >30s with refresh=True)."""
         if not call_id:
             return None
         with self._lock:
             row = self._db.execute(
                 "SELECT settlement_hash, ts, network, resource,"
-                " rail, receipt, settlement_time FROM records"
-                " WHERE call_id=? LIMIT 1", (call_id,)).fetchone()
+                " rail, receipt, settlement_time, fingerprint,"
+                " finality_status, finality_detail,"
+                " finality_checked_epoch, finality_block,"
+                " finality_block_hash, finality_transitions"
+                " FROM records WHERE call_id=? LIMIT 1",
+                (call_id,)).fetchone()
         if not row:
             return None
+        stale_after = 30 if refresh else 120
+        if row[8] != "finalized" and (
+                not row[10]
+                or time.time() - row[10] > stale_after):
+            view = self.recheck_finality(fingerprint=row[7])
+        else:
+            view = _finality_view(*row[8:14])
         out = {
             "found": True, "call_id": call_id,
-            "status": "settled", "settled": True,
+            # A reorged settlement is no longer settled on-chain,
+            # whatever the registry recorded at the time.
+            "status": ("reorged" if view["status"] == "reorged"
+                       else "settled"),
+            "settled": view["status"] != "reorged",
             "rail": row[4], "network": row[2], "resource": row[3],
             "settlement_hash": row[0],
             "settlement_time": row[6] or row[1],
             "sync_status": "in_shared_registry",
+            "finality_status": view["status"],
+            "finality": view,
             "settlement_check": "confirmed_registry",
-            "verdict": _verdict_line("none",
-                                     "confirmed_registry"),
+            "verdict": (
+                "Settlement confirmed in the shared registry; "
+                "on-chain finality: " + view["status"]
+                + " (" + view["detail"] + ")."
+                if view["checked_at"] else
+                _verdict_line("none", "confirmed_registry")
+                + " Finality: unknown (not yet chain-checked)."),
         }
         # Amount/asset/key_id live inside the stored receipt
         # (base64 header value); surface only those fields.
@@ -2082,7 +2494,7 @@ ul{margin:8px 0;padding-left:20px}
 
 <section class="card">
 <h2>Settlement status by call_id</h2>
-<p class="mut">Look up whether a call settled, by the <code>call_id</code> inside its receipt. <strong>If no record is found, the status is unknown: not found is not a denial and does not prove that a payment did not happen</strong> — the record may not have been written yet, backfill may be incomplete, or it may predate this registry. This returns rail, resource, amount and settlement hash only — never the receipt itself or the payer. Hosted equivalent: paid <code>GET /receipts/status/{call_id}</code> ($0.02) on any rail; try it unpaid to see the 402 terms, e.g. <a href="https://manteclaw-x402.fly.dev/receipts/status/example">/receipts/status/example</a>.</p>
+<p class="mut">Look up whether a call settled, by the <code>call_id</code> inside its receipt. <strong>If no record is found, the status is unknown: not found is not a denial and does not prove that a payment did not happen</strong> — the record may not have been written yet, backfill may be incomplete, or it may predate this registry. This returns rail, resource, amount, settlement hash and chain finality status (<code>observed</code> / <code>finalized</code> / <code>reorged</code> / <code>unknown</code>, with transitions) only — never the receipt itself or the payer. Finalized means chain evidence (Base/Polygon: receipt block at or below the finalized block tag; Solana: finalized confirmation; XRPL: validated ledger; Cardano: 2160+ confirmations); a stale non-finalized record is re-checked on lookup. Hosted equivalent: paid <code>GET /receipts/status/{call_id}</code> ($0.02) on any rail; try it unpaid to see the 402 terms, e.g. <a href="https://manteclaw-x402.fly.dev/receipts/status/example">/receipts/status/example</a>.</p>
 <div class="row"><input id="callId" placeholder="call_id (UUID from the receipt)"><button id="statusBtn">Look up</button></div>
 <div class="out" id="statusOut"></div>
 </section>
@@ -2179,9 +2591,19 @@ $("statusBtn").onclick=async()=>{
   try{
     const r=await fetch("/public/status?call_id="+encodeURIComponent(id));
     const d=await r.json();
-    out.textContent=(d&&d.found===false
+    let head=(d&&d.found===false
       ? "Status unknown — not found is not a denial and does not prove that a payment did not happen (the record may not have been written yet, or backfill may be incomplete).\n\n"
-      : "")+JSON.stringify(d,null,2);
+      : "");
+    if(d&&d.found&&d.finality){
+      const f=d.finality;
+      head+="Finality: "+f.status+" ("+f.detail
+        +(f.block!=null?", block "+f.block:"")
+        +(f.checked_at?", checked "+f.checked_at:"")
+        +")\nTransitions: "
+        +((f.transitions||[]).map(t=>t.status+" @ "+t.at).join(" -> ")||"none recorded")
+        +"\n\n";
+    }
+    out.textContent=head+JSON.stringify(d,null,2);
   }catch(e){out.textContent="Error: "+e.message;}
 };
 (async()=>{
@@ -2564,7 +2986,7 @@ def recover_address(message, signature_hex):
 
 
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
-SERVICE_VERSION = "2026-12-23.8"
+SERVICE_VERSION = "2026-12-23.9"
 STARTED_EPOCH = time.time()
 
 
@@ -4649,8 +5071,14 @@ def openapi_spec():
                        "missing call_id is 404 status unknown "
                        "(not found is not a denial; settled: "
                        "null, backfill may be incomplete)",
-            "parameters": [q("call_id")],
-            "responses": {"200": resp("found, status settled"),
+            "parameters": [q("call_id"),
+                           q("refresh", required=False,
+                             desc="1 = force chain finality "
+                                  "re-check (30s min)")],
+            "responses": {"200": resp(
+                "found, status settled/reorged, finality "
+                "observed|finalized|reorged|unknown + "
+                "transitions"),
                           "400": resp("call_id_required", err),
                           "404": resp("receipt_not_found, status "
                                       "unknown \u2014 not a "
@@ -5823,7 +6251,10 @@ MCP_TOOLS = [
     _tool("settlement_status_preview",
           "Minimal public settlement lookup by receipt "
           "call_id: found/settled, rail, resource, amount, "
-          "settlement hash and time. Never returns the "
+          "settlement hash and time, plus chain finality/"
+          "reorg status (observed|finalized|reorged|unknown) "
+          "with transitions, re-checked on lookup when "
+          "stale. Never returns the "
           "receipt or payer. This is the free preview already "
           "served at /public/status. Use when you hold a "
           "call_id and need a quick settlement check. A "
@@ -7199,7 +7630,10 @@ class Handler(BaseHTTPRequestHandler):
             call_id = (qs.get("call_id") or [None])[0]
             if not call_id:
                 return self._send(400, {"error": "call_id_required"})
-            out = STORE.public_status(call_id.strip()[:128])
+            out = STORE.public_status(
+                call_id.strip()[:128],
+                refresh=(qs.get("refresh") or ["0"])[0]
+                in ("1", "true"))
             if out is None:
                 return self._send(
                     404, _unknown_lookup_body(
@@ -7951,6 +8385,17 @@ def main():
                 os.path.dirname(os.path.abspath(__file__)),
                 ".registry", "registry.sqlite3")
     STORE = Store(db_path)
+    if os.environ.get("FINALITY_SWEEP_DISABLED") != "1":
+        def _finality_sweeper():
+            time.sleep(20)
+            while True:
+                try:
+                    STORE.finality_sweep_once()
+                except Exception:
+                    pass
+                time.sleep(300)
+        threading.Thread(target=_finality_sweeper,
+                         daemon=True).start()
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"shared registry listening on :{port} (db {db_path})",
