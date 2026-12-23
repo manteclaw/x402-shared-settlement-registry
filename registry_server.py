@@ -61,6 +61,8 @@ Endpoints (JSON in/out):
        body: {fingerprint, settlement_hash, call_id, ts, network,
               resource, receipt}   -> {"stored": bool}
   GET  /records?key=<k>            -> {"record": {...}} | 404
+       receipt_not_found / status unknown (not found is not a
+       denial of payment; backfill may be incomplete)
        (key may be a fingerprint, call ID or settlement hash)
   GET  /used?fingerprint=<fp>      -> {"used": bool}
   POST /attempts                   -> note a first presentation
@@ -174,6 +176,39 @@ _RAIL_BY_NETWORK_PREFIX = (
     ("xrpl:", "xrpl"),
     ("cardano:", "cardano"),
 )
+
+
+# --- Task 2/7 (Dec 23, 2026): not-found = unknown, not denial ---
+# A missing call_id/record only proves this registry has no matching
+# record right now. It must never be worded (or encoded, e.g.
+# settled: false) as proof a payment did not happen: the record may
+# not have been written yet, backfill may be incomplete, or it may
+# predate this registry.
+NOT_FOUND_UNKNOWN_NOTE = (
+    "Status unknown: no matching record was found in this "
+    "registry. Not found is not a denial and does not prove "
+    "that a payment did not happen \u2014 the record may not "
+    "have been written yet, backfill may be incomplete, or "
+    "it may predate this registry. Retry later or check the "
+    "settlement hash on-chain.")
+
+
+def _unknown_lookup_body(call_id=None, namespace=None,
+                         settlement_check=None):
+    """404 body for a missing call_id/record lookup."""
+    body = {"error": "receipt_not_found", "found": False,
+            "status": "unknown", "settled": None,
+            "note": NOT_FOUND_UNKNOWN_NOTE}
+    if settlement_check:
+        # Preserve Task 3/7 one-line verdict fields.
+        body["settlement_check"] = settlement_check
+        body["verdict"] = _verdict_line("none", settlement_check)
+    if call_id is not None:
+        body["call_id"] = call_id
+    if namespace is not None:
+        body["namespace"] = namespace
+    return body
+# --- end Task 2/7 helper ---
 
 
 def rail_for_network(network, default=None):
@@ -375,6 +410,45 @@ def free_claim_root(namespace, wallet, records, epoch):
         f"epoch_ms={int(float(epoch) * 1000)}",
     ))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# --- Task 3/7 verify verdict one-liner (Dec 23, 2026) ---
+# One honest line distinguishing what was actually checked.
+# "not checked" = no settlement lookup was attempted;
+# "unknown" = a lookup ran (or timed out) and did not confirm;
+# recorded/confirmed wording only when a registry record was
+# found. This service never checks settlement on-chain, so no
+# verdict here claims on-chain confirmation.
+def _verdict_line(document, settlement_check):
+    doc = {"verified": "Document verified.",
+           "not_verified": "Document not verified.",
+           "none": None}[document]
+    settle = {
+        "not_checked": "Settlement not checked.",
+        "recorded": "Settlement recorded in this namespace; "
+                    "on-chain settlement not checked.",
+        "confirmed_registry": "Settlement confirmed in the "
+                              "shared registry; on-chain "
+                              "settlement not checked.",
+        "not_found": "Settlement unknown: no matching record "
+                     "in this namespace.",
+        "not_found_shared": "Settlement unknown: no matching "
+                            "record in the shared registry.",
+        "lookup_timed_out": "Settlement unknown: lookup "
+                            "timed out.",
+        "lookup_failed": "Settlement unknown: lookup failed.",
+        "demo": "Settlement not checked: demo receipt, no "
+                "real payment.",
+    }[settlement_check]
+    return (doc + " " + settle) if doc else settle
+
+
+def _lookup_failure_check(exc):
+    msg = str(exc).lower()
+    if "locked" in msg or "timeout" in msg or "timed out" in msg:
+        return "lookup_timed_out"
+    return "lookup_failed"
+# --- end Task 3/7 verdict helper ---
 
 
 class Store:
@@ -1380,6 +1454,7 @@ class Store:
         if not row:
             return None
         return {"found": True, "call_id": call_id,
+                "status": "settled",
                 "settled": True, "network": row[2],
                 "resource": row[3], "settlement_hash": row[0],
                 "settlement_time": row[4] or row[1]}
@@ -1438,7 +1513,10 @@ class Store:
         itself prove on-chain settlement -- stored_in_registry
         (only reported when valid) says whether this namespace
         also recorded the call_id."""
-        verdict = {"valid": False, "namespace": tenant}
+        verdict = {"valid": False, "namespace": tenant,
+                   "settlement_check": "not_checked",
+                   "verdict": _verdict_line("not_verified",
+                                            "not_checked")}
         if not isinstance(receipt, dict):
             verdict["reason"] = "receipt_not_an_object"
             return verdict
@@ -1465,20 +1543,46 @@ class Store:
                     "valid": True, "key_id": k["key_id"],
                     "algorithm": "Ed25519"})
                 cid = receipt.get("call_id")
+                # Task 3/7: settlement_check/verdict state
+                # exactly what the registry lookup did.
+                check = "not_checked"
                 if cid:
                     verdict["call_id"] = cid
-                    with self._lock:
-                        row = self._db.execute(
-                            "SELECT 1 FROM tenant_records"
-                            " WHERE tenant=? AND call_id=?"
-                            " LIMIT 1",
-                            (tenant, str(cid))).fetchone()
-                    verdict["stored_in_registry"] = row is not None
+                    try:
+                        with self._lock:
+                            row = self._db.execute(
+                                "SELECT 1 FROM tenant_records"
+                                " WHERE tenant=? AND call_id=?"
+                                " LIMIT 1",
+                                (tenant, str(cid))).fetchone()
+                    except Exception as exc:
+                        row = None
+                        check = _lookup_failure_check(exc)
+                    if check == "not_checked":
+                        verdict["stored_in_registry"] = (
+                            row is not None)
+                        check = ("recorded" if row is not None
+                                 else "not_found")
+                verdict["settlement_check"] = check
+                verdict["verdict"] = _verdict_line("verified",
+                                                  check)
                 verdict["note"] = (
                     "Signature proves this receipt was issued by "
                     "the registered key holder for this namespace "
                     "and is unaltered. Check settlement_hash "
                     "on-chain for the payment itself.")
+                if verdict.get("stored_in_registry") is False:
+                    # Task 2/7: absence from the registry is
+                    # unknown, never a denial of payment.
+                    verdict["registry_status"] = "unknown"
+                    verdict["note"] += (
+                        " No stored record for this call_id "
+                        "was found in this namespace: status "
+                        "unknown. Not found is not a denial "
+                        "and does not prove that a payment "
+                        "did not happen \u2014 the record may "
+                        "not have been written yet or "
+                        "backfill may be incomplete.")
                 return verdict
         verdict["reason"] = "signature_invalid"
         if want is not None:
@@ -1725,11 +1829,15 @@ class Store:
         if not row:
             return None
         out = {
-            "found": True, "call_id": call_id, "settled": True,
+            "found": True, "call_id": call_id,
+            "status": "settled", "settled": True,
             "rail": row[4], "network": row[2], "resource": row[3],
             "settlement_hash": row[0],
             "settlement_time": row[6] or row[1],
             "sync_status": "in_shared_registry",
+            "settlement_check": "confirmed_registry",
+            "verdict": _verdict_line("none",
+                                     "confirmed_registry"),
         }
         # Amount/asset/key_id live inside the stored receipt
         # (base64 header value); surface only those fields.
@@ -1974,7 +2082,7 @@ ul{margin:8px 0;padding-left:20px}
 
 <section class="card">
 <h2>Settlement status by call_id</h2>
-<p class="mut">Look up whether a call settled, by the <code>call_id</code> inside its receipt. This returns rail, resource, amount and settlement hash only — never the receipt itself or the payer. Hosted equivalent: paid <code>GET /receipts/status/{call_id}</code> ($0.02) on any rail; try it unpaid to see the 402 terms, e.g. <a href="https://manteclaw-x402.fly.dev/receipts/status/example">/receipts/status/example</a>.</p>
+<p class="mut">Look up whether a call settled, by the <code>call_id</code> inside its receipt. <strong>If no record is found, the status is unknown: not found is not a denial and does not prove that a payment did not happen</strong> — the record may not have been written yet, backfill may be incomplete, or it may predate this registry. This returns rail, resource, amount and settlement hash only — never the receipt itself or the payer. Hosted equivalent: paid <code>GET /receipts/status/{call_id}</code> ($0.02) on any rail; try it unpaid to see the 402 terms, e.g. <a href="https://manteclaw-x402.fly.dev/receipts/status/example">/receipts/status/example</a>.</p>
 <div class="row"><input id="callId" placeholder="call_id (UUID from the receipt)"><button id="statusBtn">Look up</button></div>
 <div class="out" id="statusOut"></div>
 </section>
@@ -2058,7 +2166,7 @@ $("verifyBtn").onclick=async()=>{
     }
     const fields=["call_id","version","issued_at","rail","network","resource","method","amount","asset","settlement_hash","response_sha256","key_id"]
       .filter(k=>receipt[k]!==undefined).map(k=>k+": "+receipt[k]).join("\n");
-    out.innerHTML=(valid?'<span class="ok">VALID signature</span>':'<span class="err">INVALID signature</span>')
+    out.innerHTML=(valid?'<span class="ok">VALID signature</span> Document verified. Settlement not checked.':'<span class="err">INVALID signature</span> Document not verified. Settlement not checked.')
       +"\n"+fields.replace(/</g,"&lt;")
       +"\n\nSignature validity proves this receipt was issued by the key holder and is unaltered. "
       +"Also check response_sha256 against the response body you received, and settlement_hash against the on-chain settlement.";
@@ -2071,7 +2179,9 @@ $("statusBtn").onclick=async()=>{
   try{
     const r=await fetch("/public/status?call_id="+encodeURIComponent(id));
     const d=await r.json();
-    out.textContent=JSON.stringify(d,null,2);
+    out.textContent=(d&&d.found===false
+      ? "Status unknown — not found is not a denial and does not prove that a payment did not happen (the record may not have been written yet, or backfill may be incomplete).\n\n"
+      : "")+JSON.stringify(d,null,2);
   }catch(e){out.textContent="Error: "+e.message;}
 };
 (async()=>{
@@ -2454,7 +2564,7 @@ def recover_address(message, signature_hex):
 
 
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
-SERVICE_VERSION = "2026-12-23.6"
+SERVICE_VERSION = "2026-12-23.8"
 STARTED_EPOCH = time.time()
 
 
@@ -4535,10 +4645,16 @@ def openapi_spec():
             "summary": "Aggregate counts (no tenant data)",
             "responses": {"200": resp("Counts"), "429": r429}}},
         "/public/status": {"get": {
-            "summary": "Minimal settlement status by call_id",
+            "summary": "Minimal settlement status by call_id; "
+                       "missing call_id is 404 status unknown "
+                       "(not found is not a denial; settled: "
+                       "null, backfill may be incomplete)",
             "parameters": [q("call_id")],
-            "responses": {"200": resp("found/settled flags"),
+            "responses": {"200": resp("found, status settled"),
                           "400": resp("call_id_required", err),
+                          "404": resp("receipt_not_found, status "
+                                      "unknown \u2014 not a "
+                                      "denial of payment", err),
                           "429": r429}}},
         "/badge/{namespace}.svg": {"get": {
             "summary": "Dynamic seller badge SVG (live record "
@@ -4593,7 +4709,10 @@ def openapi_spec():
                     "Base64 receipt header value or receipt "
                     "JSON object"}}, ["receipt"])),
             "responses": {"200": resp(
-                "Verdict: valid, key_id, stored_in_registry"),
+                "Verdict: valid, key_id, stored_in_registry, "
+                "settlement_check, verdict (one-line: "
+                "document verified/not + settlement "
+                "recorded/unknown/not checked)"),
                 "400": resp("receipt_required", err),
                 "404": resp("namespace_not_found", err),
                 "413": resp("payload_too_large", err),
@@ -4682,7 +4801,10 @@ def openapi_spec():
                              "#/components/schemas/Record"}})),
                         "401": r401,
                         "403": resp("payer_mismatch", err),
-                        "404": resp("not_found", err),
+                        "404": resp("receipt_not_found, status "
+                                    "unknown \u2014 not found "
+                                    "is not a denial of "
+                                    "payment", err),
                         "429": r429}},
             "post": {"summary": "Write settlement record. "
                                 "Fingerprint dedupe: re-write "
@@ -4736,12 +4858,17 @@ def openapi_spec():
                  "allowance": allowance})),
                 "401": r401, "429": r429}}},
         "/status": {"get": {
-            "summary": "Minimal status by call_id (no receipt)",
+            "summary": "Minimal status by call_id (no receipt); "
+                       "missing call_id is 404 status unknown "
+                       "(not a denial of payment)",
             "parameters": [ns_param, q("call_id")],
             "security": session_sec,
-            "responses": {"200": resp("found/settled"),
+            "responses": {"200": resp("found, status settled"),
                           "400": resp("call_id_required", err),
-                          "401": r401, "429": r429}}},
+                          "401": r401,
+                          "404": resp("receipt_not_found, status "
+                                      "unknown", err),
+                          "429": r429}}},
         "/attempts": {"post": {
             "summary": "Note first presentation (exercised "
                        "counts); naturally idempotent per "
@@ -5167,7 +5294,8 @@ document.getElementById("verifyBtn").onclick=async()=>{{
       body:JSON.stringify({{receipt:receipt}})}});
     const d=await r.json();
     out.innerHTML=(d.valid?'<span class="ok">VALID</span>'
-      :'<span class="err">INVALID</span>')+"\\n"
+      :'<span class="err">INVALID</span>')
+      +(d.verdict?" "+d.verdict.replace(/</g,"&lt;"):"")+"\\n"
       +JSON.stringify(d,null,2).replace(/</g,"&lt;");
   }}catch(e){{out.textContent="Error: "+e.message;}}
 }};
@@ -5231,7 +5359,10 @@ DEMO_RECORDS = [
 def demo_verify(receipt):
     """Verdict for the demo receipt only; never touches the DB."""
     verdict = {"valid": False, "demo": True,
-               "namespace": DEMO_NAMESPACE}
+               "namespace": DEMO_NAMESPACE,
+               "settlement_check": "not_checked",
+               "verdict": _verdict_line("not_verified",
+                                        "not_checked")}
     if not isinstance(receipt, dict):
         verdict["reason"] = "receipt_not_an_object"
         return verdict
@@ -5244,6 +5375,8 @@ def demo_verify(receipt):
         verdict.update({
             "valid": True, "key_id": "demo-key-1",
             "algorithm": "Ed25519",
+            "settlement_check": "demo",
+            "verdict": _verdict_line("verified", "demo"),
             "note": "Demo receipt verified against the demo "
                     "key on this page. It represents no real "
                     "payment: payer and settlement hash are "
@@ -5348,7 +5481,8 @@ document.getElementById("verifyBtn").onclick=async()=>{{
       body:JSON.stringify({{receipt:receipt}})}});
     const d=await r.json();
     out.innerHTML=(d.valid?'<span class="ok">VALID (demo)</span>'
-      :'<span class="err">INVALID</span>')+"\n"
+      :'<span class="err">INVALID</span>')
+      +(d.verdict?" "+d.verdict.replace(/</g,"&lt;"):"")+"\n"
       +JSON.stringify(d,null,2).replace(/</g,"&lt;");
   }}catch(e){{out.textContent="Error: "+e.message;}}
 }};
@@ -5692,7 +5826,12 @@ MCP_TOOLS = [
           "settlement hash and time. Never returns the "
           "receipt or payer. This is the free preview already "
           "served at /public/status. Use when you hold a "
-          "call_id and need a quick settled-or-not check. "
+          "call_id and need a quick settlement check. A "
+          "missing call_id returns status unknown (settled: "
+          "null): not found is not a denial and does not "
+          "prove a payment did not happen \u2014 the record "
+          "may not be written yet or backfill may be "
+          "incomplete. "
           "Paid counterpart: GET /receipts/status/{call_id} "
           "on any rail ($0.02 on Base) adds shared-registry "
           "sync status and the full registry-backed verdict.",
@@ -5703,8 +5842,11 @@ MCP_TOOLS = [
     _tool("verify_tenant_receipt",
           "Verify a receipt issued by a registry tenant "
           "against that namespace's registered Ed25519 keys: "
-          "valid/invalid, key_id, and whether the call_id is "
-          "also stored in the registry. Tenant keys only, no "
+          "valid/invalid, key_id, whether the call_id is "
+          "also stored in the registry, and a one-line "
+          "verdict distinguishing settlement recorded vs "
+          "unknown (not found / lookup timed out) vs not "
+          "checked. Tenant keys only, no "
           "digest recomputation. Use when a service that "
           "hosts its receipts here gave you a receipt and "
           "its namespace. Paid counterpart: GET "
@@ -5933,15 +6075,13 @@ def _mcp_call(name, args):
             return {"error": "call_id_required"}, True
         out = STORE.public_status(cid)
         if out is None:
-            return {"found": False, "call_id": cid,
-                    "settled": False,
-                    "note": "No settlement with this call_id "
-                            "in the shared registry; it may "
-                            "not have settled or may predate "
-                            "the registry (Dec 19, 2026). "
-                            "Full verdict: paid GET "
-                            "/receipts/status/{call_id} on "
-                            "any rail."}, False
+            body = _unknown_lookup_body(
+                call_id=cid,
+                settlement_check="not_found_shared")
+            body["note"] += (
+                " Full verdict: paid GET "
+                "/receipts/status/{call_id} on any rail.")
+            return body, False
         return out, False
     if name in ("verify_tenant_receipt", "tenant_receipt_keys",
                 "namespace_availability"):
@@ -6097,6 +6237,16 @@ MCP_INFO_PAGE = """<!DOCTYPE html>
 <p class="mut">More free tools: <a href="https://manteclaw-mcp-lite.fly.dev/mcp">Manteclaw MCP Lite</a> (100 discovery tools). Paid APIs: 1,100+ endpoints across the five rail catalogs, linked from <a href="/uptime">/uptime</a>.</p>
 </main></body></html>"""
 
+
+
+# --- Task 6/7 bundle comparison page (Dec 23, 2026) ---
+# SWARM pocketback ask 7829, Alex approved. Prices verified
+# Dec 23, 2026 from payhip-promo-rotation.md store records:
+# 17 toolkits / 171 tools, toolkits $504, individual $1,508,
+# mega bundle $129. Static page + JSON; no auth, no state.
+BUNDLE_COMPARE_PAGE = '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>All-Access Mega Bundle vs individual toolkits — Manteclaw</title>\n<meta name="description" content="171 offline Web3 dev tools: $129 All-Access Mega Bundle vs $504 for all 17 themed toolkits vs $1,508 bought individually. Full price table.">\n<style>body{font:16px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;max-width:820px;margin:40px auto;padding:0 18px;color:#1a1a1a}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:8px 10px;text-align:left}th{background:#f4f4f4}td:nth-child(n+2),th:nth-child(n+2){text-align:right}tfoot td{font-weight:700;background:#f9f9f9}.big{font-size:20px}.mut{color:#555;font-size:14px}a{color:#0b57d0}</style>\n</head><body>\n<h1>All-Access Mega Bundle vs buying separately</h1>\n<p class="big"><strong>$129</strong> for all <strong>171 offline Web3 dev tools</strong> (all 17 themed toolkits) —\nvs <strong>$504</strong> buying the 17 toolkits separately (save <strong>$375, 74.4%</strong>),\nvs <strong>$1,508</strong> buying every tool individually (save <strong>$1,379, 91.4%</strong>).\nThat is $0.75 per tool in the bundle, vs $2.95 per tool via toolkits and $8.82 per tool individually.</p>\n<p><a href="https://payhip.com/b/03t5h"><strong>Get the All-Access Mega Bundle — $129 (Payhip)</strong></a> ·\nalso on <a href="https://cheasty1.gumroad.com/l/aluxau">Gumroad</a> and\n<a href="https://ko-fi.com/manteclaw/shop">Ko-fi</a> at the same price.</p>\n<table>\n<thead><tr><th>Toolkit (Payhip)</th><th>Tools</th><th>Toolkit price</th><th>Tools bought individually</th></tr></thead>\n<tbody>\n<tr><td><a href="https://payhip.com/b/ek1vQ">Protocol Dev Toolkit</a></td><td>10</td><td>$29</td><td>$91</td></tr>\n<tr><td><a href="https://payhip.com/b/MNL0l">Bitcoin Toolkit</a></td><td>10</td><td>$29</td><td>$89</td></tr>\n<tr><td><a href="https://payhip.com/b/D8ETy">Lightning, Nostr & Farcaster Toolkit</a></td><td>10</td><td>$29</td><td>$90</td></tr>\n<tr><td><a href="https://payhip.com/b/J8Cjf">Solana Toolkit</a></td><td>11</td><td>$29</td><td>$88</td></tr>\n<tr><td><a href="https://payhip.com/b/K2cGD">Ethereum Protocol Toolkit</a></td><td>10</td><td>$29</td><td>$89</td></tr>\n<tr><td><a href="https://payhip.com/b/jqvT4">Signatures, Hashes & Encoding Toolkit</a></td><td>10</td><td>$31</td><td>$95</td></tr>\n<tr><td><a href="https://payhip.com/b/xyVOv">DeFi Calculators</a></td><td>10</td><td>$32</td><td>$98</td></tr>\n<tr><td><a href="https://payhip.com/b/PcJ16">Auditors & Cross-Chain Checks</a></td><td>10</td><td>$31</td><td>$94</td></tr>\n<tr><td><a href="https://payhip.com/b/nCLmS">Uniswap & DEX Math Toolkit</a></td><td>10</td><td>$30</td><td>$92</td></tr>\n<tr><td><a href="https://payhip.com/b/oFU23">DeFi Risk & Yield Toolkit</a></td><td>10</td><td>$30</td><td>$92</td></tr>\n<tr><td><a href="https://payhip.com/b/90K1Y">Wallet Security & Approvals Toolkit</a></td><td>10</td><td>$31</td><td>$94</td></tr>\n<tr><td><a href="https://payhip.com/b/fBO2V">EVM Transaction Forensics</a></td><td>10</td><td>$29</td><td>$84</td></tr>\n<tr><td><a href="https://payhip.com/b/DNgRl">Gas & Fee Toolkit</a></td><td>10</td><td>$29</td><td>$83</td></tr>\n<tr><td><a href="https://payhip.com/b/hsc8z">Solana & Cross-Chain Toolkit</a></td><td>10</td><td>$29</td><td>$79</td></tr>\n<tr><td><a href="https://payhip.com/b/M1jAL">NFT & Token Standards Toolkit</a></td><td>10</td><td>$29</td><td>$85</td></tr>\n<tr><td><a href="https://payhip.com/b/hTjP4">Solidity & Proxy Dev Toolkit</a></td><td>10</td><td>$29</td><td>$80</td></tr>\n<tr><td><a href="https://payhip.com/b/TxrUt">Identity, Airdrops & Signatures Toolkit</a></td><td>10</td><td>$29</td><td>$85</td></tr>\n</tbody>\n<tfoot>\n<tr><td>All 17 toolkits</td><td>171</td><td>$504</td><td>$1,508</td></tr>\n<tr><td>All-Access Mega Bundle</td><td>171</td><td colspan="2">$129 — save $375 vs toolkits, $1,379 vs individual</td></tr>\n</tfoot>\n</table>\n<p class="mut">Coverage, honestly: every one of the 171 tools is covered above, grouped by its toolkit.\nToolkit prices and each toolkit\'s bought-individually subtotal are the store\'s recorded list prices\n(verified Dec 23, 2026 from the storefront promo records; the subtotals sum to the bundle\'s recorded\n$1,508 individual total). Individual tool names/prices are not itemized on this page — follow a toolkit\nlink for its contents. Prices can change; the store page is the price of record at checkout.\nMachine-readable version: <a href="/bundle-compare?format=json">/bundle-compare?format=json</a>.</p>\n<p class="mut">By Manteclaw — 1,100+ paid x402 endpoints across five rails:\n<a href="https://manteclaw-x402.fly.dev/catalog">catalog</a> ·\n<a href="/docs">receipt registry docs</a> · <a href="/signup">registry signup</a></p>\n</body></html>\n'
+BUNDLE_COMPARE_DATA = {'bundle': {'name': 'All-Access Mega Bundle', 'tools': 171, 'toolkits': 17, 'price_usd': 129, 'payhip': 'https://payhip.com/b/03t5h', 'gumroad': 'https://cheasty1.gumroad.com/l/aluxau', 'kofi_shop': 'https://ko-fi.com/manteclaw/shop'}, 'toolkits': [{'name': 'Protocol Dev Toolkit', 'tools': 10, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 91, 'payhip': 'https://payhip.com/b/ek1vQ'}, {'name': 'Bitcoin Toolkit', 'tools': 10, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 89, 'payhip': 'https://payhip.com/b/MNL0l'}, {'name': 'Lightning, Nostr & Farcaster Toolkit', 'tools': 10, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 90, 'payhip': 'https://payhip.com/b/D8ETy'}, {'name': 'Solana Toolkit', 'tools': 11, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 88, 'payhip': 'https://payhip.com/b/J8Cjf'}, {'name': 'Ethereum Protocol Toolkit', 'tools': 10, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 89, 'payhip': 'https://payhip.com/b/K2cGD'}, {'name': 'Signatures, Hashes & Encoding Toolkit', 'tools': 10, 'toolkit_price_usd': 31, 'individual_subtotal_usd': 95, 'payhip': 'https://payhip.com/b/jqvT4'}, {'name': 'DeFi Calculators', 'tools': 10, 'toolkit_price_usd': 32, 'individual_subtotal_usd': 98, 'payhip': 'https://payhip.com/b/xyVOv'}, {'name': 'Auditors & Cross-Chain Checks', 'tools': 10, 'toolkit_price_usd': 31, 'individual_subtotal_usd': 94, 'payhip': 'https://payhip.com/b/PcJ16'}, {'name': 'Uniswap & DEX Math Toolkit', 'tools': 10, 'toolkit_price_usd': 30, 'individual_subtotal_usd': 92, 'payhip': 'https://payhip.com/b/nCLmS'}, {'name': 'DeFi Risk & Yield Toolkit', 'tools': 10, 'toolkit_price_usd': 30, 'individual_subtotal_usd': 92, 'payhip': 'https://payhip.com/b/oFU23'}, {'name': 'Wallet Security & Approvals Toolkit', 'tools': 10, 'toolkit_price_usd': 31, 'individual_subtotal_usd': 94, 'payhip': 'https://payhip.com/b/90K1Y'}, {'name': 'EVM Transaction Forensics', 'tools': 10, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 84, 'payhip': 'https://payhip.com/b/fBO2V'}, {'name': 'Gas & Fee Toolkit', 'tools': 10, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 83, 'payhip': 'https://payhip.com/b/DNgRl'}, {'name': 'Solana & Cross-Chain Toolkit', 'tools': 10, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 79, 'payhip': 'https://payhip.com/b/hsc8z'}, {'name': 'NFT & Token Standards Toolkit', 'tools': 10, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 85, 'payhip': 'https://payhip.com/b/M1jAL'}, {'name': 'Solidity & Proxy Dev Toolkit', 'tools': 10, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 80, 'payhip': 'https://payhip.com/b/hTjP4'}, {'name': 'Identity, Airdrops & Signatures Toolkit', 'tools': 10, 'toolkit_price_usd': 29, 'individual_subtotal_usd': 85, 'payhip': 'https://payhip.com/b/TxrUt'}], 'totals': {'tools': 171, 'toolkits': 17, 'toolkits_separately_usd': 504, 'individual_tools_usd': 1508, 'bundle_usd': 129, 'savings_vs_toolkits_usd': 375, 'savings_vs_toolkits_pct': 74.4, 'savings_vs_individual_usd': 1379, 'savings_vs_individual_pct': 91.4, 'per_tool_bundle_usd': 0.75, 'per_tool_toolkits_usd': 2.95, 'per_tool_individual_usd': 8.82}, 'coverage': 'All 171 tools covered, grouped by toolkit. Toolkit prices and bought-individually subtotals are recorded store list prices verified 2026-12-23; individual tool names/prices are not itemized here.'}
+# --- end Task 6/7 bundle comparison page ---
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -6861,6 +7011,16 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "service": "Manteclaw x402 shared settlement registry",
             })
+        # Task 6/7 bundle comparison (Dec 23, 2026)
+        if path == "/bundle-compare":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            if (parse_qs(parsed.query).get("format")
+                    == ["json"]):
+                return self._send(200, BUNDLE_COMPARE_DATA, {
+                    "Cache-Control": "public, max-age=300"})
+            return self._send_html(BUNDLE_COMPARE_PAGE)
         # Public discovery (Dec 23, 2026): probes for these must
         # never hit the auth catch-all below (401) -- serve them,
         # and answer unknown /.well-known/* with a proper 404.
@@ -7041,13 +7201,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "call_id_required"})
             out = STORE.public_status(call_id.strip()[:128])
             if out is None:
-                return self._send(200, {
-                    "found": False, "call_id": call_id,
-                    "settled": False,
-                    "note": ("No settlement with this call_id is "
-                             "in the shared registry. It may not "
-                             "have settled, or may predate the "
-                             "shared registry (Dec 19, 2026).")})
+                return self._send(
+                    404, _unknown_lookup_body(
+                        call_id=call_id.strip()[:128],
+                        settlement_check="not_found_shared"))
             return self._send(200, out)
         _pf = re.match(
             r"^/public/tenants/([^/]+)/free-claim$", path)
@@ -7150,7 +7307,10 @@ class Handler(BaseHTTPRequestHandler):
                     _ns, (qs.get("key") or [None])[0],
                     payer=(qs.get("payer") or [None])[0])
                 if rec is None:
-                    return self._send(404, {"error": "not_found"})
+                    return self._send(
+                        404, _unknown_lookup_body(
+                            namespace=_ns,
+                            settlement_check="not_found"))
                 if rec == "payer_mismatch":
                     return self._send(
                         403, {"error": "payer_mismatch"})
@@ -7174,9 +7334,10 @@ class Handler(BaseHTTPRequestHandler):
                         400, {"error": "call_id_required"})
                 out = STORE.tenant_status(_ns, cid)
                 if out is None:
-                    return self._send(200, {
-                        "found": False, "call_id": cid,
-                        "settled": False})
+                    return self._send(
+                        404, _unknown_lookup_body(
+                            call_id=cid, namespace=_ns,
+                            settlement_check="not_found"))
                 return self._send(200, out)
             if _action == "keys":
                 return self._send(200, {
@@ -7189,7 +7350,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/records":
             rec = STORE.lookup((qs.get("key") or [None])[0])
             if rec is None:
-                return self._send(404, {"error": "not_found"})
+                return self._send(
+                    404, _unknown_lookup_body(
+                        settlement_check="not_found_shared"))
             return self._send(200, {"record": rec})
         if path == "/used":
             fp = (qs.get("fingerprint") or [None])[0]

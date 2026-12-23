@@ -171,6 +171,40 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("rail_uptime", body["tools"])
 
+    def test_not_found_is_unknown_not_denial(self):
+        # Task 2/7 (Dec 23, 2026): missing call_id/record is
+        # status unknown, settled null, never a denial.
+        code, body = req(
+            "GET", "/public/status?call_id=no-such-call-task2",
+            secret=None)
+        self.assertEqual(code, 404)
+        self.assertEqual(body["error"], "receipt_not_found")
+        self.assertFalse(body["found"])
+        self.assertEqual(body["status"], "unknown")
+        self.assertIsNone(body["settled"])
+        self.assertIn("not a denial", body["note"])
+        self.assertIn("backfill may be incomplete", body["note"])
+        self.assertIn("does not prove", body["note"])
+        code, body = req("GET", "/records?key=no-such-key-task2")
+        self.assertEqual(code, 404)
+        self.assertEqual(body["status"], "unknown")
+        self.assertIsNone(body["settled"])
+        self.assertIn("not a denial", body["note"])
+        code, body = self._mcp("tools/call", {
+            "name": "settlement_status_preview",
+            "arguments": {"call_id": "no-such-call-task2"}}, mid=9)
+        out = body["result"]["structuredContent"]
+        self.assertFalse(out["found"])
+        self.assertEqual(out["status"], "unknown")
+        self.assertIsNone(out["settled"])
+        self.assertIn("not a denial", out["note"])
+        # lookup UI carries the same plain wording
+        with urllib.request.urlopen(
+                BASE + "/receipts/lookup", timeout=5) as resp:
+            page = resp.read().decode()
+        self.assertIn("not found is not a denial", page)
+        self.assertIn("Status unknown", page)
+
     def test_demo_and_signup_checklist(self):
         def raw(path):
             with urllib.request.urlopen(BASE + path,
