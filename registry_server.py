@@ -215,6 +215,7 @@ _RAIL_BY_NETWORK_PREFIX = (
 # settled: false) as proof a payment did not happen: the record may
 # not have been written yet, backfill may be incomplete, or it may
 # predate this registry.
+FALLBACK_LOOKUP_COUNTS = {"fingerprint":0,"settlement_hash":0,"call_id":0,"miss":0}
 NOT_FOUND_UNKNOWN_NOTE = (
     "Status unknown: no matching record was found in this "
     "registry. Not found is not a denial and does not prove "
@@ -1185,8 +1186,13 @@ class Store:
                 " WHERE fingerprint=? OR call_id=? OR settlement_hash=?"
                 " LIMIT 1", (key, key, key)).fetchone()
         if not row:
+            FALLBACK_LOOKUP_COUNTS["miss"] += 1
             return None
+        _matched = "call_id" if key == row[2] else ("fingerprint" if key == row[0] else "settlement_hash")
+        FALLBACK_LOOKUP_COUNTS[_matched] += 1
         return {
+            "matched_by": _matched,
+            "fallback_lookup": _matched != "call_id",
             "fingerprint": row[0], "settlement_hash": row[1],
             "call_id": row[2], "ts": row[3], "network": row[4],
             "resource": row[5], "rail": row[6], "receipt": row[7],
@@ -2066,21 +2072,21 @@ class Store:
                    "verdict": _verdict_line("not_verified",
                                             "not_checked")}
         if not isinstance(receipt, dict):
-            verdict["reason"] = "receipt_not_an_object"
+            verdict["reason"] = "receipt_not_an_object"; verdict["error_class"] = "malformed"
             return verdict
         sig = _b64_any(receipt.get("signature") or "")
         if sig is None or len(sig) != 64:
-            verdict["reason"] = "missing_or_invalid_signature"
+            verdict["reason"] = "missing_or_invalid_signature"; verdict["error_class"] = "malformed_or_canonicalisation_suspect"
             return verdict
         keys = self.tenant_receipt_keys(tenant)
         if not keys:
-            verdict["reason"] = "no_registered_keys"
+            verdict["reason"] = "no_registered_keys"; verdict["error_class"] = "unknown_key"
             return verdict
         want = receipt.get("key_id")
         if want is not None:
             keys = [k for k in keys if k["key_id"] == want]
             if not keys:
-                verdict["reason"] = "key_not_registered"
+                verdict["reason"] = "key_not_registered"; verdict["error_class"] = "unknown_key"
                 verdict["key_id"] = want
                 return verdict
         message = canonical_receipt(receipt)
@@ -2132,7 +2138,7 @@ class Store:
                         "not have been written yet or "
                         "backfill may be incomplete.")
                 return verdict
-        verdict["reason"] = "signature_invalid"
+        verdict["reason"] = "signature_invalid"; verdict["error_class"] = "signature_mismatch"
         if want is not None:
             verdict["key_id"] = want
         return verdict
@@ -3340,7 +3346,7 @@ def recover_address(message, signature_hex):
 
 
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
-SERVICE_VERSION = "2026-12-23.16"
+SERVICE_VERSION = "2026-12-24.17"
 STARTED_EPOCH = time.time()
 
 
@@ -6374,11 +6380,11 @@ def demo_verify(receipt):
                "verdict": _verdict_line("not_verified",
                                         "not_checked")}
     if not isinstance(receipt, dict):
-        verdict["reason"] = "receipt_not_an_object"
+        verdict["reason"] = "receipt_not_an_object"; verdict["error_class"] = "malformed"
         return verdict
     sig = _b64_any(receipt.get("signature") or "")
     if sig is None or len(sig) != 64:
-        verdict["reason"] = "missing_or_invalid_signature"
+        verdict["reason"] = "missing_or_invalid_signature"; verdict["error_class"] = "malformed_or_canonicalisation_suspect"
         return verdict
     pub = _b64_any(DEMO_PUBLIC_KEY_B64) or b""
     if ed25519_verify(pub, sig, canonical_receipt(receipt)):
@@ -6395,7 +6401,7 @@ def demo_verify(receipt):
                     "registered for its namespace "
                     "(POST /public/tenants/{ns}/verify)."})
     else:
-        verdict["reason"] = "signature_invalid"
+        verdict["reason"] = "signature_invalid"; verdict["error_class"] = "signature_mismatch"
         verdict["note"] = ("Altered demo receipt rejected - "
                            "exactly what a tampered real "
                            "receipt gets.")
@@ -6528,6 +6534,17 @@ def leaderboard_page(snap):
     t = snap.get("totals") or {}
     rows = snap.get("rows") or []
     ex = snap.get("excluded") or {}
+    def _endpoint_cell(r):
+        # Endpoint only where a registry receipt proves it
+        # (snapshot field endpoints_proven); otherwise say so —
+        # never guess an endpoint from the price tier.
+        proven = r.get("endpoints_proven") or {}
+        if proven:
+            return ", ".join(
+                f"<code>{e(str(p))}</code> ×{n}"
+                for p, n in sorted(proven.items()))
+        return '<span class="mut">not provable</span>'
+
     trs = "".join(
         f"<tr><td>{r.get('rank')}</td>"
         f"<td><code>{e(str(r.get('payer_truncated')))}</code></td>"
@@ -6535,10 +6552,11 @@ def leaderboard_page(snap):
         f"<td>{e(str(r.get('label')))}</td>"
         f"<td>{r.get('settlements')}</td>"
         f"<td>${float(r.get('usd') or 0):,.2f}</td>"
+        f"<td>{_endpoint_cell(r)}</td>"
         f"<td>{e(str(r.get('last_seen') or '')[:10])}</td></tr>"
         for r in rows)
     if not trs:
-        trs = ('<tr><td colspan="7" class="mut">No non-prober '
+        trs = ('<tr><td colspan="8" class="mut">No non-prober '
                'payers yet.</td></tr>')
     return head + f"""
 <section class="card">
@@ -6571,8 +6589,13 @@ appear, are labelled and are not organic demand.</p>
 <section class="card">
 <h2>Ranked payers (prober excluded)</h2>
 <table><tr><th>#</th><th>Payer</th><th>Rail</th><th>Label</th>
-<th>Settlements</th><th>USD</th><th>Last seen</th></tr>
+<th>Settlements</th><th>USD</th><th>Endpoint (proven only)</th>
+<th>Last seen</th></tr>
 {trs}</table>
+<p class="mut">Endpoint is shown only where a shared-registry
+receipt proves which endpoint was called; chain data records
+amount/payer/time, not the endpoint, so every other row reads
+"not provable" rather than guessing from the price tier.</p>
 <p class="mut">Excluded, not ranked: prober
 <code>{e(str(ex.get('payer_truncated')))}</code> —
 {ex.get('settlements')} settlements /
@@ -7812,6 +7835,7 @@ def _mcp_call(name, args):
     if name == "registry_counts":
         out = STORE.public_counts()
         out["generated_at"] = _iso(time.time())
+        out["fallback_lookup_counts_since_boot"] = dict(FALLBACK_LOOKUP_COUNTS)
         out["notes"] = [
             "receipts_verified is null: verification is "
             "client-side and not observable here.",
@@ -9049,7 +9073,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/robots.txt":
             return self._send_text(robots_txt())
         if path in ("/.well-known/ai-catalog.json",
-                    "/.well-known/ard.json"):
+                    "/.well-known/ard.json",
+                    "/.well-known/agent.json",
+                    "/.well-known/agent-card.json"):
             return self._send(200, ai_catalog(), {
                 "Cache-Control": "public, max-age=300"})
         if (path.startswith("/.well-known/")
@@ -9061,6 +9087,7 @@ class Handler(BaseHTTPRequestHandler):
                               "/.well-known/ai-catalog.json",
                               "/.well-known/ard.json",
                               "/.well-known/mcp.json",
+                              "/.well-known/agent.json",
                               "/openapi.json", "/docs"]})
         if path.startswith("/datasets/weekly"):
             if self._dataset_get(path):
@@ -9436,8 +9463,11 @@ class Handler(BaseHTTPRequestHandler):
                     "namespace": _ns,
                     "keys": STORE.tenant_receipt_keys(_ns)})
             return self._send(404, {"error": "not_found"})
+        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/sample-claims"}
+        if path not in _AUTHED_GET:
+            return self._send(404, {"error": "not_found", "discovery": ["/llms.txt","/.well-known/agent.json","/.well-known/mcp.json","/openapi.json","/docs","/status"]})
         if not self._authed():
-            return self._send(401, {"error": "unauthorized"})
+            return self._send(401, {"error": "unauthorized", "error_class": "auth_required"})
         qs = parse_qs(parsed.query)
         if path == "/records":
             rec = STORE.lookup((qs.get("key") or [None])[0])
