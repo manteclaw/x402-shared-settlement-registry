@@ -212,6 +212,48 @@ this registry; delivery is a single-use 15-minute download URL
 per payer per drop; re-downloads via a `personal_sign` challenge
 at `POST /datasets/weekly/<week>/challenge|download`).
 
+## Checkpoints + dispute neighbours (Dec 24, 2026)
+
+Transparency for distrusting verifiers, and a dispute line that
+sits beside a settlement without ever editing it:
+
+- `GET /public/checkpoint/latest` — checkpoint over the public
+  leaf shape of every settlement record (`call_id, rail, network,
+  resource` path-only, `settlement_hash, settlement_time, amount,
+  asset`; never payer/fingerprint/receipt/finality): Merkle root
+  (RFC 6962 domain separation, odd promoted), hash-chain head,
+  `neighbour_root` over dispute entries, prev-checkpoint hash.
+  Builds at most hourly on public reads when state changed.
+- `GET /public/records.json?checkpoint_seq=N` — leaf-fields-only
+  export of the committed subset; recompute the root yourself.
+  `GET /public/status?call_id=&proof=1` adds an inclusion proof.
+- Anchoring: the checkpoint hash is submitted free to
+  OpenTimestamps calendars (**pending** calendar attestation until
+  a Bitcoin attestation upgrades it — not claimed as
+  Bitcoin-anchored while pending). Base calldata anchoring is
+  `not_anchored` until a dedicated low-balance anchor wallet
+  exists (treasury/main wallets never anchor); the exact payload
+  `x402ckpt:v1:<checkpoint_hash>:<seq>:<count>` is published and
+  anyone may anchor it (measured Dec 24, 2026: 24,619 gas at
+  0.006 gwei + L1 fee = 1.49e-7 ETH, ~$0.00045 at $3,000/ETH).
+- `GET /public/disputes/{call_id}` — dispute-neighbour chain:
+  dated entries with hand/signer and `settlement_unchanged: true`,
+  rendered at the same size as the settlement line (absence prints
+  "Dispute neighbour: none recorded."). `/{entry_hash}` is the
+  stable pointer both sides cite; `GET /public/disputes.json`
+  exports all entries for `neighbour_root` recomputation.
+- `POST /public/disputes/{call_id}` — signed intake, strict
+  schema (unknown fields rejected), hash-chained per call_id,
+  fresh-date window, rate-limited (10/hour/IP + 20/day/signer,
+  one open dispute per signer, 100 entries/call cap). Hands:
+  `payer` (EIP-191, must recover to the settlement payer wallet),
+  `tenant` (Ed25519 vs the namespace's registered receipt key,
+  signer `namespace:key_id`), `third_party` (EIP-191, labelled),
+  `operator` (registry-secret only, countersigned with the
+  published operator Ed25519 key; only operator resolves/notes).
+  A checkpoint proves the record set existed in this form by
+  anchor time; it does not prove on-chain settlement.
+
 ## License
 
 MIT — see `LICENSE`.

@@ -45,6 +45,7 @@ class TestRegistry(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp()
         env = dict(os.environ, REGISTRY_SECRET=SECRET,
                    UPTIME_PROBES_DISABLED="1",
+                   OTS_DISABLED="1",
                    REGISTRY_DB=os.path.join(cls.tmp, "reg.sqlite3"),
                    PORT=str(PORT))
         cls.proc = subprocess.Popen(
@@ -504,9 +505,9 @@ class TestChangelog(unittest.TestCase):
         code, d = req("GET", "/changelog?format=json", secret=None)
         self.assertEqual(code, 200)
         self.assertEqual(d["source"], "/feature-asks")
-        self.assertEqual(d["counts"]["shipped"], 15)
+        self.assertEqual(d["counts"]["shipped"], 19)
         self.assertEqual(d["counts"]["partial"], 1)
-        self.assertEqual(len(d["entries"]), 16)
+        self.assertEqual(len(d["entries"]), 20)
         dates = [e["shipped_date"] for e in d["entries"]]
         self.assertEqual(dates, sorted(dates, reverse=True))
         self.assertTrue(all(e["status"] in ("shipped", "partial")
@@ -599,6 +600,261 @@ class TestSla(unittest.TestCase):
         self.assertTrue(h["partial"])  # sampling just began
         self.assertTrue(
             win["windows"]["30d"]["base"]["partial"])
+
+
+class TestCheckpointDispute(unittest.TestCase):
+    """Checkpoint anchoring + dispute neighbours (Dec 24, 2026):
+    leaf-only export recomputes the root, inclusion proof
+    verifies, signed dispute intake per hand, operator
+    countersign, neighbour_root covers entries."""
+
+    @classmethod
+    def setUpClass(cls):
+        TestRegistry.setUpClass.__func__(cls)
+        import base64 as _b64
+        import hashlib as _hl
+        cls.b64 = _b64
+        cls.hl = _hl
+        # Test-only keys (private key 1 and 2; never funded).
+        cls.payer = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
+        receipt = _b64.b64encode(json.dumps({
+            "amount": "10000", "asset": "USDC",
+            "key_id": "test-key"}).encode()).decode()
+        for i, cid in enumerate(("ckpt-call-1", "ckpt-call-2")):
+            code, body = req("POST", "/records", {
+                "fingerprint": f"ckpt-fp-{i}",
+                "settlement_hash": "0x" + f"{i + 1:064x}",
+                "call_id": cid,
+                "ts": "2026-12-24T00:00:00Z",
+                "network": "eip155:8453",
+                "resource": "/example?secret=query-stripped",
+                "receipt": receipt,
+                "payer": cls.payer,
+                "settlement_time": "2026-12-24T00:00:00Z"})
+            assert code == 200, body
+
+    @classmethod
+    def tearDownClass(cls):
+        TestRegistry.tearDownClass.__func__(cls)
+
+    def _sign_eip191(self, priv, message):
+        # Minimal secp256k1 signing for tests (deterministic k,
+        # low-s). Server recover_address is the verifier.
+        import registry_server as rs
+        mb = message.encode()
+        digest = rs.keccak256(
+            b"\x19Ethereum Signed Message:\n"
+            + str(len(mb)).encode() + mb)
+        z = int.from_bytes(digest, "big")
+        n, p = rs._N, rs._P
+        k = int.from_bytes(self.hl.sha256(
+            priv.to_bytes(32, "big") + digest).digest(),
+            "big") % (n - 1) + 1
+        point = rs._pt_mul(k, rs._G)
+        r = point[0] % n
+        s = (pow(k, -1, n) * (z + r * priv)) % n
+        v = 27 + (point[1] & 1)
+        if s > n // 2:
+            s = n - s
+            v = 55 - v
+        return "0x" + (r.to_bytes(32, "big")
+                       + s.to_bytes(32, "big")
+                       + bytes([v])).hex()
+
+    def _entry(self, call_id, leaf_hash, prev, kind, hand,
+               signer, priv=None, statement="test dispute",
+               reason="not_delivered"):
+        import registry_server as rs
+        from datetime import datetime, timezone
+        entry = {
+            "version": rs.DISPUTE_VERSION,
+            "call_id": call_id,
+            "settlement_leaf_hash": leaf_hash,
+            "settlement_unchanged": True,
+            "kind": kind,
+            "date": datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"),
+            "hand": hand,
+            "signer": signer,
+            "reason_code": reason if kind == "dispute_opened"
+                           else None,
+            "statement": statement,
+            "evidence_hash": None,
+            "prev_entry_hash": prev,
+            "signature": {"scheme": "eip191",
+                          "value": "0x" + "00" * 65},
+        }
+        entry["entry_hash"] = rs.dispute_entry_hash(entry)
+        if priv is not None:
+            entry["signature"] = {
+                "scheme": "eip191",
+                "value": self._sign_eip191(
+                    priv,
+                    rs.dispute_signing_payload(entry).decode())}
+        return entry
+
+    def _merkle(self, hashes):
+        if not hashes:
+            return self.hl.sha256(b"").hexdigest()
+        level = list(hashes)
+        while len(level) > 1:
+            nxt = [self.hl.sha256(
+                b"\x01" + level[i] + level[i + 1]).digest()
+                for i in range(0, len(level) - 1, 2)]
+            if len(level) % 2:
+                nxt.append(level[-1])
+            level = nxt
+        return level[0].hex()
+
+    def test_checkpoint_export_and_proof(self):
+        code, body = req("GET", "/public/checkpoint/latest",
+                         secret=None)
+        self.assertEqual(code, 200)
+        cp = body["checkpoint"]
+        self.assertGreaterEqual(cp["record_count"], 2)
+        self.assertEqual(cp["anchor"]["base"]["status"],
+                         "not_anchored")
+        self.assertIn("neighbour_root", cp)
+        code, export = req(
+            "GET", "/public/records.json?checkpoint_seq="
+            + str(cp["checkpoint_seq"]), secret=None)
+        self.assertEqual(code, 200)
+        leaf_hashes = []
+        for rec in export["records"]:
+            for forbidden in ("payer", "fingerprint",
+                              "receipt"):
+                self.assertNotIn(forbidden, rec)
+            leaf = {f: rec[f] for f in (
+                "call_id", "rail", "network", "resource",
+                "settlement_hash", "settlement_time",
+                "amount", "asset")}
+            self.assertNotIn("?", leaf["resource"] or "")
+            leaf_hashes.append(self.hl.sha256(
+                b"\x00" + json.dumps(
+                    leaf, sort_keys=True,
+                    separators=(",", ":")).encode()).digest())
+        self.assertEqual(self._merkle(leaf_hashes),
+                         cp["merkle_root"])
+        code, status = req(
+            "GET", "/public/status?call_id=ckpt-call-1&proof=1",
+            secret=None)
+        self.assertEqual(code, 200)
+        proof = status["checkpoint_proof"]
+        self.assertTrue(proof["available"])
+        node = bytes.fromhex(proof["leaf_hash"])
+        for step in proof["proof"]:
+            sib = bytes.fromhex(step["hash"])
+            node = self.hl.sha256(
+                b"\x01" + (sib + node if step["side"] == "left"
+                           else node + sib)).digest()
+        self.assertEqual(node.hex(), proof["merkle_root"])
+        self.assertEqual(
+            status["dispute_neighbours"]["lines"][-1],
+            "Dispute neighbour: none recorded.")
+
+    def test_dispute_intake_hands_and_neighbour_root(self):
+        import registry_server as rs
+        code, view = req("GET", "/public/disputes/ckpt-call-1",
+                         secret=None)
+        self.assertEqual(code, 200)
+        self.assertEqual(view["dispute_state"], "none")
+        leaf_hash = view["settlement_leaf_hash"]
+        head = view["chain_head"]
+        # unknown field rejected (strict schema)
+        bad = self._entry("ckpt-call-1", leaf_hash, head,
+                          "dispute_opened", "third_party",
+                          self.payer, priv=1)
+        bad["smuggled"] = "x"
+        code, body = req("POST", "/public/disputes/ckpt-call-1",
+                         bad, secret=None)
+        self.assertEqual(code, 400)
+        # bad signature rejected
+        bad_sig = self._entry("ckpt-call-1", leaf_hash, head,
+                              "dispute_opened", "third_party",
+                              self.payer, priv=2)
+        code, body = req("POST", "/public/disputes/ckpt-call-1",
+                         bad_sig, secret=None)
+        self.assertEqual(code, 401)
+        # payer hand from non-payer rejected
+        wrong_payer_addr = ("0x2B5AD5c4795c026514f8317c7a215E218DcC"
+                            "D6cF")  # private key 2 address
+        wrong = self._entry("ckpt-call-1", leaf_hash, head,
+                            "dispute_opened", "payer",
+                            wrong_payer_addr, priv=2)
+        code, body = req("POST", "/public/disputes/ckpt-call-1",
+                         wrong, secret=None)
+        self.assertEqual(code, 401)
+        # payer opens (valid)
+        opened = self._entry("ckpt-call-1", leaf_hash, head,
+                             "dispute_opened", "payer",
+                             self.payer, priv=1,
+                             statement="paid, not delivered")
+        code, body = req("POST", "/public/disputes/ckpt-call-1",
+                         opened, secret=None)
+        self.assertEqual(code, 201, body)
+        self.assertEqual(body["dispute_state"], "open")
+        # idempotent replay
+        code, body = req("POST", "/public/disputes/ckpt-call-1",
+                         opened, secret=None)
+        self.assertEqual(code, 200)
+        self.assertTrue(body["already_recorded"])
+        # operator resolve without secret refused
+        resolve = self._entry(
+            "ckpt-call-1", leaf_hash, opened["entry_hash"],
+            "dispute_resolved", "operator", rs.OPERATOR_SIGNER,
+            statement="refunded")
+        resolve["signature"] = {"scheme": "ed25519",
+                                "value": "countersign"}
+        code, body = req("POST", "/public/disputes/ckpt-call-1",
+                         resolve, secret=None)
+        self.assertEqual(code, 403)
+        # with secret: registry countersigns
+        code, body = req("POST", "/public/disputes/ckpt-call-1",
+                         resolve)
+        self.assertEqual(code, 201, body)
+        self.assertEqual(body["dispute_state"], "resolved")
+        self.assertEqual(
+            body["entry"]["signature"]["key_id"],
+            rs.OPERATOR_SIGNER)
+        # chain view: valid, signatures valid, same-size lines
+        code, view = req("GET", "/public/disputes/ckpt-call-1",
+                         secret=None)
+        self.assertTrue(view["chain_valid"], view)
+        self.assertTrue(all(e["signature_valid"]
+                            for e in view["entries"]))
+        self.assertIn("settlement unchanged",
+                      view["lines"][1])
+        # force checkpoint: neighbour_root covers both entries
+        code, body = req("POST", "/checkpoints/build", {})
+        self.assertEqual(code, 200)
+        cp = body["checkpoint"]
+        self.assertEqual(cp["neighbour_count"], 2)
+        code, export = req(
+            "GET", "/public/disputes.json?checkpoint_seq="
+            + str(cp["checkpoint_seq"]), secret=None)
+        self.assertEqual(
+            self._merkle([bytes.fromhex(e["entry_hash"])
+                          for e in export["entries"]]),
+            cp["neighbour_root"])
+        # settlement unchanged in status
+        code, status = req(
+            "GET", "/public/status?call_id=ckpt-call-1",
+            secret=None)
+        self.assertEqual(status["status"], "settled")
+        self.assertEqual(
+            status["dispute_neighbours"]["state"], "resolved")
+
+    def test_zz_dispute_rate_limit(self):
+        import registry_server as rs
+        self.assertEqual(
+            rs.RATE_LIMITS["dispute_write"]["limit"], 10)
+        codes = []
+        for _ in range(12):
+            code, _body = req(
+                "POST", "/public/disputes/ckpt-call-2",
+                {"bogus": True}, secret=None)
+            codes.append(code)
+        self.assertIn(429, codes)
 
 
 if __name__ == "__main__":
