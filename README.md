@@ -165,6 +165,27 @@ $1.00 USDC per 1,000 records) also serves:
   (Base, Solana, XRPL, Cardano, Polygon) plus the registry,
   cached 60 seconds. Current status only; no historical
   uptime percentage is claimed.
+- **Status widget** (embeddable, Dec 23, 2026):
+  `/status-widget` — live services-operational count, record
+  totals, chain-checked finality counts
+  (finalized/observed/unknown/reorged) and registry process
+  uptime. Embed in a catalog or docs page:
+
+  ```html
+  <iframe src="https://manteclaw-x402-registry.fly.dev/status-widget"
+          width="440" height="230" style="border:0"
+          title="Manteclaw x402 registry status" loading="lazy"></iframe>
+  ```
+
+  SVG twin for README/catalog images:
+  `https://manteclaw-x402-registry.fly.dev/status-widget.svg`
+  (JSON: `/status-widget?format=json`, light theme:
+  `?theme=light`). Honest numbers only: uptime is the current
+  registry process (no historical percentage is persisted or
+  claimed), and finalized counts chain evidence only —
+  unchecked records stay `unknown`. A copied/static image
+  proves nothing; trust it only loaded live from the registry
+  domain, clicking through to `/uptime`.
 
 ## Weekly dataset drop (x402, Base)
 

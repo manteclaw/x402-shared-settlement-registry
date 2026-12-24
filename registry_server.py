@@ -38,6 +38,14 @@ Endpoints (JSON in/out):
   GET  /uptime                     -> public status page: all five
        rails + this registry, live health probes cached 60s
        (no auth; Dec 23, 2026). JSON twin: GET /uptime.json
+  GET  /status-widget              -> embeddable status widget
+       (no auth; Dec 23, 2026): iframe HTML card (frameable,
+       ?theme=light|dark), SVG twin /status-widget.svg (or
+       ?format=svg) for catalogs/README, JSON ?format=json.
+       Honest live numbers only: services operational (same
+       60s-cached probes as /uptime), record totals, chain-
+       checked finality counts, registry process uptime
+       (current process only; no historical % is claimed).
   POST /mcp                        -> free MCP server (streamable
        HTTP, stateless JSON-RPC; no auth, no tenant keys):
        registry status/counts, minimal settlement-status
@@ -120,6 +128,13 @@ Endpoints (JSON in/out):
   GET  /payers                     -> public payer leaderboard
        (HTML; prober excluded + labelled, addresses truncated).
   GET  /public/payers.json         -> same snapshot as JSON.
+  GET  /proof                      -> paid-call proof wall
+       (HTML; every digest-counted settlement with honest label
+       prober / unknown / incentivized / buyer, amount, rail,
+       explorer tx link; own-wallet tests from registry records
+       in a separate excluded section. Dec 23, 2026).
+  GET  /public/proof.json          -> same feed as JSON
+       (alias /proof.json).
   POST /payer-leaderboard          -> secret-authed snapshot push
        from the earnings digest (truncated addresses only).
   GET  /datasets/weekly            -> weekly dataset drop
@@ -2067,6 +2082,53 @@ class Store:
         out["snapshot_pushed_epoch"] = row[1]
         return out
 
+    def own_wallet_tests(self, limit=200):
+        """Registry-recorded settlements paid from Manteclaw's
+        own wallets (proof wall, Dec 23, 2026). These are
+        verification/test/top-up payments: NEVER earnings,
+        never in the digest totals. Scope is this registry's
+        records only (shared registry live Dec 19, 2026;
+        backfill may add older rows) — not an all-time census
+        of self-payments, and the page says so. Payer is
+        truncated; receipt/fingerprint/call_id never leave."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT settlement_hash, ts, network, resource,"
+                " rail, receipt, payer, settlement_time"
+                " FROM records WHERE payer IS NOT NULL"
+                " ORDER BY COALESCE(settlement_time, ts) DESC"
+            ).fetchall()
+        out = []
+        for tx, ts, network, resource, rail, receipt, payer, \
+                stime in rows:
+            if (payer or "").lower() not in OWN_WALLETS_LOWER:
+                continue
+            amount = asset = None
+            try:
+                rec = json.loads(base64.b64decode(receipt))
+                amount = rec.get("amount")
+                asset = rec.get("asset")
+            except Exception:
+                pass
+            out.append({
+                "ts": stime or ts, "rail": rail,
+                "network": network,
+                "label": "own-wallet-test",
+                "payer_truncated": (payer[:10] + "…"
+                                    if len(payer) > 11
+                                    else payer),
+                "resource": (resource or "").split("?")[0][:120],
+                "amount": amount,
+                "asset_truncated": (str(asset)[:14] + "…"
+                                    if asset and len(str(asset)) > 15
+                                    else asset),
+                "tx": tx,
+                "tx_url": _tx_url(rail, tx),
+                "counted_in_totals": False,
+            })
+        return {"count": len(out), "rows": out[:limit],
+                "truncated": len(out) > limit}
+
     def service_status(self):
         """Aggregate-only status for GET /status: totals, no
         payer/fingerprint/receipt data, no tenant names."""
@@ -2084,6 +2146,31 @@ class Store:
                     "SELECT COUNT(*) FROM tenant_topups"
                     " WHERE status='settled'"),
             }
+
+    def finality_counts(self):
+        """Aggregate finality breakdown for the status widget
+        (Dec 23, 2026): chain-checked states across rail
+        settlement records + tenant records. NULL (pre-feature,
+        not yet checked) counts as unknown -- never upgraded
+        to finalized without chain evidence. Aggregates only."""
+        out = {}
+        with self._lock:
+            for label, table in (
+                    ("settlements", "records"),
+                    ("tenant_records", "tenant_records")):
+                counts = {s: 0 for s in FINALITY_STATES}
+                for state, n in self._db.execute(
+                        "SELECT COALESCE(finality_status,"
+                        "'unknown'), COUNT(*) FROM " + table
+                        + " GROUP BY 1"):
+                    counts[state if state in counts
+                           else "unknown"] += n
+                out[label] = counts
+        out["total"] = {
+            s: out["settlements"][s]
+            + out["tenant_records"][s]
+            for s in FINALITY_STATES}
+        return out
 
     # Test-like namespaces (Dec 22, 2026 tenant analytics): our
     # own smoke/signup/quota/keys/sdk probes (smoke-test-dec22,
@@ -2638,7 +2725,7 @@ ul{margin:8px 0;padding-left:20px}
 
 <section class="card">
 <h2>Hosted registry for your own service</h2>
-<p>Running an x402 service? Get a tenant namespace and API key on this registry — <a href="/docs">interactive signup</a> — 100 records free once you bind a wallet (one free claim per wallet), then $1.00 USDC per 1,000 records via x402. Sellers can embed a live <a href="/docs">“receipts verified” badge</a> bound to their namespace. Who actually pays Manteclaw: <a href="/payers">payer leaderboard</a> (prober excluded, identified buyers: 0 stated plainly). Agents: free <a href="/mcp">MCP server</a> (read-only registry tools, no key) · <a href="/uptime">rail uptime</a>.</p>
+<p>Running an x402 service? Get a tenant namespace and API key on this registry — <a href="/docs">interactive signup</a> — 100 records free once you bind a wallet (one free claim per wallet), then $1.00 USDC per 1,000 records via x402. Sellers can embed a live <a href="/docs">“receipts verified” badge</a> bound to their namespace. Who actually pays Manteclaw: <a href="/payers">payer leaderboard</a> (prober excluded, identified buyers: 0 stated plainly) and the <a href="/proof">paid-call proof wall</a> (every counted settlement, honestly labelled, with explorer links). Agents: free <a href="/mcp">MCP server</a> (read-only registry tools, no key) · <a href="/uptime">rail uptime</a>.</p>
 </section>
 
 <section class="card">
@@ -2856,7 +2943,9 @@ table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px
 curl https://manteclaw-x402-registry.fly.dev/datasets/weekly/2026-W52
 # -&gt; 402 {accepts:[{scheme:"exact",network:"eip155:8453",asset:USDC,amount:"4000000",payTo:...}], offers:{pass_4w_usdc:"12.00",...}}
 # sign with any x402 client, retry with PAYMENT-SIGNATURE header
-curl https://manteclaw-x402-registry.fly.dev/datasets/weekly/2026-W52/sample -o sample.zip</pre>
+curl https://manteclaw-x402-registry.fly.dev/datasets/weekly/2026-W52/sample -o sample.zip
+# Next drop 2026-W53 (full drop Mon Dec 28, 2026): free 25-row preview sample now, no charge
+curl https://manteclaw-x402-registry.fly.dev/datasets/weekly/2026-W53/sample -o w53-preview-sample.zip</pre>
 </section>
 
 <section class="card">
@@ -2946,7 +3035,24 @@ export class Registry {
 <p class="mut">Markdown: <code>[![Receipts verified by Manteclaw registry](https://manteclaw-x402-registry.fly.dev/badge/your-namespace.svg)](https://manteclaw-x402-registry.fly.dev/verify/your-namespace)</code></p>
 <p class="mut"><strong>How it works:</strong> the badge is a dynamic SVG served live from this registry, bound to your namespace — it renders your real stored-record count from the registry database (5-minute cache), or “not found” / “disabled” if the namespace does not exist or is disabled. Clicking it lands on <code>/verify/your-namespace</code> here, which shows the same namespace live (records stored, registered receipt keys, wallet-bound) and lets anyone paste one of your receipts for a verdict against your registered Ed25519 key (<code>POST /public/tenants/your-namespace/verify</code>). A static generic fallback exists at <code>/badge.svg</code> for surfaces that cannot hotlink a dynamic image — it proves nothing by itself.</p>
 <p class="mut"><strong>Abuse, honestly:</strong> anyone can paste or copy a badge image, so a copied/static badge proves nothing. The proof is that the <code>&lt;img&gt;</code> loads from <code>manteclaw-x402-registry.fly.dev/badge/{namespace}.svg</code> and the click lands on this domain naming the namespace the seller claims — copying another seller's badge points at <em>their</em> namespace, which the verify page names in plain text. Record count is records you wrote through; it does not by itself prove each settled on-chain — that chain is receipt signature + <code>stored_in_registry</code> + <code>settlement_hash</code> on-chain. Register your signing key (section 5) or the verify page will say receipts cannot be publicly verified yet.</p>
-<p class="mut">Also public: the <a href="/payers">x402 payer leaderboard</a> for the Manteclaw service itself — prober excluded and labelled, identified buyers stated honestly.</p>
+<p class="mut">Also public: the <a href="/payers">x402 payer leaderboard</a> and <a href="/proof">paid-call proof wall</a> for the Manteclaw service itself — prober excluded/labelled, identified buyers stated honestly.</p>
+</section>
+
+<section class="card" id="status-widget">
+<h2>9. Status widget — embed live uptime + finality stats</h2>
+<p>Show live registry health on your site or catalog. The widget renders honest live numbers from this registry: services operational (five x402 rails + this registry, same 60-second-cached health probes as <a href="/uptime">/uptime</a>), total records stored, chain-checked finality counts (finalized / observed / unknown / reorged), and registry process uptime. No historical uptime percentage is claimed — none is persisted; “uptime” is the current registry process, and a restart resets it. Finalized counts only records with chain evidence (see <code>GET /public/status</code>); unchecked pre-feature records count as unknown, never as finalized.</p>
+<p><strong>HTML card (iframe, auto-refreshes every 60s; <code>?theme=light</code> also available):</strong></p>
+<pre>&lt;iframe src="https://manteclaw-x402-registry.fly.dev/status-widget"
+        width="440" height="230" style="border:0"
+        title="Manteclaw x402 registry status" loading="lazy"&gt;&lt;/iframe&gt;</pre>
+<p><strong>SVG image (catalogs, README, anywhere an <code>&lt;img&gt;</code> fits):</strong></p>
+<pre>&lt;a href="https://manteclaw-x402-registry.fly.dev/uptime"&gt;
+  &lt;img src="https://manteclaw-x402-registry.fly.dev/status-widget.svg"
+       alt="Manteclaw x402 registry status — live uptime and finality stats"&gt;
+&lt;/a&gt;</pre>
+<p class="mut">Markdown: <code>[![Manteclaw x402 registry status](https://manteclaw-x402-registry.fly.dev/status-widget.svg)](https://manteclaw-x402-registry.fly.dev/uptime)</code></p>
+<p class="mut"><strong>Honesty, as with the badge:</strong> a copied/static widget image proves nothing — trust it only when the iframe/image loads live from <code>manteclaw-x402-registry.fly.dev</code> and the click lands on <a href="/uptime">/uptime</a> here. Machine-readable twin: <code>GET /status-widget?format=json</code>. Live preview:</p>
+<iframe src="/status-widget" width="440" height="230" style="border:0;max-width:100%" title="Manteclaw x402 registry status" loading="lazy"></iframe>
 </section>
 
 <section class="card">
@@ -3107,7 +3213,7 @@ def recover_address(message, signature_hex):
 
 
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
-SERVICE_VERSION = "2026-12-23.11"
+SERVICE_VERSION = "2026-12-23.13"
 STARTED_EPOCH = time.time()
 
 
@@ -4838,6 +4944,88 @@ DATASET_DROPS = {
 }
 
 
+# --- Next-drop preview sample (Dec 23, 2026) ---
+# Sample-only preview of the upcoming 2026-W53 drop: 25 free
+# synthetic rows, same schema/formulas, distinct preview seed
+# 20265300. NOT a subset of the full drop and NOT purchasable:
+# the full ~1,800-row W53 drop is generated fresh (different
+# seed) by the weekly-dataset-drop job on Mon Dec 28, 2026 and
+# added to DATASET_DROPS then. A week present in DATASET_DROPS
+# always supersedes its preview entry below.
+DATASET_PREVIEWS = {
+    "2026-W53": {
+        "title": "Synthetic Agent Endpoint Pricing and Conversion Benchmarks — Weekly Drop 02 (2026-W53) free preview sample",
+        "rows": 1800, "seed": 20265300,
+        "release_date": "2026-12-28",
+        "schema": "id, week, rail, category, tier, price_usd, modeled_calls, conversion_rate, settlement_success_rate, median_latency_ms, repeat_payer_share, modeled_revenue_usd, synthetic",
+        "zip_name": "agent-endpoint-pricing-conversion-weekly-drop-02-preview-sample.zip",
+        "sample_csv_name": "agent-endpoint-pricing-conversion-weekly-drop-02-preview-sample.csv",
+        "sample_json_name": "agent-endpoint-pricing-conversion-weekly-drop-02-preview-sample.json",
+        "files": {
+            "sample/README.md": (
+                "H4sIAAAAAAACA3VU227jNhB911cM0DzYgSzLThQ4WvShTbxogTYNmiyCoii8jDi22FCiQFKR9RL0"
+                "I/YL90t6KDvOZbFAIlvmcOacOWfmB/pomena8qPijm5E1Wimr/99oZu+9iV7VdBPG649LWvZGIUv"
+                "11YVqt6QqCVdmPqRrVOmpp+5LspK2AcX0x3zg+7p0pqG0jmN5un8bHKXnYyj6Oavq9tflre/XpAU"
+                "XuQ0z6gykjVL4n2FSYfr1OwhWdM5AgK2wiPovidBjlmyjK57X6Ly/tBYGj1fCgEUqmYnaTpO6Mp4"
+                "siz0oQZAFkJrfOAaLnHdchJ9ds+kc/K25c+E9Di0fYCRRNFtqRzhT9DHP5fLA0a3a9uoNlSUwm54"
+                "TE17r5UrAUOULCSZNSEzrVuto+d2kESDkkPzB6at4yEQKfEoSq7E0GlpiraCDki4NrZqtQAKF4XQ"
+                "btdtx1YxCN23PmRAnyzT1R+3oV/tvWP/GsNQOn+B9DSLF2k6AQR6gy6QfWn+2rIrqVO+RFKp1mu2"
+                "wRpDtwEystBROLz8jr5dckHzRTzko9FTep6nKS1vx/SoBL3CHXwQ0AWQhVWNh5vy6Og0Qfinm8sL"
+                "atjusEAqQUez+eFkbVq7d4twoN4IJYfwprUQAq1ErWh7Cg8Gh+KHYAUSrTcTIOcOjgheHyIQTxCw"
+                "Cd1pRB+a7T6gm8FwCB1KRF3JNSlPvG0UmpHQBdBrs8mp9L5x+XRaCYhUaNFNQlaU2SjnbZ+sdZ9I"
+                "fpzu6brpjj4mYhA5JyXjoSUxWaF08KfnjbF9TF6xBTnMHa9ah7D9xKz2Fi4OU7gKOsUQxHvNgcHK"
+                "tUXBzu0PKpZK1CuNl7roVxUuW25Y+BUYs105uJdf8u8HY1f0MBvRZEA0HQDl5DykF1bSUZqks0l4"
+                "ZnQPjgEyV6qtwsksDSfzLKCtGuOU5/BzltJomyaL6SxJ8T/P8MjoX+U92zEKvaNGT5Qmp3M6PnRn"
+                "JdE8zMdxkGQ0OTseUI3x/mmUJmfxLDkdo6bGhMKXfwNcOotRMPsnZH+bJEczHAtYh2bJSUyS12pi"
+                "lXug2YDccdFa5fvwGodJV/UkyIn3WUys4TfQQN43+gAzDFJjaIUeZbiJ6IBvV/PD98QaqJ4vMprQ"
+                "EswW6VsaixQszs/PA41vVH1X8gyhWYb728AjjMLWNnpaQDRRm1d4X+lNP75jcfyNFscvlsT379EY"
+                "8VYUHj4zbY2lTaeyCcK+27TvF+1vSFw7uCvsQ1VTj0kn09VYM0L3Tjm4z8i2CCMqDebWD9phdMNm"
+                "saJ7XitJdPd6PeZvFisLSL2bud1qC5tsN4W0Vqwl0ATu2LgdmpVE/wMR0E+XLwcAAA=="
+            ),
+            "sample/agent-endpoint-pricing-conversion-weekly-drop-02-preview-sample.csv": (
+                "H4sIAAAAAAACA5VVy47bMAy8F+ifaAOR1PM/CvQYqI666zaxA9vZNn9fko7z3hY9WRDg4XA4Q7Ub"
+                "86vWn2Yo7dY0Zaqv/XA0U1sHsx/apq4P48bs+k3d1s26KdvtaJq+e6/D2PbdeuAfzFinaVt3tZvW"
+                "46Fp6jjO97u6aUu33vK5a47r3WiGuq9lWu/LsQ7r8a0M9Qw91PfaHeZy47Gb3urUNp8/gUGL4eWr"
+                "JzP229IVs6nf25ehHX8yv7prDztjV4DeYAhyyjnxJyeKBlzkI2HyJqw8eTBfhkP9/AkvmE0ZNqXr"
+                "GXRo38vUvtfRjFPpNnzP/1ow4C0fMCQU2MAgAElKkCUnn5TohEsX3H2/Pb723VOyJGzJC3wGgcgR"
+                "PJMFPoYc/XyDJ1B3Af1WRhG7OQztdLylyR0m/d9hUJ7ZGYcChZiJ26dAC03/2H555eG9/Oi/jfew"
+                "qHiUAwmsC9GQU0E8U15hhHxCDXc8P4BkRC+ImEEFjawlzEJCREPcwVnP+Ei0+z7dwKEIl/nk7anx"
+                "gAYsZdXS83mVbFo4pmcD+n01GpsMwTxvyEoPWX+S3tHmLDqCX9DygzV/cTzqHUGDIGNwGdSXATMb"
+                "SHwJifvFleXJnAC58q2GF/c0/W7fjy2Hyq6iTEVZWutnEVkCUhEjhWTSylmMCyg8qjjUsZahebth"
+                "GkTLJK2SizA3zz4FOZLA0ioFFugEi8+0vITojjAFmPkqLsfKWankvMjBop7NCXSngUz8MiDhqNEB"
+                "dDpvx7kMqieXEP/kFN2C5f4j6N6wjALj50wGWSAkwEiJw8SlYliA/d+bvzW8j1kldP5s+CAlgPHy"
+                "ykVeTyfY8IzvtT95lrqOwNmoJDn00amSLCV376w/KxnvlGzeStu9bMpUbgiK573q59XywQYzbzgb"
+                "EXVLpbOi6Xkkr6ctostflGYTZTCUpV+PeoNXcFcR+j3st9rtXbxj0iVmlVtiidiLUsWito24OBLt"
+                "Qx5vvcONImiUSSVjHsRZVDfJfmPvMLcFDR6y+NELEVBfGau2ScwHtF2XHSq0X1Y5Pnl4nq0Mtow2"
+                "HeO80sSbcuGdtk5pyTbSnX5P0KRrr6mGNBuQaaGq6r2GMFwkdP8KnwN9ZBHnd4tXYlIt+ZngvpHd"
+                "TGdy/mG4HymIWUdJs2F4VeCsKT+3Ug3OU/kDbgJyTa0IAAA="
+            ),
+            "sample/agent-endpoint-pricing-conversion-weekly-drop-02-preview-sample.json": (
+                "H4sIAAAAAAACA8WZ327aShDG7/MUKNcN2pn93xfpRVWhrdkmbsFGa5MWHZ13PyY4Oq3qGQY7Ve+S"
+                "NRjz45tvvtn9eLf65261uq+39+9X8O785/ecvw3/3KNC9/DB6vuX1ZLq3Xm1a3epSZe1KvX5sS2n"
+                "8/o2f6kfSt19u1zq61zOy4eS9/Vxf1k8lLrKm2N3/iy1BrQvq/t2m3d5u6nSbtcNV9C5y93b5jmX"
+                "rm6bTRk+6PKeGMPLxS73/S7vc9NvumNV5a77/0UxaH+5c97WqdnshgtNddrsz3cHc7lW8iGnfnNI"
+                "p1w23VMql/dqDL8+VcnPuTm+PrVbW20vmLpT0z/lvq6G5b4c893q33c/w0QBzCqVbWraKZqlfk59"
+                "/Zy7X3l2fWq2w7umgCqY5AlWkTzRBbzO041feZInhMACVdowQIcXhKBFQLUA6KHdnR7b5i3kqSl9"
+                "akviVBHMdZweLCNP4Gi66C1Lc7g5imgaAc3Pqcu/o+xydSx1f7pFmNMkXQASpTPoBMqMhkRpxt+P"
+                "QIkYNVvp2mmZMO2SSk+Pwzd7+Np+7pbzRKSdU0enr/M0jnZObRTL03LKhDV6iCKcbrYyZ7EkUFoa"
+                "JUYQmKYffXGyykdPpDwTPDIs9VAcQs/0S6TZfOlv4Ei4JZhIgrRKVOMOaZBKR94vLbKqDCrIVBmW"
+                "dZ8f4r6jwnTXAa6Lv5YWK0ikvRJHq6NqW8XIeyVYGca4IGJ+H1DkmyQ5XdpAN3ATQZAvHUYmD7H5"
+                "EgJb2rhW2slKe9TDHJ8kwlDV7g9tV/d5CqanWg6jS6WsxCgNTVPzRum1CwzNsDYKvYwmLHHKkruc"
+                "SvV0gzYd5Zejs0/2cONBUud0vNTAxkvN89Tr4EZ7usoTl/klMf7Mkah2wClUAFTR449RrHEai5Ht"
+                "PxqEIRP07HL/rY8z3YdSJTP0ABpBFzeB7uKO98zhB+TjUAzeyCCavzCUTxON4yNP1rmVjJGO2+XQ"
+                "LFHUgRvKzfBzeScjav9Inc9I7NbTQXNoI3ZhYndsI4IR1zTPuDZ+3Fa6ytMtU6g8ZwIx99DtHIzy"
+                "AlkG2i294d3SWL7QjbJCt/Sz3bJ6SnXzsE19ukGSVGinXVM7K8jsTjlakvzGm/KI7FaRikHomuFN"
+                "p0i2h5tpVTIZUwdJJoq0KHVkS9tiAJYjijlKhp8f5bATFPacUdwHeoIcJjzBvjo4Jqk7trQVapai"
+                "QZQlS1QLRshbohBR0wh0QEdtBJtsYXzR9PjIblrC6y4eGYUwCjHCgvHx7Q4nxr2dSYdEJUhBAZmm"
+                "zVe2iYZ3SHjdPboKc9Fhz+37GkQCYurbe8lOG3MwEdlmY412V055ZHM46tkeeTNGqsAtM4FDkARJ"
+                "Q8866HmQVvE+6aQ2af7mvGiAOcNFlBySRXpXKPAxEpHdxQAc4rgWytEuaNlv55JIjzYGtST/ODr/"
+                "4OjB1PQdHX/kCEC3nLtP/wHbm4xMYSAAAA=="
+            ),
+        },
+    },
+}
+
 def dataset_latest_week():
     return max(DATASET_DROPS) if DATASET_DROPS else None
 
@@ -4976,19 +5164,36 @@ def dataset_zip_bytes(week, watermark_lines):
 
 
 def dataset_sample_zip_bytes(week):
-    drop = DATASET_DROPS[week]
+    preview = week not in DATASET_DROPS
+    drop = (DATASET_PREVIEWS[week] if preview
+            else DATASET_DROPS[week])
     readme = _dataset_blob(
         drop, "sample/README.md").decode()
-    readme += (
-        "\n---\nFREE SAMPLE (25 rows, watermarked): full drop "
-        f"is {drop['rows']} rows. Buy one drop for $4.00 USDC "
-        "or a 4-week pass for $12.00 USDC (no auto-renewal) "
-        f"via x402 on Base: {DATASET_BASE_URL}"
-        f"/datasets/weekly/{week} (catalog: "
-        f"{DATASET_BASE_URL}/datasets/weekly). Synthetic "
-        "data, disclosed in the README. License: use in your "
-        "own analysis/products; do not resell the raw "
-        "dataset.\n")
+    if preview:
+        readme += (
+            "\n---\nFREE PREVIEW SAMPLE (25 rows, no charge): "
+            "synthetic preview rows, NOT a subset of the full "
+            f"drop. Full {week} drop (~{drop['rows']} rows, "
+            "fresh seed) releases "
+            f"{drop['release_date']} via the weekly dataset "
+            "subscription: $4.00 USDC per drop or a $12.00 "
+            "USDC 4-week pass (no auto-renewal) via x402 on "
+            f"Base (catalog: {DATASET_BASE_URL}"
+            "/datasets/weekly). Synthetic data, disclosed in "
+            "the README. License: use in your own "
+            "analysis/products; do not resell the raw "
+            "dataset.\n")
+    else:
+        readme += (
+            "\n---\nFREE SAMPLE (25 rows, watermarked): full "
+            f"drop is {drop['rows']} rows. Buy one drop for "
+            "$4.00 USDC or a 4-week pass for $12.00 USDC "
+            "(no auto-renewal) via x402 on Base: "
+            f"{DATASET_BASE_URL}/datasets/weekly/{week} "
+            f"(catalog: {DATASET_BASE_URL}/datasets/weekly). "
+            "Synthetic data, disclosed in the README. "
+            "License: use in your own analysis/products; do "
+            "not resell the raw dataset.\n")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for name in (drop["sample_csv_name"],
@@ -5066,6 +5271,38 @@ def dataset_catalog():
         "license": "Use in your own analysis/products; do "
                    "not resell the raw dataset.",
         "drops": drops,
+        "next_drop_preview": [
+            {
+                "week": week, "title": p["title"],
+                "synthetic": True, "preview_seed": p["seed"],
+                "schema": p["schema"],
+                "sample_url": f"{DATASET_BASE_URL}"
+                              f"/datasets/weekly/{week}/sample",
+                "sample_csv_url": f"{DATASET_BASE_URL}"
+                                  f"/datasets/weekly/{week}"
+                                  "/sample.csv",
+                "sample_json_url": f"{DATASET_BASE_URL}"
+                                   f"/datasets/weekly/{week}"
+                                   "/sample.json",
+                "sample_rows": 25, "sample_free": True,
+                "full_drop_release_date": p["release_date"],
+                "full_drop_rows_planned": p["rows"],
+                "price_usdc": "4.00",
+                "pass_4w_price_usdc": "12.00",
+                "auto_renewal": False,
+                "note": "Free preview sample (no charge), "
+                        "published ahead of the full drop. "
+                        "Preview rows are synthetic, same "
+                        "schema/formulas, and are NOT a "
+                        "subset of the full drop, which is "
+                        "generated fresh with a different "
+                        "seed on the release date. The full "
+                        "drop is not purchasable until then; "
+                        "$4.00/drop or $12.00 4-week pass, "
+                        "no auto-renewal.",
+            }
+            for week, p in sorted(DATASET_PREVIEWS.items())
+            if week not in DATASET_DROPS],
         "latest_week": dataset_latest_week(),
         "contact": "manteclaw@proton.me",
     }
@@ -5156,6 +5393,28 @@ def openapi_spec():
             "responses": {"200": resp("Per-service status, "
                                       "latency, checked_at"),
                           "429": r429}}},
+        "/status-widget": {"get": {
+            "summary": "Embeddable status widget (HTML iframe "
+                       "card, frameable): services operational, "
+                       "record totals, finality counts, "
+                       "registry process uptime. "
+                       "?theme=light|dark, ?format=svg|json",
+            "parameters": [
+                q("theme", required=False,
+                  desc="light or dark (default dark)"),
+                q("format", required=False,
+                  desc="svg or json (default HTML)")],
+            "responses": {"200": resp(
+                "text/html widget card (or SVG/JSON twin)"),
+                          "429": r429}}},
+        "/status-widget.svg": {"get": {
+            "summary": "Status widget as SVG image for "
+                       "catalogs/README embeds (same live "
+                       "numbers as /status-widget)",
+            "responses": {"200": resp(
+                "image/svg+xml status card, Cache-Control "
+                "public, max-age=60"),
+                          "429": r429}}},
         "/mcp": {"post": {
             "summary": "Free MCP server (streamable HTTP, "
                        "stateless JSON-RPC 2.0, no auth): "
@@ -5233,6 +5492,22 @@ def openapi_spec():
                        "requests with shipped/partial/open "
                        "status, public handles only",
             "responses": {"200": resp("text/html page or JSON"),
+                          "429": r429}}},
+        "/proof": {"get": {
+            "summary": "Paid-call proof wall (HTML): every "
+                       "digest-counted settlement with honest "
+                       "label (prober/unknown/incentivized/"
+                       "buyer), amount, rail, explorer tx "
+                       "link; own-wallet tests separate and "
+                       "excluded from totals. "
+                       "?label=&page= filters.",
+            "responses": {"200": resp("text/html proof wall"),
+                          "429": r429}}},
+        "/public/proof.json": {"get": {
+            "summary": "Proof-wall feed as JSON: totals, "
+                       "breakdown by label, settlements, "
+                       "own_wallet_tests (excluded)",
+            "responses": {"200": resp("Feed or null"),
                           "429": r429}}},
         "/public/payers.json": {"get": {
             "summary": "Payer leaderboard snapshot as JSON",
@@ -6092,6 +6367,7 @@ def leaderboard_page(snap):
         '<p class="sub">Settlements to the Manteclaw x402 '
         'service (1,100+ endpoints, five rails), ranked by '
         'settlements then dollars. Addresses truncated. '
+        '<a href="/proof">Paid-call proof wall</a> · '
         '<a href="/receipts/lookup">Receipt lookup</a> · '
         '<a href="/docs">Registry docs</a> · '
         '<a href="/public/payers.json">JSON</a></p>')
@@ -6154,6 +6430,292 @@ appear, are labelled and are not organic demand.</p>
 <code>{e(str(ex.get('payer_truncated')))}</code> —
 {ex.get('settlements')} settlements /
 ${float(ex.get('usd') or 0):,.2f}. {e(str(ex.get('note') or ''))}</p>
+</section>
+</main></body></html>"""
+
+
+# --- Paid-call proof wall (Dec 23, 2026, Task 5/8) ---
+# One public feed of every settlement the earnings digest
+# counts, each with its honest evidence label, amount, rail
+# and an explorer link — plus a clearly separate own-wallet
+# test section that is excluded from every total. Counted rows
+# arrive inside the same secret-authed snapshot push as
+# /payers (x402-payer-leaderboard-publish.py, from the digest
+# ledgers), so /proof and /payers totals cannot drift apart.
+# Own-wallet rows are read live from this registry's records
+# (payer in OWN_WALLETS, the digest's SELF_PAYERS_* set plus
+# rail merchant/buyer wallets). No full payer address, receipt,
+# fingerprint or call_id is ever served here.
+
+OWN_WALLETS = {
+    # EVM (digest SELF_PAYERS_EVM + Polygon merchant)
+    "0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175",
+    "0x30fc76dcf3baa44c7e743a599b2ae1e0c93e9976",
+    "0xd2cd1e4beed4d24c8e4864e5fcd62c8492c2c983",
+    "0xa1e0f0a70487d09acf8d56f4ec4e171b23201d3c",
+    "0x3672f98919b5fef825ae4e6372de8f124b06f948",
+    "0xafd3fba3b49ff75de6339f822bc24b4d696a2541",
+    "0xcc6333d953a84a3394a5fe855d0f8b8cda121141",
+    "0x63ab663ecdbd46c5e645c5160c04c154bb71ccfd",
+    # Solana (digest SELF_PAYERS_SOL_ALL + payee)
+    "3NGJCYzYHDfGvyhozLd2GUTHNAdUxq8FA2CZXiHJWj9j",
+    "AFGHELzXdQB9YyjqiuHNA9QDx3Uc7ogRRijp8ydHWoTz",
+    "5WbH7HXBopqTnjPx82TzrpxZyKpwUPLsyJFwX6hSw8cK",
+    "Bkd6W9THp8qKgCYcamEkYx4Rk6TTHkUnRsegMaDZXwz2",
+    # XRPL merchant + buyer
+    "rPHoEiC7muKnc6AcyLw2xCLysethtVfdcM",
+    "rEXdFrZE8Y8SanbTbMDP4qeo5GJCapi4wH",
+    # Cardano merchant + buyer
+    "addr1qy384tgja4s8fd63a27xwz8659w4m2pumpnjxt9apcctwz"
+    "arm0t749upxqxxg9rg79679g4k8h728yty3mrqyq7p6tdsxar0eq",
+    "addr1q8e6vlur4fxhrh929gn0kwvndyjcndjl6s5sw0z0zse5hn98es"
+    "5cxwwy6pg2dyqa4real5prk3jccq52e2h8ql3wlgyqd4lha9",
+}
+# EVM/Cardano payers arrive lowercased or checksummed depending
+# on rail; base58/XRPL are case-sensitive but lowercasing both
+# sides is still an exact-identity test for a fixed known set.
+OWN_WALLETS_LOWER = {w.lower() for w in OWN_WALLETS}
+_TX_URL = {
+    "base": "https://basescan.org/tx/{}",
+    "base-eurc": "https://basescan.org/tx/{}",
+    "polygon": "https://polygonscan.com/tx/{}",
+    "solana": "https://solscan.io/tx/{}",
+    "xrpl": "https://livenet.xrpl.org/transactions/{}",
+    "cardano": "https://cardanoscan.io/transaction/{}",
+}
+PROOF_LABELS = ("prober", "unknown", "incentivized", "buyer",
+                "crawler", "directory")
+
+
+def _tx_url(rail, tx):
+    if tx and rail in _TX_URL:
+        return _TX_URL[rail].format(tx)
+    return None
+
+
+def proof_snapshot(snap, own):
+    """JSON shape for /public/proof.json; also feeds the page.
+    Breakdown is computed from the rows themselves so what is
+    shown always sums to what is listed."""
+    rows = (snap or {}).get("settlements") or []
+    breakdown = {}
+    for label in PROOF_LABELS:
+        sel = [r for r in rows if r.get("label") == label]
+        breakdown[label] = {
+            "settlements": len(sel),
+            "usd": round(sum(r.get("amount_usd") or 0
+                             for r in sel), 4),
+        }
+    totals = (snap or {}).get("totals") or {}
+    return {
+        "generated_at": (snap or {}).get("generated_at"),
+        "snapshot_pushed_epoch":
+            (snap or {}).get("snapshot_pushed_epoch"),
+        "source": (snap or {}).get("source"),
+        "totals": totals,
+        "breakdown_by_label": breakdown,
+        "identified_buyers": totals.get("identified_buyers", 0),
+        "settlements": rows,
+        "own_wallet_tests": {
+            "label": "own-wallet-test",
+            "count": own["count"],
+            "rows": own["rows"],
+            "truncated": own["truncated"],
+            "excluded_from_totals": True,
+            "scope": "settlements recorded in this shared "
+                     "registry (live Dec 19, 2026; backfill "
+                     "may include older rows) paid from "
+                     "Manteclaw's own wallets — verification "
+                     "tests, top-ups and entitlements. Not an "
+                     "all-time census of self-payments and "
+                     "never earnings.",
+        },
+        "notes": [
+            "Counted rows are the earnings-digest ledgers "
+            "(own-wallet excluded at scan time); totals match "
+            "/payers by construction (same snapshot).",
+            "prober = machine-paced repeat payer, pattern "
+            "fits a listing-venue health-check/catalog "
+            "prober, venue unproven; not demand.",
+            "unknown = no identity or pattern evidence; a "
+            "single unexplained payment is not proof of "
+            "demand and is not presented as such.",
+            "incentivized = task-market-incentivized payer; "
+            "real third-party money bought with credits, "
+            "never organic demand.",
+            "Payer addresses truncated; no receipt, "
+            "fingerprint or call_id is published here.",
+        ],
+    }
+
+
+def _fmt_usd(v):
+    if v is None:
+        return "—"
+    s = f"{float(v):.4f}".rstrip("0").rstrip(".")
+    return "$" + (s if "." in s else s + ".00")
+
+
+def _tx_cell(r):
+    e = _html.escape
+    tx = str(r.get("tx") or "")
+    if not tx:
+        return "—"
+    short = tx[:12] + "…" + tx[-6:] if len(tx) > 20 else tx
+    url = r.get("tx_url") or _tx_url(r.get("rail"), tx)
+    if url:
+        return (f'<a href="{e(url)}"><code>{e(short)}</code></a>')
+    return f"<code>{e(short)}</code>"
+
+
+def proof_page(snap, own, label_filter="all", page=1):
+    e = _html.escape
+    data = proof_snapshot(snap, own)
+    rows = data["settlements"]
+    t = data["totals"]
+    b = data["breakdown_by_label"]
+    head = (
+        '<!DOCTYPE html><html lang="en"><head><meta charset='
+        '"utf-8"><meta name="viewport" content="width=device-'
+        'width, initial-scale=1"><title>Paid-call proof wall '
+        '— Manteclaw x402</title><meta name="description" '
+        'content="Every settled paid call on the Manteclaw '
+        'x402 service with honest labels: prober, unknown, '
+        'incentivized, own-wallet test. Identified buyers: 0.">'
+        f'<style>{_PAGE_CSS}</style></head><body><main>'
+        '<h1>Paid-call proof wall</h1>'
+        '<p class="sub">Every settlement the earnings digest '
+        'counts for the Manteclaw x402 service (1,100+ '
+        'endpoints, five rails), newest first, each labelled '
+        'by evidence. <a href="/payers">Payer leaderboard</a> '
+        '· <a href="/receipts/lookup">Receipt lookup</a> · '
+        '<a href="/public/proof.json">JSON feed</a></p>')
+    if not snap or not rows:
+        return head + (
+            '<section class="card"><h2>No snapshot yet</h2>'
+            '<p class="mut">The earnings digest has not pushed '
+            'a settlement snapshot to this registry yet. No '
+            'numbers are shown rather than stale or invented '
+            'ones.</p></section></main></body></html>')
+    usd_sum = round(sum(r.get("amount_usd") or 0 for r in rows), 2)
+    recon = (
+        f'Rows listed: {len(rows)} · row USD sum '
+        f'${usd_sum:,.2f} · digest total '
+        f'{t.get("settlements")} settlements / '
+        f'${float(t.get("usd") or 0):,.2f} — '
+        + ("<strong>reconciled</strong>."
+           if len(rows) == t.get("settlements")
+           and usd_sum == round(float(t.get("usd") or 0), 2)
+           else '<strong class="warn">does not reconcile; '
+                'trust the digest total and treat this feed '
+                'as stale.</strong>'))
+    filters = ["all"] + [l for l in PROOF_LABELS
+                         if b[l]["settlements"] or
+                         l in ("prober", "unknown",
+                               "incentivized")] + ["own-wallet-test"]
+    flinks = " · ".join(
+        f'<strong>{e(f)}</strong>' if f == label_filter else
+        f'<a href="/proof?label={e(f)}">{e(f)}</a>'
+        for f in filters)
+    summary = f"""
+<section class="card">
+<h2>The honest headline</h2>
+<p>All-time counted: <strong>{t.get('settlements')} settlements ·
+${float(t.get('usd') or 0):,.2f}</strong>. Of that,
+<strong>{b['prober']['settlements']} / {_fmt_usd(b['prober']['usd'])}
+is the prober</strong> (machine-paced repeat payer; pattern fits a
+listing-venue health-check/catalog prober, venue unproven — not
+demand), <strong>{b['unknown']['settlements']} /
+{_fmt_usd(b['unknown']['usd'])} is unknown</strong> (no identity or
+pattern evidence; not presented as demand),
+<strong>{b['incentivized']['settlements']} /
+{_fmt_usd(b['incentivized']['usd'])} is incentivized</strong>
+(task-market-bought, never organic), and
+<strong>identified buyers: {data['identified_buyers']}</strong>.
+Own-wallet tests are listed separately below and are
+<strong>excluded from every total</strong>.</p>
+<p class="mut">{recon} Snapshot generated
+{e(str(data['generated_at']))} from {e(str(data['source']))};
+pushed by the daily earnings digest — that date is the freshness
+stamp. Payer addresses truncated; amounts at face for
+USD-denominated assets.</p>
+<p>Filter: {flinks}</p>
+</section>"""
+    per = 100
+    if label_filter == "own-wallet-test":
+        sel = own["rows"]
+        total_sel = own["count"]
+        title = "Own-wallet tests (excluded from totals)"
+        note = ('<p class="mut">' + e(
+            data["own_wallet_tests"]["scope"]) + '</p>')
+        def row_html(r):
+            amt = r.get("amount")
+            return (
+                f"<tr><td>{e(str(r.get('ts') or '')[:19])}</td>"
+                f"<td>{e(str(r.get('rail')))}</td>"
+                f"<td>own-wallet-test</td>"
+                f"<td><code>{e(str(r.get('payer_truncated')))}"
+                f"</code></td>"
+                f"<td>{e(str(amt)) if amt is not None else '—'}"
+                f"</td>"
+                f"<td>{e(str(r.get('resource') or ''))}</td>"
+                f"<td>{_tx_cell(r)}</td></tr>")
+        cols = ("<tr><th>Time (UTC)</th><th>Rail</th>"
+                "<th>Label</th><th>Payer</th><th>Amount</th>"
+                "<th>Resource</th><th>Tx</th></tr>")
+    else:
+        sel = rows if label_filter == "all" else [
+            r for r in rows if r.get("label") == label_filter]
+        total_sel = len(sel)
+        title = ("Counted settlements" if label_filter == "all"
+                 else f"Counted settlements — {label_filter}")
+        note = ""
+        def row_html(r):
+            amt = _fmt_usd(r.get("amount_usd"))
+            if r.get("amount_usd") is None:
+                amt = (f"{r.get('amount_atomic')} "
+                       f"{e(str(r.get('currency') or ''))} "
+                       f"(atomic, unconverted)")
+            return (
+                f"<tr><td>{e(str(r.get('ts') or '')[:19])}</td>"
+                f"<td>{e(str(r.get('rail')))}</td>"
+                f"<td>{e(str(r.get('label')))}</td>"
+                f"<td><code>{e(str(r.get('payer_truncated')))}"
+                f"</code></td>"
+                f"<td>{amt} {e(str(r.get('currency') or ''))}</td>"
+                f"<td>{_tx_cell(r)}</td></tr>")
+        cols = ("<tr><th>Time (UTC)</th><th>Rail</th>"
+                "<th>Label</th><th>Payer</th><th>Amount</th>"
+                "<th>Tx</th></tr>")
+    pages = max(1, (len(sel) + per - 1) // per)
+    page = min(max(1, page), pages)
+    chunk = sel[(page - 1) * per: page * per]
+    trs = "".join(row_html(r) for r in chunk) or (
+        '<tr><td colspan="7" class="mut">None.</td></tr>')
+    nav = ""
+    if pages > 1:
+        parts = []
+        for p in range(1, pages + 1):
+            parts.append(
+                f"<strong>{p}</strong>" if p == page else
+                f'<a href="/proof?label={e(label_filter)}'
+                f'&amp;page={p}">{p}</a>')
+        nav = '<p class="mut">Page: ' + " · ".join(parts) + "</p>"
+    own_line = ""
+    if label_filter != "own-wallet-test":
+        own_line = (
+            f'<p class="mut">Plus {own["count"]} own-wallet '
+            f'test settlement(s) recorded in this registry, '
+            f'excluded from the totals above: '
+            f'<a href="/proof?label=own-wallet-test">view '
+            f'them</a>. Scope: '
+            + e(data["own_wallet_tests"]["scope"]) + "</p>")
+    return head + summary + f"""
+<section class="card">
+<h2>{e(title)} ({total_sel})</h2>
+{note}
+<table>{cols}{trs}</table>
+{nav}{own_line}
 </section>
 </main></body></html>"""
 
@@ -6357,8 +6919,223 @@ def uptime_page(snap):
         "MCP server</a> (includes a rail_uptime tool) · "
         "<a href=\"/docs\">registry docs</a> · "
         "<a href=\"/signup\">registry signup</a> (100 records "
-        "free on wallet bind, then $1.00 USDC per 1,000).</p>"
+        "free on wallet bind, then $1.00 USDC per 1,000) · "
+        "embed this status: <a href=\"/status-widget\">"
+        "status widget</a> (HTML/SVG/JSON, snippet in "
+        "<a href=\"/docs#status-widget\">docs</a>).</p>"
         "</main></body></html>")
+
+
+# --- Status widget (Dec 23, 2026, Task 4/8) ---
+# Embeddable live card for catalogs/docs: HTML iframe twin,
+# SVG image twin, JSON twin, all from the same numbers.
+# Honesty rules, same as /uptime + badge: services-operational
+# is the 60s-cached live probe snapshot; registry uptime is
+# the CURRENT process only (no historical % persisted or
+# claimed); finalized counts chain evidence only, unchecked
+# records stay unknown. A copied/static image proves nothing;
+# the proof is loading live from this domain.
+
+def _fmt_uptime(seconds):
+    seconds = max(0, int(seconds))
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def status_widget_data():
+    now = time.time()
+    snap = uptime_snapshot()
+    counts = STORE.service_status()
+    fin = STORE.finality_counts()
+    services = snap["services"]
+    operational = sum(1 for s in services
+                      if s["status"] == "operational")
+    records_total = (counts["settlements_all_rails"]
+                     + counts["tenant_records"])
+    return {
+        "ok": True,
+        "service": "Manteclaw x402 receipt registry",
+        "version": SERVICE_VERSION,
+        "overall": snap["overall"],
+        "generated_at": _iso(now),
+        "checked_at": snap["checked_at"],
+        "services_operational": operational,
+        "services_total": len(services),
+        "services": [{"rail": s["rail"],
+                      "label": s["label"],
+                      "status": s["status"]}
+                     for s in services],
+        "registry_uptime_seconds": int(now - STARTED_EPOCH),
+        "registry_started_at": _iso(STARTED_EPOCH),
+        "records": {
+            "total": records_total,
+            "settlements_all_rails":
+                counts["settlements_all_rails"],
+            "tenant_records": counts["tenant_records"],
+            "namespaces": counts["namespaces"],
+        },
+        "finality": fin["total"],
+        "finality_by_source": {
+            "settlements": fin["settlements"],
+            "tenant_records": fin["tenant_records"]},
+        "notes": [
+            "Services operational = live GET /health probes "
+            "of the five rails + this registry, cached 60s "
+            "(same snapshot as /uptime).",
+            "Registry uptime is the current process only; "
+            "no historical uptime percentage is persisted "
+            "or claimed, and a restart resets it.",
+            "Finalized = chain evidence only (see "
+            "/public/status); unchecked records count as "
+            "unknown, never as finalized.",
+        ],
+        "links": {
+            "uptime": "/uptime", "status": "/status",
+            "docs": "/docs#status-widget",
+            "widget": "/status-widget",
+            "widget_svg": "/status-widget.svg",
+        },
+        "embed": {
+            "iframe": (
+                '<iframe src="https://'
+                'manteclaw-x402-registry.fly.dev'
+                '/status-widget" width="440" height="230" '
+                'style="border:0" title="Manteclaw x402 '
+                'registry status" loading="lazy"></iframe>'),
+            "img": (
+                '<a href="https://'
+                'manteclaw-x402-registry.fly.dev/uptime">'
+                '<img src="https://'
+                'manteclaw-x402-registry.fly.dev'
+                '/status-widget.svg" alt="Manteclaw x402 '
+                'registry status"></a>'),
+        },
+    }
+
+
+def status_widget_page(data, theme="dark"):
+    esc = html.escape
+    light = theme == "light"
+    bg = "#ffffff" if light else "#0d1117"
+    card = "#f6f8fa" if light else "#161b22"
+    line = "#d0d7de" if light else "#30363d"
+    tx = "#1f2328" if light else "#e6edf3"
+    mut = "#59636e" if light else "#8b949e"
+    dot = {"operational": "#3fb950", "degraded": "#d29922",
+           "down": "#f85149", "unknown": "#8b949e"}
+    fin = data["finality"]
+    rec = data["records"]
+    up = _fmt_uptime(data["registry_uptime_seconds"])
+    rows = (
+        ("Services operational",
+         f"{data['services_operational']}/"
+         f"{data['services_total']}"),
+        ("Records stored",
+         f"{rec['total']:,} ({rec['settlements_all_rails']:,}"
+         f" settlements + {rec['tenant_records']:,} tenant)"),
+        ("Finalized (chain-checked)",
+         f"{fin['finalized']:,} · observed "
+         f"{fin['observed']:,} · unknown "
+         f"{fin['unknown']:,} · reorged {fin['reorged']:,}"),
+        ("Registry uptime (process)",
+         f"{up} since {data['registry_started_at']}"),
+    )
+    body_rows = "".join(
+        f"<tr><td>{esc(k)}</td><td><strong>{esc(v)}"
+        f"</strong></td></tr>" for k, v in rows)
+    return (
+        "<!DOCTYPE html><html lang=\"en\"><head>"
+        "<meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, "
+        "initial-scale=1\">"
+        "<meta http-equiv=\"refresh\" content=\"60\">"
+        "<title>Manteclaw x402 registry status</title>"
+        "<style>*{box-sizing:border-box}body{margin:0;"
+        f"background:{bg};color:{tx};"
+        "font:14px/1.5 -apple-system,Segoe UI,Roboto,Helvetica,"
+        "Arial,sans-serif}.card{background:" + card
+        + ";border:1px solid " + line
+        + ";border-radius:12px;padding:14px 16px;margin:8px}"
+        "h1{font-size:16px;margin:0 0 8px}"
+        "table{border-collapse:collapse;width:100%}"
+        "td{padding:4px 0;vertical-align:top}"
+        "td:last-child{text-align:right}"
+        f".mut{{color:{mut};font-size:12px;margin:8px 0 0}}"
+        "a{color:#58a6ff;text-decoration:none}"
+        "a:hover{text-decoration:underline}</style></head>"
+        "<body><div class=\"card\">"
+        "<h1><span style=\"color:"
+        + dot.get(data["overall"], "#8b949e")
+        + "\">●</span> Manteclaw x402 registry — "
+        + esc(data["overall"]) + "</h1>"
+        f"<table>{body_rows}</table>"
+        f"<p class=\"mut\">Live numbers, checked "
+        f"{esc(data['checked_at'])} UTC · uptime is current "
+        f"process only, no historical % claimed · "
+        f"<a href=\"/uptime\" target=\"_top\" "
+        f"rel=\"noopener\">uptime</a> · "
+        f"<a href=\"/docs#status-widget\" target=\"_top\" "
+        f"rel=\"noopener\">embed this</a></p>"
+        "</div></body></html>")
+
+
+def status_widget_svg(data):
+    e = _html.escape
+    fin = data["finality"]
+    rec = data["records"]
+    up = _fmt_uptime(data["registry_uptime_seconds"])
+    dot = {"operational": "#3fb950", "degraded": "#d29922",
+           "down": "#f85149", "unknown": "#8b949e"}
+    lines = [
+        (f"Services operational: "
+         f"{data['services_operational']}/"
+         f"{data['services_total']} · checked "
+         f"{data['checked_at']} UTC"),
+        (f"Records: {rec['total']:,} "
+         f"({rec['settlements_all_rails']:,} settlements + "
+         f"{rec['tenant_records']:,} tenant)"),
+        (f"Finalized: {fin['finalized']:,} · observed "
+         f"{fin['observed']:,} · unknown {fin['unknown']:,}"
+         f" · reorged {fin['reorged']:,}"),
+        (f"Registry uptime (process): {up} since "
+         f"{data['registry_started_at']}"),
+    ]
+    text = "".join(
+        f'<text x="16" y="{62 + i * 20}" fill="#e6edf3" '
+        f'font-size="13">{e(line)}</text>'
+        for i, line in enumerate(lines))
+    title = (f"Manteclaw x402 registry {data['overall']}: "
+             f"{data['services_operational']}/"
+             f"{data['services_total']} services operational, "
+             f"{rec['total']} records, "
+             f"{fin['finalized']} finalized")
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="440" '
+        'height="168" role="img" '
+        f'aria-label="{e(title)}"><title>{e(title)}</title>'
+        '<rect width="440" height="168" rx="12" '
+        'fill="#161b22" stroke="#30363d"/>'
+        '<g font-family="-apple-system,Segoe UI,Roboto,'
+        'Helvetica,Arial,sans-serif">'
+        f'<circle cx="24" cy="28" r="6" '
+        f'fill="{dot.get(data["overall"], "#8b949e")}"/>'
+        '<text x="38" y="33" fill="#e6edf3" font-size="15" '
+        'font-weight="700">Manteclaw x402 registry — '
+        f'{e(data["overall"])}</text>'
+        + text
+        + '<text x="16" y="152" fill="#8b949e" '
+          'font-size="11">Live from '
+          'manteclaw-x402-registry.fly.dev · uptime = '
+          'current process, no historical % claimed</text>'
+          '</g></svg>')
 
 
 def _tool(name, description, properties, required):
@@ -6518,7 +7295,13 @@ def llms_txt():
         f"{REGISTRY_BASE_URL}/mcp\n"
         f"- Status: {REGISTRY_BASE_URL}/status\n"
         f"- Uptime: {REGISTRY_BASE_URL}/uptime\n"
+        f"- Status widget (embeddable HTML/SVG/JSON): "
+        f"{REGISTRY_BASE_URL}/status-widget\n"
         f"- Public counts: {REGISTRY_BASE_URL}/public/counts\n"
+        f"- Paid-call proof wall: {REGISTRY_BASE_URL}/proof\n"
+        f"- Proof feed JSON: {REGISTRY_BASE_URL}"
+        "/public/proof.json\n"
+        f"- Payer leaderboard: {REGISTRY_BASE_URL}/payers\n"
         f"- Feature asks: {REGISTRY_BASE_URL}/feature-asks\n\n"
         "## Notes\n\n"
         "- Tenant record endpoints require X-Tenant-Key; "
@@ -6582,12 +7365,34 @@ def ai_catalog():
                             "verification, namespace availability.",
              "representativeQueries": [
                  "x402 registry status MCP tools no API key"]},
+            {"identifier": "urn:ai:manteclaw-x402-registry"
+                           ".fly.dev:proof:paid-call-proof-wall",
+             "displayName": "Manteclaw x402 paid-call proof wall",
+             "type": "text/html",
+             "url": f"{REGISTRY_BASE_URL}/proof",
+             "description": "Every digest-counted settlement "
+                            "to the Manteclaw x402 service "
+                            "with honest labels (prober / "
+                            "unknown / incentivized / buyer), "
+                            "amounts, rails and explorer tx "
+                            "links; own-wallet tests separate "
+                            "and excluded. JSON twin at "
+                            "/public/proof.json.",
+             "representativeQueries": [
+                 "x402 settlements proof payer labels prober "
+                 "unknown incentivized"]},
         ],
         "links": {"docs": f"{REGISTRY_BASE_URL}/docs",
                   "openapi": f"{REGISTRY_BASE_URL}/openapi.json",
                   "signup": f"{REGISTRY_BASE_URL}/signup",
                   "status": f"{REGISTRY_BASE_URL}/status",
+                  "status_widget":
+                      f"{REGISTRY_BASE_URL}/status-widget",
                   "llms_txt": f"{REGISTRY_BASE_URL}/llms.txt",
+                  "payers": f"{REGISTRY_BASE_URL}/payers",
+                  "proof": f"{REGISTRY_BASE_URL}/proof",
+                  "proof_json":
+                      f"{REGISTRY_BASE_URL}/public/proof.json",
                   "mcp": f"{REGISTRY_BASE_URL}/mcp"},
         "version": SERVICE_VERSION,
     }
@@ -6956,6 +7761,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_html_frameable(self, html):
+        """Status-widget card: the ONE page meant to be
+        iframed by catalogs/docs, so frame-ancestors is open
+        here (every other page keeps 'none'). No scripts, no
+        forms, no external loads -- framing it can only show
+        the public live numbers."""
+        body = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "public, max-age=60")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; "
+            "base-uri 'none'; form-action 'none'; "
+            "frame-ancestors *")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_text(self, text):
         body = text.encode("utf-8")
         self.send_response(200)
@@ -6967,7 +7793,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_svg(self, svg):
+    def _send_svg(self, svg, cache="public, max-age=300"):
         body = svg.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type",
@@ -6975,7 +7801,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         # Short cache: count stays near-live, hotlinking a
         # seller page does not hammer the registry.
-        self.send_header("Cache-Control", "public, max-age=300")
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy", "default-src 'none'; "
@@ -7580,11 +8406,16 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             week, sample, ext = m.group(1), m.group(2), \
                 m.group(3)
-            if week not in DATASET_DROPS:
+            preview = (week in DATASET_PREVIEWS
+                       and week not in DATASET_DROPS)
+            if week not in DATASET_DROPS and not preview:
                 self._send(404, {
                     "error": "drop_not_found",
                     "available_weeks":
                         sorted(DATASET_DROPS, reverse=True),
+                    "preview_weeks": sorted(
+                        w for w in DATASET_PREVIEWS
+                        if w not in DATASET_DROPS),
                     "catalog_url": f"{DATASET_BASE_URL}"
                                    "/datasets/weekly"})
                 return True
@@ -7592,7 +8423,42 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_rate_limited(
                     "public", self._last_retry)
                 return True
-            drop = DATASET_DROPS[week]
+            drop = (DATASET_PREVIEWS[week] if preview
+                    else DATASET_DROPS[week])
+            if preview and not sample:
+                # Sample-only preview: never a 402, nothing
+                # to buy until the full drop releases.
+                self._send(200, {
+                    "week": week, "title": drop["title"],
+                    "status": "preview_sample_only",
+                    "synthetic": True,
+                    "sample_free": True, "sample_rows": 25,
+                    "sample_url": f"{DATASET_BASE_URL}"
+                                  f"/datasets/weekly/{week}"
+                                  "/sample",
+                    "sample_csv_url": f"{DATASET_BASE_URL}"
+                                      f"/datasets/weekly/{week}"
+                                      "/sample.csv",
+                    "sample_json_url": f"{DATASET_BASE_URL}"
+                                       f"/datasets/weekly/{week}"
+                                       "/sample.json",
+                    "full_drop_release_date":
+                        drop["release_date"],
+                    "full_drop_rows_planned": drop["rows"],
+                    "price_usdc": "4.00",
+                    "pass_4w_price_usdc": "12.00",
+                    "auto_renewal": False,
+                    "note": "Free preview sample (no charge). "
+                            "Preview rows are synthetic and "
+                            "NOT a subset of the full drop. "
+                            "Full drop releases "
+                            f"{drop['release_date']}: $4.00 "
+                            "USDC/drop or $12.00 USDC 4-week "
+                            "pass via x402 on Base, no "
+                            "auto-renewal.",
+                    "catalog_url": f"{DATASET_BASE_URL}"
+                                   "/datasets/weekly"})
+                return True
             if sample and ext == ".csv":
                 self._send_bytes(
                     200,
@@ -7667,6 +8533,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, BUNDLE_COMPARE_DATA, {
                     "Cache-Control": "public, max-age=300"})
             return self._send_html(BUNDLE_COMPARE_PAGE)
+        if path == "/a2a-proof":
+            return self._send_html('<!DOCTYPE html><html><head><meta charset=utf-8><title>A2A x402 payment-terms proof — Manteclaw</title></head><body style="font:16px/1.55 sans-serif;max-width:820px;margin:40px auto;padding:0 18px">\n<h1>A2A x402 payment-terms proof</h1>\n<p>Dec 23, 2026. Agent card: <a href="https://manteclaw-x402.fly.dev/.well-known/agent-card.json">manteclaw-x402.fly.dev/.well-known/agent-card.json</a> declares extension <code>https://github.com/google-a2a/a2a-x402/v0.1</code> with params x402Version=2, a2aVersion=0.3, endpoint https://manteclaw-x402.fly.dev/a2a.</p>\n<p>A2A <code>message/send</code> for skill manteclaw-chain, input path /chain/block/latest returned a task in state <b>input-required</b>, metadata x402.payment.status=payment-required, x402.payment.required.x402Version=<b>2</b> (matching the declared extension), 14 accepts. Chosen terms: exact, eip155:8453, USDC 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, amount 10000 (0.01 USDC), payTo 0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175.</p>\n<p><b>Own-wallet test payment</b> (not buyer demand, not counted as earnings): payer 0xd2cD1e4beEd4D24C8e4864e5fcd62C8492C2c983, task completed, x402.payment.status=payment-completed, settlement transaction <a href="https://basescan.org/tx/0x6f205a6d7e5806b454b44793e03a4443fa8861b59d030f91dedd62fa23060b41">0x6f205a6d7e5806b454b44793e03a4443fa8861b59d030f91dedd62fa23060b41</a> on eip155:8453. Result artifact: Base block 74437644.</p>\n<p>Try it: POST https://manteclaw-x402.fly.dev/a2a with header X-A2A-Extensions: https://github.com/google-a2a/a2a-x402/v0.1 and a JSON-RPC message/send naming a catalog path; reply in-task with x402.payment.payload + taskId.</p>\n</body></html>')
         # Feature-ask public page (Dec 23, 2026)
         if path == "/feature-asks":
             if not self._public_rate_ok():
@@ -7761,9 +8629,13 @@ class Handler(BaseHTTPRequestHandler):
                           "openapi": "/openapi.json",
                           "counts": "/public/counts",
                           "uptime": "/uptime",
+                          "status_widget": "/status-widget",
                           "datasets_weekly":
                               "/datasets/weekly",
                           "feature_asks": "/feature-asks",
+                          "payers": "/payers",
+                          "proof": "/proof",
+                          "proof_json": "/public/proof.json",
                           "mcp": "/mcp"},
                 "rate_limits": RATE_LIMITS,
             })
@@ -7790,6 +8662,38 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_html(
                 leaderboard_page(STORE.get_payer_leaderboard()),
                 cache="no-store")
+        if path == "/proof":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            qs = parse_qs(parsed.query)
+            label = (qs.get("label") or ["all"])[0]
+            if label not in ("all", "own-wallet-test") \
+                    and label not in PROOF_LABELS:
+                label = "all"
+            try:
+                page = int((qs.get("page") or ["1"])[0])
+            except ValueError:
+                page = 1
+            return self._send_html(
+                proof_page(STORE.get_payer_leaderboard(),
+                           STORE.own_wallet_tests(),
+                           label, page),
+                cache="no-store")
+        if path in ("/public/proof.json", "/proof.json"):
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            snap = STORE.get_payer_leaderboard()
+            if snap is None:
+                return self._send(200, {
+                    "snapshot": None,
+                    "note": "No settlement snapshot pushed yet; "
+                            "no numbers rather than stale ones."})
+            return self._send(
+                200, proof_snapshot(snap,
+                                    STORE.own_wallet_tests()),
+                {"Cache-Control": "no-store"})
         if path == "/public/payers.json":
             if not self._public_rate_ok():
                 return self._send_rate_limited(
@@ -7814,6 +8718,26 @@ class Handler(BaseHTTPRequestHandler):
                     uptime_page(snap), cache="no-store")
             return self._send(200, snap,
                               {"Cache-Control": "no-store"})
+        if path in ("/status-widget", "/status-widget.svg"):
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            qs = parse_qs(parsed.query)
+            fmt = (qs.get("format") or [""])[0]
+            data = status_widget_data()
+            if path.endswith(".svg") or fmt == "svg":
+                return self._send_svg(
+                    status_widget_svg(data),
+                    cache="public, max-age=60")
+            if fmt == "json":
+                return self._send(200, data, {
+                    "Cache-Control": "public, max-age=60"})
+            theme = (qs.get("theme") or ["dark"])[0]
+            return self._send_html_frameable(
+                status_widget_page(
+                    data,
+                    theme="light" if theme == "light"
+                    else "dark"))
         if path == "/mcp":
             if "text/event-stream" in (
                     self.headers.get("Accept") or ""):
@@ -8520,10 +9444,13 @@ class Handler(BaseHTTPRequestHandler):
             # depth: refuse any full-length EVM address anywhere
             # in the payload — public page is truncated-only.
             raw = json.dumps(obj)
-            if len(raw) > 65536:
+            if len(raw) > 2097152:
                 return self._send(413,
                                   {"error": "payload_too_large"})
-            if re.search(r"0x[0-9a-fA-F]{40}", raw):
+            # Full EVM address = 0x + exactly 40 hex; tx hashes
+            # (0x + 64 hex, proof-wall rows) must not match.
+            if re.search(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])",
+                         raw):
                 return self._send(400, {
                     "error": "full_address_refused",
                     "rule": "leaderboard payload must carry "
@@ -8532,10 +9459,25 @@ class Handler(BaseHTTPRequestHandler):
                     or not isinstance(obj.get("totals"), dict):
                 return self._send(400, {
                     "error": "rows_and_totals_required"})
+            settlements = obj.get("settlements") or []
+            if not isinstance(settlements, list) \
+                    or len(settlements) > 10000 or any(
+                        not isinstance(s, dict)
+                        or s.get("label") not in PROOF_LABELS
+                        or len(str(s.get("payer_truncated")
+                                   or "")) > 16
+                        or len(str(s.get("tx") or "")) > 128
+                        for s in settlements):
+                return self._send(400, {
+                    "error": "settlements_invalid",
+                    "rule": "settlements rows carry a known "
+                            "label, truncated payer and tx "
+                            "hash only"})
             STORE.set_payer_leaderboard(obj)
             return self._send(200, {
                 "stored": True,
                 "rows": len(obj["rows"]),
+                "settlements": len(settlements),
                 "generated_at": obj.get("generated_at")})
         if path == "/records":
             if not obj.get("fingerprint"):

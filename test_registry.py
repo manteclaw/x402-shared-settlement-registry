@@ -171,6 +171,38 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("rail_uptime", body["tools"])
 
+    def test_status_widget(self):
+        # Task 4/8 (Dec 23, 2026): embeddable widget, honest
+        # live numbers in HTML/SVG/JSON twins, no auth.
+        code, body = req("GET", "/status-widget?format=json",
+                         secret=None)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["services_total"], 6)
+        self.assertIn("finalized", body["finality"])
+        self.assertEqual(
+            body["records"]["total"],
+            body["records"]["settlements_all_rails"]
+            + body["records"]["tenant_records"])
+        self.assertGreaterEqual(
+            body["registry_uptime_seconds"], 0)
+        self.assertIn("iframe", body["embed"])
+        for path, needle in (
+                ("/status-widget", "Finalized"),
+                ("/status-widget?theme=light", "Records stored"),
+                ("/status-widget.svg", "<svg"),
+                ("/status-widget?format=svg", "Finalized:")):
+            with urllib.request.urlopen(
+                    BASE + path, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                text = resp.read().decode()
+                self.assertIn(needle, text)
+                if path == "/status-widget":
+                    # the one frameable page
+                    self.assertIn(
+                        "frame-ancestors *",
+                        resp.headers.get(
+                            "Content-Security-Policy", ""))
+
     def test_not_found_is_unknown_not_denial(self):
         # Task 2/7 (Dec 23, 2026): missing call_id/record is
         # status unknown, settled null, never a denial.
@@ -358,6 +390,102 @@ class TestOnboardingNudge(unittest.TestCase):
         # signup page JS consumes the onboarding block
         self.assertIn("a.onboarding", rs.SIGNUP_PAGE)
         self.assertIn("next_step.prompt", rs.SIGNUP_PAGE)
+
+
+
+class TestProofWall(unittest.TestCase):
+    """Paid-call proof wall (Dec 23, 2026, Task 5/8): snapshot
+    settlements serve at /proof + /public/proof.json with honest
+    labels; own-wallet records are separate + excluded; full
+    payer addresses refused, tx hashes allowed."""
+
+    @classmethod
+    def setUpClass(cls):
+        TestRegistry.setUpClass.__func__(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        TestRegistry.tearDownClass.__func__(cls)
+
+    def _html(self, path):
+        with urllib.request.urlopen(BASE + path, timeout=5) as r:
+            return r.status, r.read().decode()
+
+    def test_proof_wall(self):
+        snap = {
+            "generated_at": "2026-12-23T00:00:00Z",
+            "source": "test",
+            "totals": {"settlements": 3, "usd": 0.03,
+                       "ranked_settlements": 1, "ranked_usd": 0.01,
+                       "ranked_payers": 1, "prober_settlements": 2,
+                       "prober_usd": 0.02, "unknown_settlements": 1,
+                       "identified_buyers": 0,
+                       "task_incentivized_settlements": 0},
+            "rows": [], "excluded": {},
+            "settlements": [
+                {"ts": "2026-12-23T01:00:00Z", "rail": "base",
+                 "label": "unknown",
+                 "payer_truncated": "0x20bba313…",
+                 "amount_atomic": 10000, "currency": "USDC",
+                 "amount_usd": 0.01, "tx": "0x" + "ab" * 32,
+                 "tx_url": "https://basescan.org/tx/0x"
+                           + "ab" * 32},
+                {"ts": "2026-12-14T01:00:00Z", "rail": "base",
+                 "label": "prober",
+                 "payer_truncated": "0x171d8021…",
+                 "amount_atomic": 10000, "currency": "USDC",
+                 "amount_usd": 0.01, "tx": "0x" + "cd" * 32,
+                 "tx_url": None},
+                {"ts": "2026-12-14T00:00:00Z", "rail": "base",
+                 "label": "prober",
+                 "payer_truncated": "0x171d8021…",
+                 "amount_atomic": 10000, "currency": "USDC",
+                 "amount_usd": 0.01, "tx": "0x" + "ef" * 32,
+                 "tx_url": None},
+            ],
+        }
+        code, body = req("POST", "/payer-leaderboard", snap)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["settlements"], 3)
+        # Full EVM address anywhere is refused (tx hash is not).
+        bad = dict(snap, note="0x" + "a" * 40)
+        code, _ = req("POST", "/payer-leaderboard", bad)
+        self.assertEqual(code, 400)
+        # Own-wallet record: separate, excluded, truncated.
+        import base64 as _b64
+        receipt = _b64.b64encode(json.dumps(
+            {"amount": "0.01", "asset": "USDC"}).encode()).decode()
+        code, _ = req("POST", "/records", {
+            "fingerprint": "fp-own-proof",
+            "settlement_hash": "0x" + "12" * 32,
+            "call_id": "c-own-proof",
+            "ts": "2026-12-23T02:00:00Z", "network": "eip155:8453",
+            "resource": "/chain/block/latest", "receipt": receipt,
+            "payer": "0xd2cD1e4beEd4D24C8e4864e5fcd62C8492C2c983"})
+        self.assertEqual(code, 200)
+        code, feed = req("GET", "/public/proof.json", secret=None)
+        self.assertEqual(code, 200)
+        self.assertEqual(feed["totals"]["settlements"], 3)
+        self.assertEqual(
+            feed["breakdown_by_label"]["prober"]["settlements"], 2)
+        self.assertEqual(
+            feed["breakdown_by_label"]["incentivized"]
+            ["settlements"], 0)
+        self.assertEqual(feed["identified_buyers"], 0)
+        self.assertEqual(feed["own_wallet_tests"]["count"], 1)
+        self.assertTrue(
+            feed["own_wallet_tests"]["excluded_from_totals"])
+        self.assertNotIn("0xd2cD1e4beEd4D24C8e4864e5fcd62C8492C2c983",
+                         json.dumps(feed))
+        for path in ("/proof", "/proof?label=prober",
+                     "/proof?label=own-wallet-test", "/payers",
+                     "/llms.txt", "/.well-known/ai-catalog.json"):
+            code, page = self._html(path)
+            self.assertEqual(code, 200, path)
+            self.assertIn("/proof", page, path)
+        _, page = self._html("/proof")
+        self.assertIn("reconciled", page)
+        self.assertIn("identified buyers: 0", page)
 
 
 if __name__ == "__main__":
