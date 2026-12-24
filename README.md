@@ -163,8 +163,16 @@ $1.00 USDC per 1,000 records) also serves:
 - **Public uptime page**: `/uptime` (JSON: `/uptime.json`) —
   live `GET /health` probes of the five Manteclaw x402 rails
   (Base, Solana, XRPL, Cardano, Polygon) plus the registry,
-  cached 60 seconds. Current status only; no historical
-  uptime percentage is claimed.
+  cached 60 seconds.
+- **Endpoint SLA page** (Dec 23, 2026): `/sla` (JSON:
+  `/sla.json`) — measured probe-success windows (1h/24h/7d/
+  30d) per rail from persisted `/health` samples (background
+  sampler every 5 minutes plus page-triggered probes,
+  throttled). Sample counts, first/last sample and partial-
+  window flags are stated; sampling began Dec 23, 2026 and
+  nothing earlier is backfilled or estimated. Measured
+  availability only — no contractual SLA guarantee, credits
+  or remedy are promised.
 - **Status widget** (embeddable, Dec 23, 2026):
   `/status-widget` — live services-operational count, record
   totals, chain-checked finality counts

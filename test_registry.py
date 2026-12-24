@@ -527,5 +527,79 @@ class TestChangelog(unittest.TestCase):
         self.assertIn("URLSearchParams(location.search)", signup)
 
 
+class TestSla(unittest.TestCase):
+    """Endpoint SLA (Dec 23, 2026, Task 5): /sla + /sla.json
+    measured windows; honest insufficient/partial states."""
+
+    @classmethod
+    def setUpClass(cls):
+        TestRegistry.setUpClass.__func__(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        TestRegistry.tearDownClass.__func__(cls)
+
+    def test_sla_page_and_json(self):
+        # Probes disabled in the test env: current unknown,
+        # zero samples, every window partial/insufficient --
+        # never an invented percentage.
+        code, d = req("GET", "/sla.json", secret=None)
+        self.assertEqual(code, 200)
+        self.assertEqual([r["rail"] for r in d["rails"]],
+                         ["base", "solana", "xrpl",
+                          "cardano", "polygon"])
+        for r in d["rails"]:
+            self.assertEqual(sorted(r["windows"]),
+                             ["1h", "24h", "30d", "7d"])
+            for w in r["windows"].values():
+                self.assertEqual(w["samples"], 0)
+                self.assertIsNone(w["success_pct"])
+                self.assertTrue(w["partial"])
+        self.assertIn("not a contractual SLA",
+                      d["guarantee"])
+        self.assertIn("Sampling", d["method"])
+        with urllib.request.urlopen(BASE + "/sla",
+                                    timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            page = resp.read().decode()
+        self.assertIn("endpoint SLA", page)
+        self.assertIn("insufficient data", page)
+        self.assertIn("/sla.json", page)
+        code, status = req("GET", "/status", secret=None)
+        self.assertEqual(status["links"]["sla"], "/sla")
+
+    def test_uptime_probe_windows_math(self):
+        import registry_server as rs
+        tmp = tempfile.mkdtemp()
+        store = rs.Store(os.path.join(tmp, "sla.sqlite3"))
+        now = 1_800_000_000.0
+        svc = lambda st: [{"rail": "base", "status": st,
+                           "http_status": 200,
+                           "latency_ms": 100}]
+        # unknown never recorded; throttle <50s
+        self.assertEqual(
+            store.record_uptime_probes(now, svc("unknown")), 0)
+        self.assertEqual(
+            store.record_uptime_probes(now, svc("operational")), 1)
+        self.assertEqual(
+            store.record_uptime_probes(
+                now + 10, svc("operational")), 0)
+        self.assertEqual(
+            store.record_uptime_probes(now + 60, svc("down")), 1)
+        self.assertEqual(
+            store.record_uptime_probes(
+                now + 120, svc("operational")), 1)
+        win = store.uptime_windows(
+            now + 120, (("1h", 3600), ("30d", 30 * 86400)))
+        h = win["windows"]["1h"]["base"]
+        self.assertEqual(h["samples"], 3)
+        self.assertEqual(h["operational"], 2)
+        self.assertEqual(h["down"], 1)
+        self.assertAlmostEqual(h["success_pct"], 66.667, places=3)
+        self.assertTrue(h["partial"])  # sampling just began
+        self.assertTrue(
+            win["windows"]["30d"]["base"]["partial"])
+
+
 if __name__ == "__main__":
     unittest.main()

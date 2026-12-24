@@ -38,6 +38,13 @@ Endpoints (JSON in/out):
   GET  /uptime                     -> public status page: all five
        rails + this registry, live health probes cached 60s
        (no auth; Dec 23, 2026). JSON twin: GET /uptime.json
+  GET  /sla                        -> endpoint SLA page: measured
+       probe-success windows (1h/24h/7d/30d) for the five rails
+       from persisted /health probe samples (background sampler
+       every 5 min + page-triggered probes, throttled); sample
+       counts and partial-window flags stated, no backfill and
+       no contractual guarantee (no auth; Dec 23, 2026).
+       JSON twin: GET /sla.json (alias /public/sla)
   GET  /status-widget              -> embeddable status widget
        (no auth; Dec 23, 2026): iframe HTML card (frameable,
        ?theme=light|dark), SVG twin /status-widget.svg (or
@@ -986,7 +993,124 @@ class Store:
             "CREATE TABLE IF NOT EXISTS dataset_downloads ("
             " payer TEXT, week TEXT, count INTEGER,"
             " PRIMARY KEY (payer, week))")
+        # Endpoint SLA probe samples (Dec 23, 2026, Task 5):
+        # one row per rail per recorded /health probe (the same
+        # probes /uptime serves; background sampler every 5 min
+        # plus page-triggered probes throttled in
+        # record_uptime_probes). Windows on /sla are computed
+        # from these rows only -- sampling starts when this
+        # version first runs, nothing is backfilled, and rows
+        # older than 31 days are pruned on write.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS uptime_probes ("
+            " epoch REAL, rail TEXT, status TEXT,"
+            " http_status INTEGER, latency_ms INTEGER)")
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_uptime_probes"
+            " ON uptime_probes(rail, epoch)")
         self._db.commit()
+
+    def record_uptime_probes(self, epoch, services):
+        """Persist one probe sample per rail (SLA, Dec 23 2026).
+
+        Throttled: a rail is recorded at most once per 50s, so
+        page hits inside the 60s uptime cache cannot inflate
+        sample counts. Unknown (probes-disabled) rows are never
+        recorded. Prunes samples older than 31 days. Returns
+        rows written. Never raises into the request path --
+        callers wrap, and a failed sample must not break
+        /uptime or /sla."""
+        written = 0
+        with self._lock:
+            for svc in services:
+                rail = svc.get("rail")
+                status = svc.get("status")
+                if not rail or rail == "registry":
+                    continue
+                if status not in ("operational", "degraded",
+                                  "down"):
+                    continue
+                row = self._db.execute(
+                    "SELECT MAX(epoch) FROM uptime_probes"
+                    " WHERE rail=?", (rail,)).fetchone()
+                if row and row[0] is not None \
+                        and epoch - row[0] < 50:
+                    continue
+                self._db.execute(
+                    "INSERT INTO uptime_probes"
+                    " (epoch, rail, status, http_status,"
+                    " latency_ms) VALUES (?,?,?,?,?)",
+                    (epoch, rail, status,
+                     svc.get("http_status"),
+                     svc.get("latency_ms")))
+                written += 1
+            self._db.execute(
+                "DELETE FROM uptime_probes WHERE epoch < ?",
+                (epoch - 31 * 86400,))
+            self._db.commit()
+        return written
+
+    def uptime_windows(self, now, windows):
+        """Measured probe-success windows per rail (SLA).
+
+        windows: tuple of (label, seconds). For each rail and
+        window: sample counts by status, success_pct =
+        operational / (operational+degraded+down) * 100 (None
+        when no scored samples), first/last sample epoch in
+        the window, and partial=True when sampling does not
+        cover the whole window (first-ever sample is younger
+        than the window, or the newest sample is stale).
+        Sample-based, not time-weighted; stated as such."""
+        out = {}
+        with self._lock:
+            first_ever = dict(self._db.execute(
+                "SELECT rail, MIN(epoch) FROM uptime_probes"
+                " GROUP BY rail").fetchall())
+            for label, secs in windows:
+                since = now - secs
+                rows = self._db.execute(
+                    "SELECT rail, status, COUNT(*),"
+                    " MIN(epoch), MAX(epoch),"
+                    " AVG(latency_ms) FROM uptime_probes"
+                    " WHERE epoch >= ?"
+                    " GROUP BY rail, status",
+                    (since,)).fetchall()
+                per = {}
+                for rail, status, n, lo, hi, lat in rows:
+                    d = per.setdefault(rail, {
+                        "samples": 0, "operational": 0,
+                        "degraded": 0, "down": 0,
+                        "first_sample_epoch": lo,
+                        "last_sample_epoch": hi,
+                        "_lat_sum": 0.0, "_lat_n": 0})
+                    d["samples"] += n
+                    if status in d:
+                        d[status] += n
+                    d["first_sample_epoch"] = min(
+                        d["first_sample_epoch"], lo)
+                    d["last_sample_epoch"] = max(
+                        d["last_sample_epoch"], hi)
+                    if lat is not None:
+                        d["_lat_sum"] += lat * n
+                        d["_lat_n"] += n
+                for rail, d in per.items():
+                    scored = (d["operational"] + d["degraded"]
+                              + d["down"])
+                    d["success_pct"] = (
+                        round(100.0 * d["operational"] / scored, 3)
+                        if scored else None)
+                    d["avg_latency_ms"] = (
+                        round(d["_lat_sum"] / d["_lat_n"])
+                        if d["_lat_n"] else None)
+                    del d["_lat_sum"], d["_lat_n"]
+                    fe = first_ever.get(rail)
+                    d["partial"] = bool(
+                        fe is None or fe > since + 600
+                        or d["last_sample_epoch"] < now - 900)
+                    d["window_seconds"] = secs
+                out[label] = per
+        return {"windows": out,
+                "first_sample_epoch_by_rail": first_ever}
 
     def claim_sample(self, day, wallet, rail):
         if not day or not wallet:
@@ -3216,7 +3340,7 @@ def recover_address(message, signature_hex):
 
 
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
-SERVICE_VERSION = "2026-12-23.15"
+SERVICE_VERSION = "2026-12-23.16"
 STARTED_EPOCH = time.time()
 
 
@@ -5396,6 +5520,19 @@ def openapi_spec():
             "responses": {"200": resp("Per-service status, "
                                       "latency, checked_at"),
                           "429": r429}}},
+        "/sla": {"get": {
+            "summary": "Endpoint SLA page (HTML): measured "
+                       "1h/24h/7d/30d probe-success windows "
+                       "per rail, sample counts, partial "
+                       "flags; no contractual guarantee",
+            "responses": {"200": resp("HTML SLA page"),
+                          "429": r429}}},
+        "/sla.json": {"get": {
+            "summary": "Endpoint SLA JSON (same windows as "
+                       "/sla)",
+            "responses": {"200": resp(
+                "Per-rail windows, method, guarantee"),
+                          "429": r429}}},
         "/status-widget": {"get": {
             "summary": "Embeddable status widget (HTML iframe "
                        "card, frameable): services operational, "
@@ -6826,6 +6963,10 @@ def uptime_snapshot():
             return _uptime_cache["data"]
     with ThreadPoolExecutor(max_workers=5) as pool:
         services = list(pool.map(_probe_rail, RAILS))
+    try:
+        STORE.record_uptime_probes(now, services)
+    except Exception:
+        pass  # SLA sampling must never break /uptime
     counts = STORE.service_status()
     services.append({
         "rail": "registry", "label": "Receipt registry",
@@ -6855,12 +6996,14 @@ def uptime_snapshot():
             "Live GET /health on each rail (parallel, 8s "
             "timeout), result cached 60s; page auto-refreshes "
             "every 60s. Registry row is in-process (same data "
-            "as GET /status). Current status only: no "
-            "historical uptime percentage is persisted or "
-            "claimed here."),
+            "as GET /status). Probe results are persisted "
+            "as SLA samples (see /sla for measured 1h/24h/"
+            "7d/30d windows with sample counts; sampling "
+            "began Dec 23, 2026, nothing backfilled)."),
         "services": services,
         "links": {"mcp": "/mcp", "docs": "/docs",
                   "signup": "/signup", "status": "/status",
+                  "sla": "/sla",
                   "openapi": "/openapi.json"},
     }
     with _uptime_lock:
@@ -6926,7 +7069,9 @@ def uptime_page(snap):
         "<p class=mut>" + esc(snap["check_method"]) + "</p>"
         "<p class=mut>Machine-readable: <a href=\"/uptime.json\">"
         "/uptime.json</a> · <a href=\"/status\">registry "
-        "status</a> · <a href=\"/public/counts\">receipt "
+        "status</a> · <a href=\"/sla\">endpoint SLA "
+        "(measured windows)</a> · "
+        "<a href=\"/public/counts\">receipt "
         "counts</a> · Agents: free read-only <a href=\"/mcp\">"
         "MCP server</a> (includes a rail_uptime tool) · "
         "<a href=\"/docs\">registry docs</a> · "
@@ -6935,6 +7080,211 @@ def uptime_page(snap):
         "embed this status: <a href=\"/status-widget\">"
         "status widget</a> (HTML/SVG/JSON, snippet in "
         "<a href=\"/docs#status-widget\">docs</a>).</p>"
+        "</main></body></html>")
+
+
+# --- Endpoint SLA (Dec 23, 2026, Task 5) ---
+# Measured availability, not a contractual SLA: no guarantee,
+# credits or remedy are promised anywhere on this page (the
+# registry terms already say no uptime guarantee in beta).
+# Windows are probe-sample success rates from uptime_probes
+# (background sampler every 5 min + page-triggered probes,
+# throttled to >=50s/rail). Sampling began when v2026-12-23.16
+# first ran; earlier history does not exist and is not
+# backfilled or estimated. Partial windows are labelled.
+
+SLA_WINDOWS = (("1h", 3600), ("24h", 86400),
+               ("7d", 7 * 86400), ("30d", 30 * 86400))
+
+
+def sla_data():
+    now = time.time()
+    snap = uptime_snapshot()
+    win = STORE.uptime_windows(now, SLA_WINDOWS)
+    current = {s["rail"]: s for s in snap["services"]}
+    rails = []
+    for spec in RAILS:
+        rail = spec["rail"]
+        cur = current.get(rail) or {}
+        entry = {
+            "rail": rail, "label": spec["label"],
+            "catalog": spec["base"] + "/catalog",
+            "health": spec["base"] + "/health",
+            "current_status": cur.get("status"),
+            "current_http_status": cur.get("http_status"),
+            "current_latency_ms": cur.get("latency_ms"),
+            "endpoints": cur.get("endpoints"),
+            "version": cur.get("version"),
+            "sampling_since": (
+                _iso(win["first_sample_epoch_by_rail"][rail])
+                if win["first_sample_epoch_by_rail"].get(rail)
+                else None),
+            "windows": {},
+        }
+        for label, secs in SLA_WINDOWS:
+            d = win["windows"].get(label, {}).get(rail)
+            if d is None:
+                entry["windows"][label] = {
+                    "window_seconds": secs, "samples": 0,
+                    "operational": 0, "degraded": 0, "down": 0,
+                    "success_pct": None,
+                    "avg_latency_ms": None,
+                    "first_sample_at": None,
+                    "last_sample_at": None,
+                    "partial": True,
+                    "note": "insufficient data: no probe "
+                            "samples in this window yet"}
+            else:
+                entry["windows"][label] = {
+                    "window_seconds": secs,
+                    "samples": d["samples"],
+                    "operational": d["operational"],
+                    "degraded": d["degraded"],
+                    "down": d["down"],
+                    "success_pct": d["success_pct"],
+                    "avg_latency_ms": d["avg_latency_ms"],
+                    "first_sample_at": _iso(
+                        d["first_sample_epoch"]),
+                    "last_sample_at": _iso(
+                        d["last_sample_epoch"]),
+                    "partial": d["partial"],
+                    "note": ("partial window: sampling does "
+                             "not yet cover the full window"
+                             if d["partial"] else
+                             "full window sampled"),
+                }
+        rails.append(entry)
+    return {
+        "service": "Manteclaw x402 endpoint SLA "
+                   "(measured, five rails)",
+        "version": SERVICE_VERSION,
+        "generated_at": _iso(now),
+        "checked_at": snap["checked_at"],
+        "overall_current": snap["overall"],
+        "registry": {
+            "current_status": "operational",
+            "process_uptime_seconds": int(now - STARTED_EPOCH),
+            "process_started_at": _iso(STARTED_EPOCH),
+            "note": "Registry row is the current process "
+                    "only; if this page loaded, it is up. "
+                    "No historical registry percentage is "
+                    "claimed.",
+        },
+        "method": (
+            "GET /health probe per rail (parallel, 8s "
+            "timeout), sampled by a background sampler every "
+            "5 minutes and on /uptime or /sla page loads "
+            "(60s cache, recording throttled to >=50s per "
+            "rail). success_pct = operational samples / "
+            "(operational+degraded+down) in the window; "
+            "sample-based, not time-weighted. Sampling "
+            "began Dec 23, 2026 (v2026-12-23.16); windows "
+            "younger than their label are flagged partial "
+            "with sample counts and first/last sample "
+            "times. Nothing before sampling began is "
+            "backfilled or estimated."),
+        "guarantee": (
+            "None. This is measured availability published "
+            "for transparency, not a contractual SLA: no "
+            "uptime guarantee, credits or remedy are "
+            "promised (beta terms)."),
+        "rails": rails,
+        "links": {"uptime": "/uptime",
+                  "uptime_json": "/uptime.json",
+                  "sla_json": "/sla.json",
+                  "status": "/status",
+                  "proof": "/proof",
+                  "changelog": "/changelog",
+                  "docs": "/docs"},
+    }
+
+
+def sla_page(data):
+    esc = html.escape
+    dot = {"operational": "#3fb950", "degraded": "#d29922",
+           "down": "#f85149", "unknown": "#8b949e"}
+
+    def cell(w):
+        if not w["samples"] or w["success_pct"] is None:
+            return ("<span class=mut>insufficient data"
+                    "</span><div class=mut>n=0</div>")
+        pct = f"{w['success_pct']:.2f}%"
+        tag = " partial" if w["partial"] else ""
+        return (f"<strong>{pct}</strong>{tag}"
+                f"<div class=mut>n={w['samples']} "
+                f"({w['operational']} ok"
+                + (f", {w['degraded']} degraded"
+                   if w["degraded"] else "")
+                + (f", {w['down']} down" if w["down"] else "")
+                + ")</div>")
+
+    rows = []
+    for r in data["rails"]:
+        lat = (f"{r['current_latency_ms']} ms"
+               if r["current_latency_ms"] is not None else "—")
+        since = r["sampling_since"] or "—"
+        rows.append(
+            "<tr><td><span style=\"color:"
+            + dot.get(r["current_status"], "#8b949e")
+            + "\">●</span> <strong>" + esc(r["label"])
+            + "</strong><div class=mut>"
+            + esc(str(r["current_status"] or "unknown"))
+            + " · " + lat + " · "
+            + esc(str(r["endpoints"] or "—"))
+            + " endpoints</div><div class=mut>sampling since "
+            + esc(since) + " UTC</div></td>"
+            + "".join("<td>" + cell(r["windows"][label])
+                      + "</td>"
+                      for label, _ in SLA_WINDOWS)
+            + '<td><a href="' + esc(r["catalog"])
+            + '">catalog</a> · <a href="' + esc(r["health"])
+            + '">health</a></td></tr>')
+    return (
+        "<!DOCTYPE html><html lang=\"en\"><head>"
+        "<meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, "
+        "initial-scale=1\">"
+        "<meta http-equiv=\"refresh\" content=\"60\">"
+        "<title>Manteclaw x402 — endpoint SLA</title>"
+        "<meta name=\"description\" content=\"Measured "
+        "endpoint availability for the Manteclaw x402 rails "
+        "(Base, Solana, XRPL, Cardano, Polygon): 1h/24h/7d/"
+        "30d probe-success windows with sample counts.\">"
+        "<style>body{margin:0;background:#0d1117;color:#e6edf3;"
+        "font:16px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,"
+        "Arial,sans-serif}main{max-width:980px;margin:0 auto;"
+        "padding:32px 18px 64px}h1{font-size:28px;margin:0 0 6px}"
+        ".sub,.mut{color:#8b949e}.mut{font-size:13px}"
+        "table{border-collapse:collapse;width:100%}"
+        "th,td{border-bottom:1px solid #30363d;padding:9px 8px;"
+        "text-align:left;vertical-align:top}"
+        "a{color:#58a6ff}code{font:13px ui-monospace,Menlo,"
+        "Consolas,monospace;background:#161b22;padding:1px 5px;"
+        "border-radius:4px}</style></head><body><main>"
+        "<h1>Manteclaw x402 — endpoint SLA</h1>"
+        "<p class=sub>Measured availability of the five rails "
+        "(1,100+ endpoints), checked "
+        + esc(data["checked_at"]) + " UTC · overall now: "
+        "<strong>" + esc(data["overall_current"])
+        + "</strong>. Windows are probe-sample success rates "
+        "with sample counts — partial windows are labelled "
+        "partial, never rounded up to a full-window claim.</p>"
+        "<table><tr><th>Rail (current)</th><th>1h</th>"
+        "<th>24h</th><th>7d</th><th>30d</th><th>Links</th></tr>"
+        + "".join(rows) + "</table>"
+        "<p class=mut>" + esc(data["method"]) + "</p>"
+        "<p class=mut><strong>Guarantee:</strong> "
+        + esc(data["guarantee"]) + "</p>"
+        "<p class=mut>Registry process uptime: "
+        + esc(str(data["registry"]["process_uptime_seconds"]))
+        + "s since "
+        + esc(data["registry"]["process_started_at"])
+        + " UTC (current process only). Machine-readable: "
+        "<a href=\"/sla.json\">/sla.json</a> · "
+        "<a href=\"/uptime\">live uptime</a> · "
+        "<a href=\"/proof\">paid-call proof</a> · "
+        "<a href=\"/changelog\">changelog</a> · "
+        "<a href=\"/docs\">registry docs</a>.</p>"
         "</main></body></html>")
 
 
@@ -8670,7 +9020,7 @@ class Handler(BaseHTTPRequestHandler):
                     "Cache-Control": "public, max-age=300"})
             return self._send_html(BUNDLE_COMPARE_PAGE)
         if path == "/a2a-proof":
-            return self._send_html('<!DOCTYPE html><html><head><meta charset=utf-8><title>A2A x402 payment-terms proof — Manteclaw</title></head><body style="font:16px/1.55 sans-serif;max-width:820px;margin:40px auto;padding:0 18px">\n<h1>A2A x402 payment-terms proof</h1>\n<p>Dec 23, 2026. Agent card: <a href="https://manteclaw-x402.fly.dev/.well-known/agent-card.json">manteclaw-x402.fly.dev/.well-known/agent-card.json</a> declares extension <code>https://github.com/google-a2a/a2a-x402/v0.1</code> with params x402Version=2, a2aVersion=0.3, endpoint https://manteclaw-x402.fly.dev/a2a.</p>\n<p>A2A <code>message/send</code> for skill manteclaw-chain, input path /chain/block/latest returned a task in state <b>input-required</b>, metadata x402.payment.status=payment-required, x402.payment.required.x402Version=<b>2</b> (matching the declared extension), 14 accepts. Chosen terms: exact, eip155:8453, USDC 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, amount 10000 (0.01 USDC), payTo 0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175.</p>\n<p><b>Own-wallet test payment</b> (not buyer demand, not counted as earnings): payer 0xd2cD1e4beEd4D24C8e4864e5fcd62C8492C2c983, task completed, x402.payment.status=payment-completed, settlement transaction <a href="https://basescan.org/tx/0x6f205a6d7e5806b454b44793e03a4443fa8861b59d030f91dedd62fa23060b41">0x6f205a6d7e5806b454b44793e03a4443fa8861b59d030f91dedd62fa23060b41</a> on eip155:8453. Result artifact: Base block 74437644.</p>\n<p>Try it: POST https://manteclaw-x402.fly.dev/a2a with header X-A2A-Extensions: https://github.com/google-a2a/a2a-x402/v0.1 and a JSON-RPC message/send naming a catalog path; reply in-task with x402.payment.payload + taskId.</p>\n</body></html>')
+            return self._send_html('<!DOCTYPE html><html><head><meta charset=utf-8><title>A2A x402 payment-terms proof — Manteclaw</title></head><body style="font:16px/1.55 sans-serif;max-width:820px;margin:40px auto;padding:0 18px">\n<h1>A2A x402 payment-terms proof</h1>\n<p>Dec 23, 2026. Agent card: <a href="https://manteclaw-x402.fly.dev/.well-known/agent-card.json">manteclaw-x402.fly.dev/.well-known/agent-card.json</a> declares extension <code>https://github.com/google-a2a/a2a-x402/v0.1</code> with params x402Version=2, a2aVersion=0.3, endpoint https://manteclaw-x402.fly.dev/a2a.</p>\n<p>A2A <code>message/send</code> for skill manteclaw-chain, input path /chain/block/latest returned a task in state <b>input-required</b>, metadata x402.payment.status=payment-required, x402.payment.required.x402Version=<b>2</b> (matching the declared extension), 14 accepts. Chosen terms: exact, eip155:8453, USDC 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, amount 10000 (0.01 USDC), payTo 0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175.</p>\n<p><b>Own-wallet test payment</b> (not buyer demand, not counted as earnings): payer 0xd2cD1e4beEd4D24C8e4864e5fcd62C8492C2c983, task completed, x402.payment.status=payment-completed, settlement transaction <a href="https://basescan.org/tx/0x6f205a6d7e5806b454b44793e03a4443fa8861b59d030f91dedd62fa23060b41">0x6f205a6d7e5806b454b44793e03a4443fa8861b59d030f91dedd62fa23060b41</a> on eip155:8453. Result artifact: Base block 74437644.</p>\n<p><b>All five rails paid-verified via A2A</b> (own-wallet tests, not earnings): Polygon 0.01 USDC /chain/tip tx 0xd4a42550060d68d641a842a8ff444a863d2e772bacbec19691bbce89088e015e; Solana 0.01 USDC /chain/slot tx 3oCthD3hnRBX4b3NWF6xM6vvJ4tm3GXEUTMHKmUV8iQq3ZtG6XbdBPnbo5sCNVqqqdNnYzicbQzAfQRzE5RbKeBU; XRPL 3000 drops /ledger/current tx 85CCFCA793585BAAE096385A7A47F9902CE6CDB8F3BD7B896435E3D9436017AC; Cardano 1.2 ADA /ada/price via https://manteclaw-x402-cardano.fly.dev/a2a, task completed, x402.payment.status=payment-completed, settlement transaction <a href="https://cardanoscan.io/transaction/ae3f374c48678da82fecbbc5256022f5663fa08c4801767e7a515f7d598a0f77">ae3f374c48678da82fecbbc5256022f5663fa08c4801767e7a515f7d598a0f77</a> on cardano:mainnet (block 14369224, artifact ADA/USD 0.127517).</p>\n<p>Try it: POST https://manteclaw-x402.fly.dev/a2a with header X-A2A-Extensions: https://github.com/google-a2a/a2a-x402/v0.1 and a JSON-RPC message/send naming a catalog path; reply in-task with x402.payment.payload + taskId.</p>\n</body></html>')
         # Feature-ask public page (Dec 23, 2026)
         if path == "/feature-asks":
             if not self._public_rate_ok():
@@ -8775,6 +9125,7 @@ class Handler(BaseHTTPRequestHandler):
                           "openapi": "/openapi.json",
                           "counts": "/public/counts",
                           "uptime": "/uptime",
+                          "sla": "/sla",
                           "status_widget": "/status-widget",
                           "datasets_weekly":
                               "/datasets/weekly",
@@ -8864,6 +9215,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_html(
                     uptime_page(snap), cache="no-store")
             return self._send(200, snap,
+                              {"Cache-Control": "no-store"})
+        if path in ("/sla", "/sla.json", "/public/sla"):
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            data = sla_data()
+            if path == "/sla":
+                return self._send_html(
+                    sla_page(data), cache="no-store")
+            return self._send(200, data,
                               {"Cache-Control": "no-store"})
         if path in ("/status-widget", "/status-widget.svg"):
             if not self._public_rate_ok():
@@ -9715,6 +10076,22 @@ def main():
                 os.path.dirname(os.path.abspath(__file__)),
                 ".registry", "registry.sqlite3")
     STORE = Store(db_path)
+    if (os.environ.get("UPTIME_PROBES_DISABLED") != "1"
+            and os.environ.get("SLA_SAMPLER_DISABLED") != "1"):
+        def _sla_sampler():
+            # Endpoint SLA samples (Dec 23, 2026, Task 5):
+            # probe all five rails every 5 min so /sla windows
+            # do not depend on page hits. uptime_snapshot()
+            # records the samples (throttled per rail).
+            time.sleep(5)
+            while True:
+                try:
+                    uptime_snapshot()
+                except Exception:
+                    pass
+                time.sleep(300)
+        threading.Thread(target=_sla_sampler,
+                         daemon=True).start()
     if os.environ.get("FINALITY_SWEEP_DISABLED") != "1":
         def _finality_sweeper():
             time.sleep(20)
