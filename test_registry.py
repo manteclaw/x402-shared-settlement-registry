@@ -298,5 +298,67 @@ class TestFreeClaimBinding(unittest.TestCase):
                                1766000000.5))
 
 
+class TestOnboardingNudge(unittest.TestCase):
+    """Tenant onboarding nudge (Dec 23, 2026, Task 3/8):
+    state-aware next step in allowance/signup/bind, signup
+    checklist hint, verify-page owner hint. In-app only."""
+
+    def test_next_step_tracks_state(self):
+        sys.path.insert(0, HERE)
+        import registry_server as rs
+        tmp = tempfile.mkdtemp()
+        store = rs.Store(os.path.join(tmp, "reg.sqlite3"))
+        store.create_tenant("nudge-ns")
+        ob = store.tenant_onboarding("nudge-ns")
+        self.assertEqual(ob["next_step"]["id"], "bind_wallet")
+        self.assertFalse(ob["complete"])
+        self.assertIn("no email", ob["contact"])
+        # allowance carries the same block (counts surface)
+        self.assertEqual(
+            store.tenant_allowance("nudge-ns")["onboarding"]
+            ["next_step"]["id"], "bind_wallet")
+        wallet = "0x" + "ef" * 20
+        bound, granted = store.bind_wallet("nudge-ns", wallet)
+        self.assertTrue(bound and granted)
+        ob = store.tenant_onboarding("nudge-ns")
+        self.assertEqual(
+            ob["next_step"]["id"], "write_test_record")
+        self.assertTrue(ob["steps"]["free_records_claimed"])
+        # first record -> register receipt key is next
+        store.tenant_record("nudge-ns", {
+            "fingerprint": "fp-nudge", "call_id": "c-nudge",
+            "settlement_hash": "0x1",
+            "ts": "2026-12-23T00:00:00Z",
+            "network": "eip155:8453", "resource": "/t",
+            "payer": wallet, "receipt": ""})
+        ob = store.tenant_onboarding("nudge-ns")
+        self.assertEqual(
+            ob["next_step"]["id"], "register_receipt_key")
+        self.assertIn("/verify/nudge-ns",
+                      ob["next_step"]["prompt"])
+        # verify page names the same missing step for owner
+        page = rs.verify_page(
+            "nudge-ns", store.public_tenant_badge("nudge-ns"))
+        self.assertIn("For the namespace owner", page)
+        self.assertIn("/v1/tenants/nudge-ns/keys", page)
+        # register key -> complete/live
+        import base64 as _b64
+        store.tenant_register_receipt_key(
+            "nudge-ns", "k1",
+            _b64.b64encode(b"\x01" * 32).decode())
+        ob = store.tenant_onboarding("nudge-ns")
+        self.assertEqual(ob["next_step"]["id"], "live")
+        self.assertTrue(ob["complete"])
+        # claimed-elsewhere namespace: bound, 0 allowance
+        store.create_tenant("nudge-ns-2")
+        store.bind_wallet("nudge-ns-2", wallet)
+        self.assertEqual(
+            store.tenant_onboarding("nudge-ns-2")
+            ["next_step"]["id"], "top_up")
+        # signup page JS consumes the onboarding block
+        self.assertIn("a.onboarding", rs.SIGNUP_PAGE)
+        self.assertIn("next_step.prompt", rs.SIGNUP_PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()
