@@ -488,5 +488,44 @@ class TestProofWall(unittest.TestCase):
         self.assertIn("identified buyers: 0", page)
 
 
+class TestChangelog(unittest.TestCase):
+    """Changelog (Dec 23, 2026, Task 5/8): /changelog derives from
+    FEATURE_ASKS_DATA shipped/partial entries; signup prefill."""
+
+    @classmethod
+    def setUpClass(cls):
+        TestRegistry.setUpClass.__func__(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        TestRegistry.tearDownClass.__func__(cls)
+
+    def test_changelog(self):
+        code, d = req("GET", "/changelog?format=json", secret=None)
+        self.assertEqual(code, 200)
+        self.assertEqual(d["source"], "/feature-asks")
+        self.assertEqual(d["counts"]["shipped"], 15)
+        self.assertEqual(d["counts"]["partial"], 1)
+        self.assertEqual(len(d["entries"]), 16)
+        dates = [e["shipped_date"] for e in d["entries"]]
+        self.assertEqual(dates, sorted(dates, reverse=True))
+        self.assertTrue(all(e["status"] in ("shipped", "partial")
+                            for e in d["entries"]))
+        with urllib.request.urlopen(BASE + "/changelog",
+                                    timeout=5) as r:
+            page = r.read().decode()
+        self.assertIn("/feature-asks", page)
+        self.assertIn("/proof", page)
+        with urllib.request.urlopen(BASE + "/feature-asks",
+                                    timeout=5) as r:
+            self.assertIn("/changelog", r.read().decode())
+        code, status = req("GET", "/status", secret=None)
+        self.assertEqual(status["links"]["changelog"], "/changelog")
+        with urllib.request.urlopen(BASE + "/signup",
+                                    timeout=5) as r:
+            signup = r.read().decode()
+        self.assertIn("URLSearchParams(location.search)", signup)
+
+
 if __name__ == "__main__":
     unittest.main()
