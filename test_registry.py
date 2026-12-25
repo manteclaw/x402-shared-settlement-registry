@@ -77,6 +77,33 @@ class TestRegistry(unittest.TestCase):
         code, _ = req("GET", "/counts?rail=base", secret=None)
         self.assertEqual(code, 401)
 
+    def test_internal_tenant_endpoints_reachable(self):
+        # Regression (Dec 24, 2026): /tenant-stats,
+        # /tenant-attribution and /observability handlers exist
+        # below the _AUTHED_GET allowlist but were not in it, so
+        # all three returned discovery 404 instead of 401/200.
+        for path in ("/tenant-stats?hours=24",
+                     "/tenant-attribution?namespace=nope-ns",
+                     "/observability?hours=24"):
+            code, _ = req("GET", path, secret=None)
+            self.assertEqual(code, 401, path)
+            code, _ = req("GET", path, secret="wrong")
+            self.assertEqual(code, 401, path)
+        code, body = req("GET", "/tenant-stats?hours=24")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["window_hours"], 24.0)
+        self.assertIn("real", body)
+        self.assertIn("test", body)
+        code, body = req(
+            "GET", "/tenant-attribution?namespace=nope-ns")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["exists"], False)
+        code, body = req("GET", "/tenant-attribution")
+        self.assertEqual(code, 400)
+        self.assertEqual(body["error"], "namespace_required")
+        code, body = req("GET", "/observability?hours=24")
+        self.assertEqual(code, 200)
+
     def test_record_lookup_used_counts(self):
         rec = {"fingerprint": "fp-1", "settlement_hash": "0xabc",
                "call_id": "call-1", "ts": "2026-01-01T00:00:00Z",
@@ -505,9 +532,9 @@ class TestChangelog(unittest.TestCase):
         code, d = req("GET", "/changelog?format=json", secret=None)
         self.assertEqual(code, 200)
         self.assertEqual(d["source"], "/feature-asks")
-        self.assertEqual(d["counts"]["shipped"], 19)
-        self.assertEqual(d["counts"]["partial"], 1)
-        self.assertEqual(len(d["entries"]), 20)
+        self.assertEqual(d["counts"]["shipped"], 36)  # Dec 25, 2026 increments + OTS/Base anchor shipped
+        self.assertEqual(d["counts"]["partial"], 0)
+        self.assertEqual(len(d["entries"]), 36)
         dates = [e["shipped_date"] for e in d["entries"]]
         self.assertEqual(dates, sorted(dates, reverse=True))
         self.assertTrue(all(e["status"] in ("shipped", "partial")

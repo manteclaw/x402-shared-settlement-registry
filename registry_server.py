@@ -70,9 +70,12 @@ Endpoints (JSON in/out):
   GET  /public/checkpoint/latest   -> latest checkpoint (Dec 24,
        2026): Merkle root + hash-chain head over public leaf
        records, neighbour_root over dispute entries, prev
-       checkpoint hash, anchor (OpenTimestamps pending; Base
-       not_anchored until a dedicated anchor wallet exists --
-       treasury/main wallets never anchor). Builds at most
+       checkpoint hash, anchor (checkpoints #1-#3 Bitcoin-
+       anchored via OpenTimestamps, heights in anchoring_status;
+       #4 Base-anchored as an Alex-approved one-off treasury
+       exception Dec 25, 2026, OTS still pending; future
+       checkpoints publish pending/not_anchored until separately
+       approved/upgraded). Builds at most
        hourly on public reads when state changed.
        GET /public/checkpoint/{seq}, HTML /checkpoint.
   GET  /public/records.json        -> leaf-fields-only records
@@ -105,6 +108,44 @@ Endpoints (JSON in/out):
        ?since=<ISO>&limit=<n>&status=new|void).
   POST /bug-reports/{id}/void      -> operator-only: mark a
        (test) report void; status only, content append-only.
+  Dec 25, 2026 feature-ask increments (additive):
+  GET  /agent.json (alias /agent-card.json) -> same discovery
+       document as /.well-known/agent.json. Nonexistent paths
+       answer 404 JSON on every method, never 401; 401 is only
+       for known routes missing/invalid credentials.
+  GET  /public/freshness           -> per-rail oldest pending
+       (non-finalized) aggregate + last write-through;
+       last_completed_backfill is null (no backfill-completion
+       marker is recorded; honest null, never estimated).
+       Retrieval answers (public/tenant status, counts) carry
+       the same freshness block; ?reason=lost_header|dispute|
+       audit on retrieval routes is validated + logged
+       (identifier stored only as a hash).
+  GET  /public/proof/{call_id}     -> checkpoint inclusion
+       proof (Merkle path) + anchoring status (per-checkpoint
+       OTS/Base state: #1-#3 Bitcoin-anchored, #4 Base-anchored
+       + OTS pending; pending is never labelled anchored).
+  POST /public/disputes/{call_id}/challenge -> lightweight
+       append-only challenge (no signature/secret; strict
+       schema, rate-limited, hash-chained, deduped 7d).
+       Signed dispute neighbours above remain the strong form.
+  GET  /public/tenants/{ns}/key-history -> append-only receipt
+       key history (registered/revoked, fingerprint, when).
+  Tenant writes accept optional reference (signed-reference
+       string/object, stored + echoed; if it is inside the
+       signed receipt it is covered by that signature) and
+       claim_id (idempotent write keyed namespace+wallet+
+       claim; binding hash stored, replay returns original).
+  GET  /v1/tenants/{ns}/recovery?fingerprint= -> tenant-authed
+       brief response-body retention (body capped, SHA-256
+       hash, 24h TTL, own namespace only) for timed-out
+       client recovery.
+  POST /public/tenants/{ns}/verify also accepts
+       payment_response / expected and returns separate
+       signature vs confirmed-payment checks (chain/tx/amount/
+       recipient), verdict_code and signature_error_class
+       (transport_canonicalisation | signature_mismatch |
+       unknown_key), plus a dated verification neighbour.
   POST /checkpoints/build          -> secret-authed force build.
   POST /checkpoints/{seq}/anchor   -> secret-authed attach Base/
        OTS anchor info (anchor is outside checkpoint_hash).
@@ -499,10 +540,14 @@ def free_claim_root(namespace, wallet, records, epoch):
 # after the checkpoint hash is anchored. Anchoring: the hash is
 # submitted free to OpenTimestamps calendars (pending calendar
 # attestation until a Bitcoin attestation upgrades it -- never
-# claimed as Bitcoin-anchored while pending). A Base calldata
-# anchor is NOT sent from the treasury/main wallet; it needs a
-# dedicated low-balance anchor wallet, which does not exist yet,
-# so checkpoints publish unanchored-on-Base with the exact anchor
+# claimed as Bitcoin-anchored while pending). Checkpoints #1-#3
+# upgraded to Bitcoin attestations (heights 981467/981479,
+# 981494, 981569; recorded Dec 25, 2026, see
+# KNOWN_CHECKPOINT_ANCHORS). A Base calldata anchor was sent for
+# checkpoint #4 only, as an Alex-approved one-off treasury
+# exception Dec 25, 2026 (tx in KNOWN_CHECKPOINT_ANCHORS); there
+# is no standing anchor wallet/automation, so other/future
+# checkpoints publish unanchored-on-Base with the exact anchor
 # payload anyone can anchor themselves (measured cost Dec 24,
 # 2026: 24,619 gas at 0.006 gwei + 1.24e9 wei L1 fee =
 # 1.49e-7 ETH total, ~$0.00045 at $3,000/ETH).
@@ -1284,9 +1329,11 @@ def ckpt_default_anchor(checkpoint):
             "status": "not_anchored",
             "payload_ascii": ckpt_anchor_payload(
                 checkpoint).decode(),
-            "reason": "No dedicated anchor wallet is "
-                      "configured; treasury/main wallets are "
-                      "never used for anchoring. Anyone may "
+            "reason": "No standing anchor wallet/automation "
+                      "is configured (checkpoint #4's Base "
+                      "anchor was an Alex-approved one-off "
+                      "treasury exception, Dec 25, 2026). "
+                      "Anyone may "
                       "anchor payload_ascii as Base calldata "
                       "from their own wallet (measured Dec 24, "
                       "2026: 24,619 gas at 0.006 gwei + L1 "
@@ -1334,6 +1381,340 @@ def _lookup_failure_check(exc):
         return "lookup_timed_out"
     return "lookup_failed"
 # --- end Task 3/7 verdict helper ---
+
+
+# --- Dec 25, 2026 feature-ask helpers ---
+RETRIEVAL_REASONS = ("lost_header", "dispute", "audit")
+
+
+def _iso_now():
+    return datetime.now(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso_of(epoch):
+    if not epoch:
+        return None
+    return datetime.fromtimestamp(
+        float(epoch), tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _key_fingerprint(public_key_b64):
+    raw = _b64_any(public_key_b64 or "")
+    if not raw:
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
+
+# --- Verified anchor overlay (Dec 25, 2026) ---
+# Checkpoints #1-#3 upgraded to Bitcoin attestations via
+# OpenTimestamps (heights recorded Dec 25, 2026); detached .ots
+# proofs (alice + finney calendars) embedded base64 below, keyed
+# by checkpoint_hash so the overlay can only ever attach to the
+# exact checkpoint it was verified for. Checkpoint #4 Base anchor:
+# Alex-approved ONE-OFF treasury exception Dec 25, 2026 (treasury
+# self-transfer carrying the checkpoint payload as calldata) --
+# not a standing anchor wallet or automation; future checkpoints
+# still publish OTS-pending / Base not_anchored until separately
+# approved/upgraded. The overlay is presentation-only: the DB
+# anchor column and checkpoint_hash are untouched (anchor data is
+# outside checkpoint_hash by design), and the secret-authed
+# POST /checkpoints/{seq}/anchor endpoint remains the way to
+# persist anchor info in the DB.
+KNOWN_CHECKPOINT_ANCHORS = {
+    "4e9615358e13b2695773f09e3c12560d81b435d8dd0843e8795b6d5dd0af9805": {
+        "ots_heights": [981467, 981479],
+        "ots_proofs": [
+            {"calendar": "https://alice.btc.calendar.opentimestamps.org",
+             "proof_b64":
+                 "AE9wZW5UaW1lc3RhbXBzAABQcm9vZgC/ieLohOiSlAEITpYVNY4TsmlX"
+                 "c/CePBJWDYG0NdjdCEPoeVttXdCvmAXwCHIUxjEwouWNCPAQdP0WDbGX"
+                 "oRsqeQ7ENQqTswjxIJBgrM6/tIvUmDC6yQJ+2kKjSSbz/hcCpUPAHQAG"
+                 "c8/0CPEg1yl7iZwqxZ3qFdZ6ab2BREkzU08oWDUhi0G6HRzpR3kI8SAq"
+                 "kYH+W45u1eGrv6NcpoCHXRbPMZUniiFFz1OIT0g1lgjwIMsX1k5d0/wm"
+                 "Bl8SmkPxmyuSj4iLXw3tAGlJYKHr4X0UCPEEay1uQ/AIh94s2PJIAS8A"
+                 "g9/jDS75DI4uLWh0dHBzOi8vYWxpY2UuYnRjLmNhbGVuZGFyLm9wZW50"
+                 "aW1lc3RhbXBzLm9yZw=="},
+            {"calendar": "https://finney.calendar.eternitywall.com",
+             "proof_b64":
+                 "AE9wZW5UaW1lc3RhbXBzAABQcm9vZgC/ieLohOiSlAEITpYVNY4TsmlX"
+                 "c/CePBJWDYG0NdjdCEPoeVttXdCvmAXwEEERLUyI/ujUBwEXQazacMAI"
+                 "8SBs9b0byOH3q8uF10U1iW98xr3I1U+nUBI9SPGCIUABGgjxILJVpBeK"
+                 "/Y3pPDYygXOFDGwABuTwNLFYILyOC/Y3VUIBCPEEay1uRfAIWJnirXd4"
+                 "JPgAg9/jDS75DI4pKGh0dHBzOi8vZmlubmV5LmNhbGVuZGFyLmV0ZXJu"
+                 "aXR5d2FsbC5jb20="},
+        ],
+    },
+    "105f1540cb77df79464213830ce80bfe33d7068b600e3bddf7b061569f5dea77": {
+        "ots_heights": [981494],
+        "ots_proofs": [
+            {"calendar": "https://alice.btc.calendar.opentimestamps.org",
+             "proof_b64":
+                 "AE9wZW5UaW1lc3RhbXBzAABQcm9vZgC/ieLohOiSlAEIEF8VQMt333lG"
+                 "QhODDOgL/jPXBotgDjvd97BhVp9d6nfwCOg1lDOepXQhCPAQUCe4OJDO"
+                 "D+/JQTQ9uD7iZgjwIDzZIusTJf79MkX66+gPXESJPeEHLQX9I5cJbnYW"
+                 "GX85CPEg9nhqsp8D3RZ92kTW+Xnluxp8aCUjPf/iCzsvXDCSxR0I8QRr"
+                 "Lbv/8AjHOP+NrDOqQACD3+MNLvkMji4taHR0cHM6Ly9hbGljZS5idGMu"
+                 "Y2FsZW5kYXIub3BlbnRpbWVzdGFtcHMub3Jn"},
+            {"calendar": "https://finney.calendar.eternitywall.com",
+             "proof_b64":
+                 "AE9wZW5UaW1lc3RhbXBzAABQcm9vZgC/ieLohOiSlAEIEF8VQMt333lG"
+                 "QhODDOgL/jPXBotgDjvd97BhVp9d6nfwEForqdP2RnG7plARb2Ij1B0I"
+                 "8CAKNUUX0dt9YmPOXDQF2EBUWLlXeSx8LiF+ld+Qat/OygjwILXRZ0yI"
+                 "yT7oKwWqPv+KFuQkRAgknK8U3l7uvDmsPg1YCPAgDuVnlTUq1qqUNSD8"
+                 "hJjqsxd1mYVsLdhe1C470Copk7wI8CAm3t/4RhblTQLumth47dWwzkOG"
+                 "hEq2ckoPFP0UhMbmIQjxBGstvALwCGGaiLgNWsagAIPf4w0u+QyOKSho"
+                 "dHRwczovL2Zpbm5leS5jYWxlbmRhci5ldGVybml0eXdhbGwuY29t"},
+        ],
+    },
+    "24dfc1b3040f34ac5873f5855996679aa7ca2f790f8ddc1ffd50e492b4076465": {
+        "ots_heights": [981569],
+        "ots_proofs": [
+            {"calendar": "https://alice.btc.calendar.opentimestamps.org",
+             "proof_b64":
+                 "AE9wZW5UaW1lc3RhbXBzAABQcm9vZgC/ieLohOiSlAEIJN/BswQPNKxY"
+                 "c/WFWZZnmqfKL3kPjdwf/VDkkrQHZGXwCJYCS8APLV45CPEg8K9eIZmN"
+                 "qbTa4pLZZD19rALh7ywnBoW0EzWq7mWU0x8I8BA//aEVD0Ms5exWcNaQ"
+                 "zthnCPAgNCHs0RgWEPT3ujltZZCc3iW0Cm/s0tBLw5A5/ahYleII8SBA"
+                 "0iwikdX+JhRsj0c+DoyGC5ZLYN64/i+/4kgtIvRGCQjwICoJDQqDrFub"
+                 "nTWcMaF53RGzbmN5Tr5kBCuLwD3oerIXCPEEay5/OfAIA5znJpPQG3gA"
+                 "g9/jDS75DI4uLWh0dHBzOi8vYWxpY2UuYnRjLmNhbGVuZGFyLm9wZW50"
+                 "aW1lc3RhbXBzLm9yZw=="},
+            {"calendar": "https://finney.calendar.eternitywall.com",
+             "proof_b64":
+                 "AE9wZW5UaW1lc3RhbXBzAABQcm9vZgC/ieLohOiSlAEIJN/BswQPNKxY"
+                 "c/WFWZZnmqfKL3kPjdwf/VDkkrQHZGXwEJl4uqjqEb598MvpI8zzUoMI"
+                 "8SC4OoGGfSyVrWvy6wPnilAmu/M425pQ4PSDxB8ImpGr2QjxIIyX6ez3"
+                 "vzxmwig8sE5vVBdXu9EpKIpcJfhkZ+4xtWaNCPAgC5rCmbkafV/aBfUF"
+                 "n0TmcMCMcUQiEfgZ95pri5OFHP8I8CArclAbl+giNuBcLQYcgij2XxnD"
+                 "1xaPUIcg6GnFcApsCgjxBGsufzzwCLeT8Cq0h7eCAIPf4w0u+QyOKSho"
+                 "dHRwczovL2Zpbm5leS5jYWxlbmRhci5ldGVybml0eXdhbGwuY29t"},
+        ],
+    },
+    "c2eed8384f8a64643b9eb5f3d996c58ae8e351a97302d7e5f992e9df84b4049d": {
+        "base": {
+            "status": "anchored",
+            "chain": "base",
+            "tx": "0x518e356b6c6e89bd138ff32363b5ad5ac81153d270f4f94cd5cd8019cf1b288d",
+            "tx_hash": "0x518e356b6c6e89bd138ff32363b5ad5ac81153d270f4f94cd5cd8019cf1b288d",
+            "block_number": 75250197,
+            "payload_ascii": "x402ckpt:v1:c2eed8384f8a64643b9eb5f3d996c58ae8e351a97302d7e5f992e9df84b4049d:4:141",
+            "cost_eth": "1.755e-07",
+            "anchored_at": "2026-12-25",
+            "note": "Alex-approved one-off treasury exception "
+                    "(Dec 25, 2026): treasury self-transfer "
+                    "carrying payload_ascii as Base calldata, "
+                    "cost 1.755e-07 ETH. Not a standing "
+                    "anchor wallet/automation; the hash match "
+                    "is the load-bearing check, not the sender.",
+        },
+    },
+}
+
+
+def apply_known_anchor(cp):
+    """Overlay verified anchor metadata (above) onto a copy of
+    a checkpoint dict, keyed by checkpoint_hash. Unknown hashes
+    pass through unchanged (honest pending/not_anchored)."""
+    if not cp:
+        return cp
+    known = KNOWN_CHECKPOINT_ANCHORS.get(
+        cp.get("checkpoint_hash"))
+    if not known:
+        return cp
+    cp = json.loads(json.dumps(cp))
+    anchor = cp.get("anchor") or {}
+    ots = anchor.get("ots") or {}
+    base = anchor.get("base") or {}
+    if known.get("ots_heights"):
+        heights = known["ots_heights"]
+        ots.update({
+            "status": "bitcoin_anchored",
+            "bitcoin_anchored": True,
+            "bitcoin_heights": heights,
+            "upgraded_proofs": [
+                {"calendar": p["calendar"],
+                 "format": "opentimestamps detached .ots "
+                           "(base64); verify/upgrade with a "
+                           "standard OTS client",
+                 "proof_b64": p["proof_b64"]}
+                for p in known.get("ots_proofs") or []],
+            "note": "Bitcoin-anchored via OpenTimestamps at "
+                    "block height(s) "
+                    + ", ".join(str(h) for h in heights)
+                    + " (recorded Dec 25, 2026). Detached "
+                      ".ots proofs in upgraded_proofs; "
+                      "verify against the Bitcoin block "
+                      "header with a standard OTS client.",
+        })
+    if known.get("base"):
+        base.update(known["base"])
+        base.pop("reason", None)
+    anchor["ots"] = ots
+    anchor["base"] = base
+    cp["anchor"] = anchor
+    return cp
+
+def anchoring_status(cp):
+    """Honest checkpoint anchoring surface. OpenTimestamps
+    'pending' is a calendar attestation only -- it is not
+    Bitcoin-anchored until the proof is upgraded + verified
+    (checkpoints #1-#3 are, heights below; #4 still pending).
+    Base: checkpoint #4 anchored as an Alex-approved one-off
+    treasury exception (Dec 25, 2026); no standing anchor
+    automation, other checkpoints stay not_anchored."""
+    cp = apply_known_anchor(cp)
+    anchor = (cp or {}).get("anchor") or {}
+    ots = anchor.get("ots") or {}
+    base = anchor.get("base") or {}
+    btc = bool(ots.get("bitcoin_anchored")
+               or ots.get("status") == "bitcoin_anchored")
+    heights = ots.get("bitcoin_heights") or (
+        [ots["bitcoin_height"]]
+        if ots.get("bitcoin_height") else [])
+    if btc:
+        ots_note = (
+            "Bitcoin-anchored via OpenTimestamps at block "
+            "height(s) "
+            + (", ".join(str(h) for h in heights)
+               or "recorded in anchor.ots")
+            + ". Detached .ots proofs in upgraded_proofs; "
+              "verify against the Bitcoin block header with "
+              "a standard OTS client.")
+    else:
+        ots_note = (
+            "Pending calendar attestation is not Bitcoin "
+            "anchoring; that exists only after upgrade + "
+            "verification against a Bitcoin block header "
+            "(standard OTS client). This checkpoint is "
+            "still pending.")
+    if base.get("status") == "anchored":
+        base_note = base.get("note") or (
+            "Base-anchored: payload_ascii carried as "
+            "calldata in the tx below.")
+    else:
+        base_note = (
+            "Not anchored on Base (2026-12-25): no standing "
+            "anchor wallet/automation is configured "
+            "(checkpoint #4's Base anchor was an "
+            "Alex-approved one-off treasury exception). "
+            "Anyone may anchor anchor_payload_ascii as Base "
+            "calldata from their own wallet.")
+    return {
+        "checkpoint_seq": (cp or {}).get("checkpoint_seq"),
+        "checkpoint_hash": (cp or {}).get("checkpoint_hash"),
+        "opentimestamps": {
+            "status": ots.get("status", "not_submitted"),
+            "bitcoin_anchored": btc,
+            "bitcoin_heights": heights,
+            "upgraded_proofs":
+                ots.get("upgraded_proofs") or [],
+            "calendars": [
+                {"calendar": c.get("calendar"),
+                 "status": c.get("status"),
+                 "submitted_at": c.get("submitted_at")}
+                for c in ots.get("calendars") or []],
+            "note": ots_note},
+        "base": {
+            "status": base.get("status", "not_anchored"),
+            "tx": base.get("tx") or base.get("tx_hash"),
+            "block_number": base.get("block_number"),
+            "payload_ascii": base.get("payload_ascii"),
+            "note": base_note},
+        "scope_remainder": [
+            "Standing/automated Base anchor: not built (no "
+            "dedicated anchor wallet); checkpoint #4 was an "
+            "Alex-approved one-off treasury exception "
+            "(Dec 25, 2026), payload published for anyone.",
+            "OpenTimestamps upgrade/verification watcher: "
+            "not built; upgrades are recorded manually "
+            "(#1-#3 Bitcoin-anchored Dec 25, 2026; #4 "
+            "pending stays labelled pending).",
+            "Checkpoints commit internal rail records + "
+            "dispute neighbours only; tenant namespace "
+            "records are not included.",
+            "Dispute/challenge filing records a dated "
+            "neighbour line; it does not adjudicate or "
+            "reverse a settlement."],
+    }
+
+
+def not_built_yet_lines():
+    return [
+        {"as_of": "2026-12-25",
+         "line": "Not built yet (2026-12-25): standing/"
+                 "automated checkpoint anchoring -- "
+                 "checkpoints #1-#3 are Bitcoin-anchored "
+                 "via OpenTimestamps (heights 981467/"
+                 "981479, 981494, 981569) and #4 is "
+                 "Base-anchored (tx 0x518e356b6c6e89bd138"
+                 "ff32363b5ad5ac81153d270f4f94cd5cd8019cf"
+                 "1b288d, block 75250197) as an "
+                 "Alex-approved one-off treasury "
+                 "exception, #4 OTS still pending; future "
+                 "checkpoints publish pending/not_anchored "
+                 "until separately approved/upgraded."},
+        {"as_of": "2026-12-25",
+         "line": "Not built yet (2026-12-25): backfill-"
+                 "completion marker per rail -- "
+                 "last_completed_backfill is null, not a "
+                 "guarantee that backfill is complete."},
+        {"as_of": "2026-12-25",
+         "line": "Not built yet (2026-12-25): dispute "
+                 "adjudication -- neighbours record the "
+                 "dispute beside the settlement; the "
+                 "settlement itself is unchanged."}]
+
+
+def receipt_not_found_exact():
+    return {"http_status": 404,
+            "body": _unknown_lookup_body(
+                call_id="<call_id>",
+                settlement_check="not_found_shared"),
+            "note": "Exact live shape (Dec 23, 2026; "
+                    "republished Dec 25): not found is "
+                    "unknown, never a denial of payment."}
+
+
+def _payment_response_tx(value):
+    """Extract tx from a PAYMENT-RESPONSE value: dict,
+    base64 JSON header string, or bare hash string."""
+    if isinstance(value, dict):
+        for k in ("transaction", "tx", "tx_hash",
+                  "settlement_hash", "hash"):
+            if value.get(k):
+                return str(value[k])
+        return None
+    if isinstance(value, str) and value.strip():
+        raw = _b64_any(value.strip())
+        if raw is not None:
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+                if isinstance(obj, dict):
+                    return _payment_response_tx(obj)
+            except Exception:
+                pass
+        return value.strip()[:256]
+    return None
+
+
+def _field_check(receipt_val, other_val, other_label):
+    if other_val is None:
+        return {"receipt": receipt_val, "compared_to": None,
+                "match": None, "status": "not_checked",
+                "note": f"no {other_label} value to "
+                        "compare against"}
+    match = (str(receipt_val).lower()
+             == str(other_val).lower()
+             if receipt_val is not None else False)
+    return {"receipt": receipt_val,
+            "compared_to": other_val,
+            "compared_label": other_label,
+            "match": match,
+            "status": "match" if match else "mismatch"}
+# --- end Dec 25 helpers ---
 
 
 
@@ -1564,6 +1945,27 @@ def _finality_view(status, detail, checked_epoch, block, block_hash,
                       "reorged = previously seen in a block, "
                       "now absent. Finalized is terminal."),
     }
+
+
+def _reference_text(value):
+    """Signed-reference field: string kept verbatim (capped),
+    object stored as canonical JSON, anything else dropped."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()[:1024]
+    if isinstance(value, dict) and value:
+        return json.dumps(value, sort_keys=True,
+                          separators=(",", ":"))[:1024]
+    return None
+
+
+def _reference_value(text):
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else text
+    except Exception:
+        return text
 
 
 class Store:
@@ -1943,6 +2345,70 @@ class Store:
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_bug_created"
             " ON bug_reports(created_at)")
+        # Dec 25, 2026 feature-ask increments (additive):
+        # signed reference echo, append-only key history,
+        # brief response retention, claim-keyed idempotency,
+        # retrieval reason log, lightweight challenges.
+        for _tbl in ("records", "tenant_records"):
+            try:
+                self._db.execute(
+                    f"ALTER TABLE {_tbl} ADD COLUMN"
+                    " reference TEXT")
+            except Exception:
+                pass  # column already exists
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS"
+            " tenant_receipt_key_history ("
+            " seq INTEGER PRIMARY KEY, tenant TEXT,"
+            " key_id TEXT, public_key TEXT, event TEXT,"
+            " epoch REAL, source TEXT)")
+        # Backfill current keys once, honestly labelled:
+        # registered_epoch is the stored created_epoch.
+        if not self._db.execute(
+                "SELECT 1 FROM tenant_receipt_key_history"
+                " LIMIT 1").fetchone():
+            for _t, _k, _p, _e in self._db.execute(
+                    "SELECT tenant, key_id, public_key,"
+                    " created_epoch FROM"
+                    " tenant_receipt_keys").fetchall():
+                self._db.execute(
+                    "INSERT INTO"
+                    " tenant_receipt_key_history (tenant,"
+                    " key_id, public_key, event, epoch,"
+                    " source) VALUES (?,?,?,'registered',"
+                    "?, 'backfill_current_keys')",
+                    (_t, _k, _p, _e))
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS"
+            " tenant_response_retention ("
+            " tenant TEXT, fingerprint TEXT, body TEXT,"
+            " body_hash TEXT, stored_epoch REAL,"
+            " expires_epoch REAL,"
+            " PRIMARY KEY (tenant, fingerprint))")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS"
+            " tenant_claim_writes ("
+            " binding_hash TEXT PRIMARY KEY, tenant TEXT,"
+            " wallet TEXT, claim_hash TEXT,"
+            " fingerprint TEXT, request_hash TEXT,"
+            " result TEXT, created_epoch REAL)")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS retrieval_log ("
+            " epoch REAL, scope TEXT, namespace TEXT,"
+            " identifier_hash TEXT, reason TEXT)")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS"
+            " dispute_challenges ("
+            " seq INTEGER PRIMARY KEY, id TEXT UNIQUE,"
+            " call_id TEXT, created_at TEXT,"
+            " reason_code TEXT, statement TEXT,"
+            " hand TEXT, content_hash TEXT,"
+            " client_ip_hash TEXT, prev_hash TEXT,"
+            " entry_hash TEXT)")
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS"
+            " idx_challenges_call ON"
+            " dispute_challenges(call_id, seq)")
         self._db.commit()
 
     def record_uptime_probes(self, epoch, services):
@@ -2112,9 +2578,10 @@ class Store:
                 " settlement_hash, call_id, ts, network, resource,"
                 " rail, receipt, payer, settlement_time,"
                 " received_epoch, finality_status, finality_detail,"
-                " finality_transitions, seq)"
+                " finality_transitions, seq, reference)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
-                " (SELECT COALESCE(MAX(seq),0)+1 FROM records))",
+                " (SELECT COALESCE(MAX(seq),0)+1 FROM records),"
+                " ?)",
                 (rec.get("fingerprint"), rec.get("settlement_hash"),
                  rec.get("call_id"), rec.get("ts"),
                  rec.get("network"), rec.get("resource"), rail,
@@ -2125,7 +2592,8 @@ class Store:
                  json.dumps([{"status": _fin0,
                               "at": datetime.now(timezone.utc)
                               .strftime("%Y-%m-%dT%H:%M:%SZ"),
-                              "detail": "reported_by_rail"}])))
+                              "detail": "reported_by_rail"}]),
+                 _reference_text(rec.get("reference"))))
             self._db.commit()
             return cur.rowcount > 0
 
@@ -2138,7 +2606,8 @@ class Store:
                 " network, resource, rail, receipt, payer,"
                 " settlement_time, finality_status, finality_detail,"
                 " finality_checked_epoch, finality_block,"
-                " finality_block_hash, finality_transitions"
+                " finality_block_hash, finality_transitions,"
+                " reference"
                 " FROM records"
                 " WHERE fingerprint=? OR call_id=? OR settlement_hash=?"
                 " LIMIT 1", (key, key, key)).fetchone()
@@ -2155,6 +2624,7 @@ class Store:
             "resource": row[5], "rail": row[6], "receipt": row[7],
             "payer": row[8],
             "settlement_time": row[9] or row[3],
+            "reference": _reference_value(row[16]),
             "finality": _finality_view(*row[10:16]),
         }
 
@@ -2483,8 +2953,8 @@ class Store:
             " settlement_hash, call_id, ts, network, resource,"
             " receipt, payer, settlement_time, received_epoch,"
             " finality_status, finality_detail,"
-            " finality_transitions)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " finality_transitions, reference)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tenant, rec.get("fingerprint"),
              rec.get("settlement_hash"), rec.get("call_id"),
              rec.get("ts"), rec.get("network"),
@@ -2496,7 +2966,8 @@ class Store:
              json.dumps([{"status": _fin0,
                           "at": datetime.now(timezone.utc)
                           .strftime("%Y-%m-%dT%H:%M:%SZ"),
-                          "detail": "reported_by_tenant"}])))
+                          "detail": "reported_by_tenant"}]),
+             _reference_text(rec.get("reference"))))
         return "stored"
 
     def tenant_record(self, tenant, rec):
@@ -2545,7 +3016,8 @@ class Store:
                 " network, resource, receipt, payer,"
                 " settlement_time, finality_status, finality_detail,"
                 " finality_checked_epoch, finality_block,"
-                " finality_block_hash, finality_transitions"
+                " finality_block_hash, finality_transitions,"
+                " reference"
                 " FROM tenant_records"
                 " WHERE tenant=? AND (fingerprint=? OR call_id=?"
                 " OR settlement_hash=?) LIMIT 1",
@@ -2561,6 +3033,7 @@ class Store:
             "call_id": row[2], "ts": row[3], "network": row[4],
             "resource": row[5], "receipt": row[6],
             "payer": row[7], "settlement_time": row[8] or row[3],
+            "reference": _reference_value(row[15]),
             "finality": _finality_view(*row[9:15]),
         }
 
@@ -2959,16 +3432,38 @@ class Store:
         with self._lock:
             row = self._db.execute(
                 "SELECT settlement_hash, ts, network, resource,"
-                " settlement_time FROM tenant_records"
+                " settlement_time, reference, receipt,"
+                " finality_status FROM tenant_records"
                 " WHERE tenant=? AND call_id=? LIMIT 1",
                 (tenant, call_id)).fetchone()
         if not row:
             return None
-        return {"found": True, "call_id": call_id,
-                "status": "settled",
-                "settled": True, "network": row[2],
+        out = {"found": True, "call_id": call_id,
+                "status": ("reorged" if row[7] == "reorged"
+                           else "settled"),
+                "settled": row[7] != "reorged",
+                "network": row[2],
                 "resource": row[3], "settlement_hash": row[0],
-                "settlement_time": row[4] or row[1]}
+                "settlement_time": row[4] or row[1],
+                "reference": _reference_value(row[5]),
+                "freshness": self.freshness(tenant=tenant),
+                "not_built_yet": not_built_yet_lines()}
+        try:
+            _rec = json.loads(base64.b64decode(row[6]))
+            out["verification_neighbour"] = {
+                "checked_at": _iso_now(),
+                "key_id": _rec.get("key_id"),
+                "key_fingerprint": None,
+                "format_version": _rec.get("version"),
+                "line": ("Verification neighbour "
+                         + _iso_now()[:10] + " \u00b7 key "
+                         + str(_rec.get("key_id"))
+                         + " \u00b7 format v"
+                         + str(_rec.get("version"))
+                         + " \u00b7 settlement unchanged")}
+        except Exception:
+            pass
+        return out
 
     TENANT_RECEIPT_KEY_CAP = 5
 
@@ -2994,6 +3489,15 @@ class Store:
                 " public_key=excluded.public_key,"
                 " created_epoch=excluded.created_epoch",
                 (tenant, key_id, pub_b64, time.time()))
+            # Append-only key history (Dec 25, 2026): the
+            # current-keys table upserts, history never does,
+            # so which key was valid when stays answerable.
+            self._db.execute(
+                "INSERT INTO tenant_receipt_key_history"
+                " (tenant, key_id, public_key, event, epoch,"
+                " source) VALUES (?,?,?,'registered',?,"
+                " 'register')",
+                (tenant, key_id, pub_b64, time.time()))
             self._db.commit()
             return "stored"
 
@@ -3009,96 +3513,597 @@ class Store:
 
     def tenant_revoke_receipt_key(self, tenant, key_id):
         with self._lock:
+            row = self._db.execute(
+                "SELECT public_key FROM tenant_receipt_keys"
+                " WHERE tenant=? AND key_id=?",
+                (tenant, key_id)).fetchone()
             cur = self._db.execute(
                 "DELETE FROM tenant_receipt_keys"
                 " WHERE tenant=? AND key_id=?",
                 (tenant, key_id))
+            if cur.rowcount > 0:
+                self._db.execute(
+                    "INSERT INTO tenant_receipt_key_history"
+                    " (tenant, key_id, public_key, event,"
+                    " epoch, source) VALUES (?,?,?,"
+                    " 'revoked',?, 'revoke')",
+                    (tenant, key_id,
+                     row[0] if row else None, time.time()))
             self._db.commit()
             return cur.rowcount > 0
 
-    def tenant_verify_receipt(self, tenant, receipt):
-        """Verify a tenant-issued receipt against the namespace's
-        registered keys. Returns a verdict dict; never raises.
-        A valid verdict proves the receipt was signed by the
-        registered key holder and is unaltered. It does not by
-        itself prove on-chain settlement -- stored_in_registry
-        (only reported when valid) says whether this namespace
-        also recorded the call_id."""
+    def tenant_key_history(self, tenant):
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT seq, key_id, public_key, event,"
+                " epoch, source FROM"
+                " tenant_receipt_key_history WHERE tenant=?"
+                " ORDER BY seq", (tenant,)).fetchall()
+        out = []
+        for seq, kid, pub, event, epoch, source in rows:
+            out.append({
+                "seq": seq, "key_id": kid, "event": event,
+                "at": _iso_of(epoch), "epoch": epoch,
+                "public_key": pub,
+                "key_fingerprint": _key_fingerprint(pub),
+                "source": source})
+        return {"namespace": tenant, "history": out,
+                "current_keys": self.tenant_receipt_keys(
+                    tenant),
+                "note": "Append-only: registrations and "
+                        "revocations are never rewritten. "
+                        "source backfill_current_keys = key "
+                        "predates history (Dec 25, 2026); "
+                        "its registered time is the stored "
+                        "created_epoch. A receipt signed "
+                        "while its key was registered stays "
+                        "verifiable against this history "
+                        "after rotation/revocation."}
+
+    def tenant_verify_receipt(self, tenant, receipt,
+                              payment_response=None,
+                              expected=None,
+                              ambiguous_parse=False):
+        """Verify a tenant-issued receipt against the
+        namespace's registered keys. Dec 25, 2026: signature
+        validity and confirmed payment are separate checks --
+        a valid signature over a failed/reorged settlement
+        stays valid-as-signature with payment reorged/unknown.
+        Additive fields (verdict_code, checks,
+        signature_error_class, verification_neighbour);
+        valid/reason/error_class/verdict keep prior meanings.
+        Never raises."""
+        expected = expected if isinstance(expected, dict) \
+            else {}
         verdict = {"valid": False, "namespace": tenant,
                    "settlement_check": "not_checked",
                    "verdict": _verdict_line("not_verified",
                                             "not_checked")}
-        if not isinstance(receipt, dict):
-            verdict["reason"] = "receipt_not_an_object"; verdict["error_class"] = "malformed"
+        def finish(code, sig_status, sig_class):
+            verdict["verdict_code"] = code
+            verdict["signature_error_class"] = sig_class
+            checks = verdict.get("checks") or {}
+            checks["signature"] = {
+                "status": sig_status,
+                "error_class": sig_class,
+                "key_id": verdict.get("key_id"),
+                "key_fingerprint":
+                    verdict.get("key_fingerprint"),
+                "format_version":
+                    receipt.get("version")
+                    if isinstance(receipt, dict) else None}
+            verdict["checks"] = checks
+            verdict["verification_neighbour"] = {
+                "verified_at": _iso_now(),
+                "date": _iso_now()[:10],
+                "valid": verdict["valid"],
+                "key_id": verdict.get("key_id"),
+                "key_fingerprint":
+                    verdict.get("key_fingerprint"),
+                "format_version":
+                    receipt.get("version")
+                    if isinstance(receipt, dict) else None,
+                "line": ("Verification neighbour "
+                         + _iso_now()[:10] + " \u00b7 "
+                         + ("verified" if verdict["valid"]
+                            else "not verified")
+                         + " \u00b7 key "
+                         + str(verdict.get("key_id"))
+                         + " fp "
+                         + str(verdict.get(
+                             "key_fingerprint"))[:16]
+                         + " \u00b7 format v"
+                         + str(receipt.get("version")
+                               if isinstance(receipt, dict)
+                               else None)
+                         + " \u00b7 settlement unchanged")}
             return verdict
+        if ambiguous_parse:
+            verdict["reason"] = "ambiguous_parse"
+            verdict["error_class"] = "ambiguous_parse"
+            return finish("ambiguous_parse", "not_checked",
+                          "transport_canonicalisation")
+        if not isinstance(receipt, dict):
+            verdict["reason"] = "receipt_not_an_object"
+            verdict["error_class"] = "malformed"
+            return finish("input_error", "malformed",
+                          "transport_canonicalisation")
         sig = _b64_any(receipt.get("signature") or "")
         if sig is None or len(sig) != 64:
-            verdict["reason"] = "missing_or_invalid_signature"; verdict["error_class"] = "malformed_or_canonicalisation_suspect"
-            return verdict
+            verdict["reason"] = "missing_or_invalid_signature"
+            verdict["error_class"] = \
+                "malformed_or_canonicalisation_suspect"
+            return finish("input_error", "malformed",
+                          "transport_canonicalisation")
         keys = self.tenant_receipt_keys(tenant)
         if not keys:
-            verdict["reason"] = "no_registered_keys"; verdict["error_class"] = "unknown_key"
-            return verdict
+            verdict["reason"] = "no_registered_keys"
+            verdict["error_class"] = "unknown_key"
+            return finish("unknown_key", "unknown_key",
+                          "unknown_key")
         want = receipt.get("key_id")
         if want is not None:
             keys = [k for k in keys if k["key_id"] == want]
             if not keys:
-                verdict["reason"] = "key_not_registered"; verdict["error_class"] = "unknown_key"
+                verdict["reason"] = "key_not_registered"
+                verdict["error_class"] = "unknown_key"
                 verdict["key_id"] = want
-                return verdict
+                return finish("unknown_key", "unknown_key",
+                              "unknown_key")
         message = canonical_receipt(receipt)
         for k in keys:
             pub = _b64_any(k["public_key"]) or b""
             if ed25519_verify(pub, sig, message):
                 verdict.update({
                     "valid": True, "key_id": k["key_id"],
-                    "algorithm": "Ed25519"})
+                    "algorithm": "Ed25519",
+                    "key_fingerprint":
+                        _key_fingerprint(k["public_key"])})
+                if receipt.get("reference") is not None:
+                    verdict["reference"] = \
+                        receipt.get("reference")
                 cid = receipt.get("call_id")
-                # Task 3/7: settlement_check/verdict state
-                # exactly what the registry lookup did.
                 check = "not_checked"
+                rec_row = None
                 if cid:
                     verdict["call_id"] = cid
                     try:
                         with self._lock:
-                            row = self._db.execute(
-                                "SELECT 1 FROM tenant_records"
-                                " WHERE tenant=? AND call_id=?"
-                                " LIMIT 1",
+                            rec_row = self._db.execute(
+                                "SELECT settlement_hash,"
+                                " network, receipt,"
+                                " finality_status,"
+                                " finality_detail, reference"
+                                " FROM tenant_records"
+                                " WHERE tenant=? AND"
+                                " call_id=? LIMIT 1",
                                 (tenant, str(cid))).fetchone()
                     except Exception as exc:
-                        row = None
                         check = _lookup_failure_check(exc)
                     if check == "not_checked":
                         verdict["stored_in_registry"] = (
-                            row is not None)
-                        check = ("recorded" if row is not None
+                            rec_row is not None)
+                        check = ("recorded"
+                                 if rec_row is not None
                                  else "not_found")
                 verdict["settlement_check"] = check
-                verdict["verdict"] = _verdict_line("verified",
-                                                  check)
+                verdict["verdict"] = _verdict_line(
+                    "verified", check)
                 verdict["note"] = (
-                    "Signature proves this receipt was issued by "
-                    "the registered key holder for this namespace "
-                    "and is unaltered. Check settlement_hash "
-                    "on-chain for the payment itself.")
+                    "Signature proves this receipt was "
+                    "issued by the registered key holder "
+                    "for this namespace and is unaltered. "
+                    "Check settlement_hash on-chain for "
+                    "the payment itself.")
                 if verdict.get("stored_in_registry") is False:
-                    # Task 2/7: absence from the registry is
-                    # unknown, never a denial of payment.
                     verdict["registry_status"] = "unknown"
                     verdict["note"] += (
-                        " No stored record for this call_id "
-                        "was found in this namespace: status "
-                        "unknown. Not found is not a denial "
-                        "and does not prove that a payment "
-                        "did not happen \u2014 the record may "
-                        "not have been written yet or "
+                        " No stored record for this "
+                        "call_id was found in this "
+                        "namespace: status unknown. Not "
+                        "found is not a denial and does "
+                        "not prove that a payment did not "
+                        "happen \u2014 the record may not "
+                        "have been written yet or "
                         "backfill may be incomplete.")
-                return verdict
-        verdict["reason"] = "signature_invalid"; verdict["error_class"] = "signature_mismatch"
+                # Separate confirmed-payment check.
+                fin = rec_row[3] if rec_row else None
+                if rec_row is None:
+                    pay_status = ("unknown" if cid
+                                  else "not_checked")
+                elif fin == "reorged":
+                    pay_status = "reorged"
+                elif fin == "finalized":
+                    pay_status = "confirmed_finalized"
+                elif fin == "observed":
+                    pay_status = "recorded_observed"
+                else:
+                    pay_status = "recorded_unknown_finality"
+                stored_amount = stored_asset = None
+                if rec_row and rec_row[2]:
+                    try:
+                        _sr = json.loads(base64.b64decode(
+                            rec_row[2]))
+                        stored_amount = _sr.get("amount")
+                        stored_asset = _sr.get("asset")
+                    except Exception:
+                        pass
+                pr_tx = _payment_response_tx(
+                    payment_response)
+                recip = (receipt.get("recipient")
+                         or receipt.get("payTo")
+                         or receipt.get("pay_to"))
+                exp_recip = (expected.get("recipient")
+                             or expected.get("payTo")
+                             or expected.get("pay_to"))
+                verdict["checks"] = {
+                    "payment": {
+                        "status": pay_status,
+                        "finality_status": fin,
+                        "finality_detail":
+                            rec_row[4] if rec_row else None,
+                        "note": "Signature validity and "
+                                "confirmed payment are "
+                                "separate: a valid "
+                                "signature does not rescue "
+                                "a reorged/failed tx, and a "
+                                "reorged tx does not "
+                                "invalidate the signature."},
+                    "fields": {
+                        "chain": _field_check(
+                            receipt.get("network"),
+                            expected.get("network")
+                            or expected.get("chain")
+                            or (rec_row[1]
+                                if rec_row else None),
+                            "expected/recorded network"),
+                        "tx": _field_check(
+                            receipt.get("settlement_hash"),
+                            expected.get("settlement_hash")
+                            or expected.get("tx")
+                            or (rec_row[0]
+                                if rec_row else None),
+                            "expected/recorded "
+                            "settlement_hash"),
+                        "amount": _field_check(
+                            receipt.get("amount"),
+                            expected.get("amount")
+                            if expected.get("amount")
+                            is not None else stored_amount,
+                            "expected/recorded amount"),
+                        "asset": _field_check(
+                            receipt.get("asset"),
+                            expected.get("asset")
+                            or stored_asset,
+                            "expected/recorded asset"),
+                        "recipient": _field_check(
+                            recip, exp_recip,
+                            "expected recipient (registry "
+                            "records payer, not recipient; "
+                            "pass expected.recipient)")},
+                    "payment_response_cross_check": {
+                        "provided": pr_tx is not None,
+                        "payment_response_tx": pr_tx,
+                        "receipt_settlement_hash":
+                            receipt.get("settlement_hash"),
+                        "match": (
+                            str(pr_tx).lower() == str(
+                                receipt.get(
+                                    "settlement_hash")
+                            ).lower()
+                            if pr_tx is not None
+                            and receipt.get(
+                                "settlement_hash")
+                            else None),
+                        "status": (
+                            "not_checked"
+                            if pr_tx is None else
+                            "match" if str(pr_tx).lower()
+                            == str(receipt.get(
+                                "settlement_hash")).lower()
+                            else "mismatch")}}
+                return finish("valid", "valid", None)
+        verdict["reason"] = "signature_invalid"
+        verdict["error_class"] = "signature_mismatch"
         if want is not None:
             verdict["key_id"] = want
-        return verdict
+        return finish("bad_signature", "invalid",
+                      "signature_mismatch")
+
+    # -- Dec 25, 2026: freshness / reasons / retention /
+    #    claim idempotency / lightweight challenges --
+
+    def freshness(self, rail=None, tenant=None):
+        """Oldest-pending aggregate + write-through freshness.
+        Pending = recorded but not yet chain-finalized (the
+        backfill/finality backlog this registry can actually
+        observe). last_completed_backfill is honestly null:
+        no backfill-completion marker is recorded anywhere,
+        so none is estimated."""
+        rails = ((rail,) if rail else
+                 ("base", "solana", "xrpl", "cardano",
+                  "polygon"))
+        out = {}
+        now = time.time()
+        with self._lock:
+            for r in rails:
+                if tenant:
+                    rows = self._db.execute(
+                        "SELECT settlement_time, ts,"
+                        " received_epoch, finality_status"
+                        " FROM tenant_records WHERE tenant=?"
+                        " AND (network LIKE ? OR ? IS NULL)",
+                        (tenant, "%", None)).fetchall() \
+                        if r == rails[0] else []
+                    key = tenant
+                else:
+                    rows = self._db.execute(
+                        "SELECT settlement_time, ts,"
+                        " received_epoch, finality_status"
+                        " FROM records WHERE rail=?",
+                        (r,)).fetchall()
+                    key = r
+                if tenant and r != rails[0]:
+                    continue
+                pending = [x for x in rows
+                           if x[3] != "finalized"]
+                oldest = None
+                for st, ts, recv, _f in pending:
+                    e = _epoch_of(st or ts)
+                    if e is not None and (oldest is None
+                                          or e < oldest):
+                        oldest = e
+                last_write = max(
+                    (x[2] for x in rows if x[2]), default=None)
+                out[key] = {
+                    "records": len(rows),
+                    "pending_count": len(pending),
+                    "oldest_pending_settlement_time":
+                        _iso_of(oldest),
+                    "oldest_pending_age_seconds": (
+                        int(now - oldest)
+                        if oldest else None),
+                    "last_write_through_at":
+                        _iso_of(last_write),
+                    "last_completed_backfill": None,
+                    "last_completed_backfill_note":
+                        "null: no backfill-completion "
+                        "marker is recorded; not estimated. "
+                        "Pending = recorded, not yet "
+                        "chain-finalized."}
+        return out if not rail and not tenant else (
+            out.get(tenant or rail) or {})
+
+    def log_retrieval(self, scope, namespace, identifier,
+                      reason):
+        if reason not in RETRIEVAL_REASONS:
+            return False
+        ih = hashlib.sha256(
+            str(identifier or "").encode()).hexdigest()
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO retrieval_log (epoch, scope,"
+                " namespace, identifier_hash, reason)"
+                " VALUES (?,?,?,?,?)",
+                (time.time(), scope, namespace, ih, reason))
+            self._db.execute(
+                "DELETE FROM retrieval_log WHERE epoch<?",
+                (time.time() - 90 * 86400,))
+            self._db.commit()
+        return True
+
+    def retrieval_reason_counts(self):
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT reason, COUNT(*) FROM retrieval_log"
+                " GROUP BY reason").fetchall()
+        return {r: n for r, n in rows}
+
+    RETENTION_TTL = 86400  # 24h brief retention
+    RETENTION_CAP = 4096
+
+    def retain_response(self, tenant, fingerprint, body_obj):
+        body = json.dumps(body_obj, sort_keys=True,
+                          separators=(",", ":"))[
+                              :self.RETENTION_CAP]
+        now = time.time()
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM tenant_response_retention"
+                " WHERE expires_epoch<?", (now,))
+            self._db.execute(
+                "INSERT INTO tenant_response_retention"
+                " (tenant, fingerprint, body, body_hash,"
+                " stored_epoch, expires_epoch)"
+                " VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT(tenant, fingerprint)"
+                " DO UPDATE SET body=excluded.body,"
+                " body_hash=excluded.body_hash,"
+                " stored_epoch=excluded.stored_epoch,"
+                " expires_epoch=excluded.expires_epoch",
+                (tenant, str(fingerprint)[:512], body,
+                 hashlib.sha256(body.encode()).hexdigest(),
+                 now, now + self.RETENTION_TTL))
+            self._db.commit()
+        return {"retained": True,
+                "ttl_seconds": self.RETENTION_TTL,
+                "expires_at": _iso_of(
+                    now + self.RETENTION_TTL),
+                "recovery": f"GET /v1/tenants/{tenant}"
+                            "/recovery?fingerprint="
+                            + str(fingerprint)}
+
+    def retained_response(self, tenant, fingerprint):
+        now = time.time()
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM tenant_response_retention"
+                " WHERE expires_epoch<?", (now,))
+            self._db.commit()
+            row = self._db.execute(
+                "SELECT body, body_hash, stored_epoch,"
+                " expires_epoch FROM"
+                " tenant_response_retention WHERE tenant=?"
+                " AND fingerprint=?",
+                (tenant, str(fingerprint)[:512])).fetchone()
+            if row is None and fingerprint:
+                # allow call_id as the recovery key
+                fp = self._db.execute(
+                    "SELECT fingerprint FROM tenant_records"
+                    " WHERE tenant=? AND call_id=? LIMIT 1",
+                    (tenant, str(fingerprint)[:512])
+                    ).fetchone()
+                if fp:
+                    row = self._db.execute(
+                        "SELECT body, body_hash,"
+                        " stored_epoch, expires_epoch FROM"
+                        " tenant_response_retention"
+                        " WHERE tenant=? AND fingerprint=?",
+                        (tenant, fp[0])).fetchone()
+        if not row:
+            return None
+        try:
+            body = json.loads(row[0])
+        except Exception:
+            body = row[0]
+        return {"namespace": tenant,
+                "fingerprint": str(fingerprint),
+                "body": body, "body_hash": row[1],
+                "body_hash_algorithm": "sha256",
+                "stored_at": _iso_of(row[2]),
+                "expires_at": _iso_of(row[3]),
+                "note": "Brief retention for timed-out "
+                        "client recovery; own namespace "
+                        "only; expires 24h after the write."}
+
+    def tenant_record_claim(self, tenant, rec, claim):
+        """Idempotent write keyed namespace+wallet+claim.
+        Wallet = bound wallet, else record payer, else
+        'unbound'. Binding hash stored; replay with the
+        same body returns the original outcome; same claim
+        with a different body conflicts."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT wallet_address FROM tenants"
+                " WHERE namespace=?", (tenant,)).fetchone()
+        wallet = ((row[0] if row else None)
+                  or rec.get("payer") or "unbound")
+        wallet = str(wallet).lower()
+        claim_hash = hashlib.sha256(
+            str(claim).encode()).hexdigest()
+        binding = hashlib.sha256("\n".join((
+            "manteclaw-x402-registry:claim-write:v1",
+            f"namespace={tenant}", f"wallet={wallet}",
+            f"claim_hash={claim_hash}")).encode()).hexdigest()
+        req_hash = hashlib.sha256(json.dumps(
+            rec, sort_keys=True,
+            separators=(",", ":")).encode()).hexdigest()
+        with self._lock:
+            old = self._db.execute(
+                "SELECT request_hash, result FROM"
+                " tenant_claim_writes WHERE binding_hash=?",
+                (binding,)).fetchone()
+            if old:
+                if not hmac.compare_digest(old[0], req_hash):
+                    return ("conflict", False, binding)
+                return (old[1], True, binding)
+            result = self._tenant_record_locked(tenant, rec)
+            if result in ("stored", "exists"):
+                self._db.execute(
+                    "INSERT INTO tenant_claim_writes"
+                    " (binding_hash, tenant, wallet,"
+                    " claim_hash, fingerprint,"
+                    " request_hash, result, created_epoch)"
+                    " VALUES (?,?,?,?,?,?,?,?)",
+                    (binding, tenant, wallet, claim_hash,
+                     str(rec.get("fingerprint"))[:512],
+                     req_hash, result, time.time()))
+            self._db.commit()
+            return (result, False, binding)
+
+    def dispute_challenges(self, call_id):
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT seq, id, created_at, reason_code,"
+                " statement, hand, entry_hash, prev_hash"
+                " FROM dispute_challenges WHERE call_id=?"
+                " ORDER BY seq", (call_id,)).fetchall()
+        return [{"seq": r[0], "id": r[1],
+                 "created_at": r[2], "reason_code": r[3],
+                 "statement": r[4], "hand": r[5],
+                 "entry_hash": r[6], "prev_hash": r[7],
+                 "kind": "lightweight_challenge",
+                 "signed": False} for r in rows]
+
+    def add_dispute_challenge(self, call_id, reason_code,
+                              statement, hand,
+                              client_ip_hash):
+        """Append-only lightweight challenge. Returns
+        (status, challenge): stored|duplicate|
+        rate_limited|settlement_not_found."""
+        if self.dispute_record_for(call_id) is None:
+            return ("settlement_not_found", None)
+        content_hash = hashlib.sha256("\n".join((
+            call_id, reason_code, statement,
+            hand or "")).encode()).hexdigest()
+        now = time.time()
+        with self._lock:
+            dup = self._db.execute(
+                "SELECT id, created_at, entry_hash FROM"
+                " dispute_challenges WHERE content_hash=?"
+                " AND created_at>? ORDER BY seq DESC"
+                " LIMIT 1",
+                (content_hash,
+                 _iso_of(now - 7 * 86400))).fetchone()
+            if dup:
+                return ("duplicate", {
+                    "id": dup[0], "created_at": dup[1],
+                    "entry_hash": dup[2],
+                    "duplicate": True})
+            recent = self._db.execute(
+                "SELECT COUNT(*) FROM dispute_challenges"
+                " WHERE client_ip_hash=? AND created_at>?",
+                (client_ip_hash,
+                 _iso_of(now - 86400))).fetchone()[0]
+            if recent >= 5:
+                return ("rate_limited", None)
+            head = self._db.execute(
+                "SELECT entry_hash FROM dispute_challenges"
+                " WHERE call_id=? ORDER BY seq DESC"
+                " LIMIT 1", (call_id,)).fetchone()
+            prev = head[0] if head else hashlib.sha256(
+                ("x402-challenge:v1:genesis:"
+                 + call_id).encode()).hexdigest()
+            cid = uuid.uuid4().hex
+            created = _iso_now()
+            entry_hash = hashlib.sha256("\n".join((
+                prev, cid, call_id, created, reason_code,
+                statement, hand or "")).encode()).hexdigest()
+            self._db.execute(
+                "INSERT INTO dispute_challenges (id,"
+                " call_id, created_at, reason_code,"
+                " statement, hand, content_hash,"
+                " client_ip_hash, prev_hash, entry_hash)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (cid, call_id, created, reason_code,
+                 statement, hand, content_hash,
+                 client_ip_hash, prev, entry_hash))
+            self._db.commit()
+        return ("stored", {
+            "id": cid, "call_id": call_id,
+            "created_at": created,
+            "reason_code": reason_code,
+            "statement": statement, "hand": hand,
+            "entry_hash": entry_hash, "prev_hash": prev,
+            "kind": "lightweight_challenge",
+            "signed": False, "duplicate": False,
+            "settlement_unchanged": True,
+            "url": f"/public/disputes/{call_id}",
+            "note": "Append-only neighbour beside the "
+                    "settlement; unsigned lightweight "
+                    "form -- the signed dispute-neighbour "
+                    "POST is the strong form. Filing does "
+                    "not adjudicate or reverse payment."})
 
     def public_counts(self):
         rails = ("base", "solana", "xrpl", "cardano", "polygon")
@@ -3515,7 +4520,8 @@ class Store:
                 " rail, receipt, settlement_time, fingerprint,"
                 " finality_status, finality_detail,"
                 " finality_checked_epoch, finality_block,"
-                " finality_block_hash, finality_transitions"
+                " finality_block_hash, finality_transitions,"
+                " reference"
                 " FROM records WHERE call_id=? LIMIT 1",
                 (call_id,)).fetchone()
         if not row:
@@ -3584,6 +4590,31 @@ class Store:
                 "count": None, "state": "unknown",
                 "note": "dispute lookup failed; settlement "
                         "status above is unaffected"}
+        # Dec 25, 2026 neighbours/freshness beside (never
+        # inside) the settlement fields.
+        try:
+            _ch = self.dispute_challenges(call_id)
+            out["dispute_neighbours"]["challenges"] = _ch
+            out["dispute_neighbours"]["challenge_count"] = \
+                len(_ch)
+            out["dispute_neighbours"]["challenge_url"] = (
+                f"POST /public/disputes/{call_id}/challenge")
+            if _ch:
+                _last = _ch[-1]
+                out["dispute_neighbours"]["lines"] = (
+                    out["dispute_neighbours"].get("lines")
+                    or []) + [
+                    "Challenge " + _last["created_at"][:10]
+                    + " \u00b7 hand "
+                    + str(_last.get("hand") or "anonymous")
+                    + " \u00b7 settlement unchanged"]
+        except Exception:
+            pass
+        out["reference"] = _reference_value(row[14])
+        out["freshness"] = self.freshness(rail=row[4])
+        out["not_built_yet"] = not_built_yet_lines()
+        out["inclusion_proof_url"] = \
+            f"/public/proof/{call_id}"
         # Amount/asset/key_id live inside the stored receipt
         # (base64 header value); surface only those fields.
         try:
@@ -3592,6 +4623,24 @@ class Store:
             for k in ("amount", "asset", "key_id", "version"):
                 if rec.get(k) is not None:
                     out[k] = rec[k]
+            if rec.get("reference") is not None and \
+                    out.get("reference") is None:
+                out["reference"] = rec.get("reference")
+            out["verification_neighbour"] = {
+                "checked_at": _iso_now(),
+                "date": _iso_now()[:10],
+                "key_id": rec.get("key_id"),
+                "key_fingerprint": None,
+                "key_fingerprint_note":
+                    "operator key fingerprint is published "
+                    "at the rail /.well-known/receipt-key",
+                "format_version": rec.get("version"),
+                "line": ("Verification neighbour "
+                         + _iso_now()[:10] + " \u00b7 key "
+                         + str(rec.get("key_id"))
+                         + " \u00b7 format v"
+                         + str(rec.get("version"))
+                         + " \u00b7 settlement unchanged")}
         except Exception:
             pass
         return out
@@ -4826,7 +5875,7 @@ def recover_address(message, signature_hex):
 
 
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
-SERVICE_VERSION = "2026-12-25.23"
+SERVICE_VERSION = "2026-12-25.26"
 STARTED_EPOCH = time.time()
 
 
@@ -4850,15 +5899,40 @@ def siwe_message(namespace, address, purpose, nonce, issued,
 SIGNUP_PAGE = '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>Manteclaw Receipt Registry — Interactive Signup</title>\n<meta name="description" content="Interactive signup for the hosted Manteclaw x402 receipt registry: namespace, API key, wallet sign-in, test records, allowance and x402 top-up.">\n<style>\n:root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--line:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#3fb950;--bad:#f85149;--link:#58a6ff;--warn:#d29922}\n*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}\nmain{max-width:880px;margin:0 auto;padding:32px 18px 64px}h1{font-size:28px;margin:0 0 6px}h2{font-size:19px;margin:0 0 10px}\n.sub{color:var(--mut);margin:0 0 24px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;margin:0 0 18px}\ninput,textarea{width:100%;background:#0d1117;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:10px;font:14px ui-monospace,Menlo,Consolas,monospace;margin:4px 0}\ntextarea{min-height:74px}button{background:var(--acc);color:#04150a;border:0;border-radius:8px;padding:10px 16px;font-weight:600;cursor:pointer;margin:8px 8px 0 0}\nbutton.secondary{background:#21262d;color:var(--tx);border:1px solid var(--line)}\na{color:var(--link)}code{font:13px ui-monospace,Menlo,Consolas,monospace;background:#0d1117;padding:1px 5px;border-radius:4px;word-break:break-all}\n.out{margin-top:12px;white-space:pre-wrap;word-break:break-word;font:13px ui-monospace,Menlo,Consolas,monospace}\n.ok{color:var(--acc);font-weight:700}.err{color:var(--bad);font-weight:700}.warn{color:var(--warn);font-weight:700}.mut{color:var(--mut);font-size:14px}\n.meter{height:14px;background:#0d1117;border:1px solid var(--line);border-radius:7px;overflow:hidden;margin:8px 0}.meter>div{height:100%;background:var(--acc);width:0%}\n.step{display:inline-block;background:#21262d;border:1px solid var(--line);border-radius:999px;padding:1px 10px;font-size:13px;color:var(--mut);margin-bottom:8px}\n</style></head><body><main>\n<h1>Receipt Registry — Interactive Signup</h1>\n<p class="sub">Hosted settlement registry for x402 services, by Manteclaw (1,100+ endpoints across Base, Solana, XRPL, Cardano and Polygon). Everything here runs against the live registry. Your API key stays in this browser tab — sent only as the <code>X-Tenant-Key</code> header to this domain, never in a URL; only its SHA-256 hash is stored server-side. <a href="/docs">API docs</a> · <a href="/receipts/lookup">Receipt lookup</a> · <a href="/demo">See the demo tenant first</a></p>\n\n<section class="card"><span class="step">Signup → first write</span>\n<h2>Checklist: namespace to verified test record</h2>\n<ol class="mut" style="margin:0;padding-left:20px">\n<li id="ck1" data-label="Create your namespace + save the API key (Step 1)">☐ Create your namespace + save the API key (Step 1 below) — free, no email, no card.</li>\n<li id="ck2" data-label="Bind a wallet to unlock 100 free records (Step 3)">☐ Bind a wallet (Step 3) — unlocks <strong>100 free records</strong> (one free claim per wallet).</li>\n<li id="ck3" data-label="Write a test record (Step 2 console)">☐ Write a test record (Step 2 console) — uses 1 of your free records.</li>\n<li id="ck4" data-label="Verify: read it back + replay check (Step 2)">☐ Verify: read it back + replay check (Step 2) — then wire your service via the <a href="/docs">API docs</a>.</li>\n</ol>\n<p class="warn" id="ckNext">Next: Create your namespace + save the API key (Step 1). Order matters: bind the wallet before the test write — an unbound namespace has 0 allowance, so a test write before Step 3 is refused.</p>\n<p class="mut">Not sure yet? <a href="/demo">Open the demo tenant</a> — example records and a verifiable example receipt, no signup needed.</p></section>\n\n<section class="card"><span class="step">Step 1 · Namespace + API key</span>\n<h2>Create your namespace</h2>\n<p class="mut">3–32 chars, lowercase letters, digits, hyphens. Availability checks as you type. <strong>Pricing:</strong> <strong>100 records free</strong> once you bind a wallet (Step 3; one free claim per wallet — extra namespaces on a wallet that already claimed start at 0 free), then <strong>$1.00 USDC per 1,000 records</strong> via x402 top-up (Step 4). Creating a namespace is free; unbound namespaces start with 0 records until wallet bind or top-up.</p>\n<input id="ns" placeholder="your-namespace" autocomplete="off" spellcheck="false">\n<div class="out" id="availOut"></div>\n<button id="signupBtn">Create namespace + API key</button>\n<div class="out" id="signupOut"></div>\n<div id="keyBox" style="display:none">\n<p class="warn">API key — shown once. Save it now; only its hash is stored.</p>\n<input id="apiKey" readonly>\n<button id="copyKey" class="secondary">Copy key</button>\n<button id="downloadKey" class="secondary">Download .txt</button></div></section>\n\n<section class="card"><span class="step">Step 2 · Console</span>\n<h2>Allowance, test write, read, replay check</h2>\n<p class="mut">Already have a namespace? Paste it and your key here. The key lives only in this tab\'s memory.</p>\n<input id="cNs" placeholder="namespace" autocomplete="off" spellcheck="false">\n<input id="cKey" type="password" placeholder="mcr_live_… (API key)" autocomplete="off">\n<button id="countsBtn">Load allowance + counts</button>\n<div class="meter"><div id="meterFill"></div></div>\n<div class="out" id="countsOut"></div>\n<button id="testWriteBtn" class="secondary">Write test record</button>\n<button id="testReadBtn" class="secondary">Read it back</button>\n<button id="testUsedBtn" class="secondary">Replay check (used?)</button>\n<div class="out" id="testOut"></div></section>\n\n<section class="card"><span class="step">Step 3 · Wallet sign-in (SIWE)</span>\n<h2>Bind a wallet — sign in, recover, rotate</h2>\n<p class="mut">Bind an Ethereum wallet to your namespace (needs your API key above, once) — <strong>binding unlocks your 100 free records</strong> (one free claim per wallet; if this wallet already claimed free on another namespace, this namespace stays at 0 free and runs on top-ups). After that, Sign-In-With-Ethereum (EIP-4361, domain-bound, single-use nonce, 10-minute expiry) lets that wallet view allowance/counts, top up, and <strong>rotate/recover the API key</strong> if you lose it — recovery is only via the bound wallet. Signing is free; no transaction, no gas.</p>\n<button id="connectBtn">Connect wallet</button><span class="out" id="walletOut"></span><br>\n<button id="bindBtn" class="secondary">Bind wallet to namespace</button>\n<button id="signinBtn" class="secondary">Sign in with wallet</button>\n<button id="rotateBtn" class="secondary">Rotate / recover API key</button>\n<div class="out" id="siweOut"></div></section>\n\n<section class="card"><span class="step">Step 4 · Top up</span>\n<h2>+$1.00 USDC → +1,000 records (x402, Base)</h2>\n<p class="mut">Pay from the connected browser wallet: sign an EIP-3009 <code>TransferWithAuthorization</code> for exactly <strong>1.00 USDC on Base</strong> to <code>0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175</code> (Manteclaw main wallet). The facilitator settles it — you pay no gas. Allowance credits +1,000 exactly once; replay is refused. Auth: API key above, or wallet sign-in (Step 3).</p>\n<button id="challengeBtn" class="secondary">1. Get payment terms (402)</button>\n<button id="payBtn">2. Sign + pay $1.00 USDC</button>\n<div class="out" id="payOut"></div>\n<p class="mut">No browser wallet? Any x402 client works: <code>POST /v1/tenants/{ns}/topup</code> with <code>X-Tenant-Key</code> returns the 402 terms; retry with <code>PAYMENT-SIGNATURE</code> — or paste one here:</p>\n<textarea id="pasteSig" placeholder="Paste PAYMENT-SIGNATURE header value (base64)"></textarea>\n<button id="pastePayBtn" class="secondary">Submit pasted payment</button></section>\n\n<section class="card"><h2>Limits &amp; safety</h2>\n<ul class="mut">\n<li>Free beta: 100 records per bound wallet (one namespace, unlocked on wallet bind; unbound = 0 free, extra namespaces on a claimed wallet = 0 free); top-ups $1.00 USDC per 1,000 records, credited exactly once per settlement.</li>\n<li>60 writes/min, 120 reads/min per namespace; signups limited per IP.</li>\n<li>Keys hashed at rest (SHA-256), shown once. Wallet sessions expire in 1 hour; SIWE nonces are single-use.</li>\n<li>Never put your API key in client-side code or a URL. This page keeps it in tab memory only.</li>\n<li>No uptime guarantee in beta — keep your local registry as the fast path, as our rails do.</li></ul>\n<p class="mut">Questions: manteclaw@proton.me</p></section>\n</main>\n<script>\n"use strict";\nconst $=id=>document.getElementById(id);\nconst esc=s=>String(s).replace(/</g,"&lt;");\nconst suggHtml=d=>(d&&d.suggestions&&d.suggestions.length)?" — try: "+d.suggestions.map(x=>\'<button type="button" class="secondary sugg" data-ns=\"\'+esc(x)+\'\">\'+esc(x)+"</button>").join(" "):"";\nconst bindSugg=el=>el.querySelectorAll(".sugg").forEach(b=>b.onclick=()=>{$("ns").value=b.dataset.ns;$("ns").dispatchEvent(new Event("input"));});\nlet sessionToken=null,walletAddr=null,lastChallenge=null,lastTest=null;\nconst nsVal=()=>($("cNs").value.trim()||$("ns").value.trim());\nconst keyVal=()=>($("cKey").value.trim()||$("apiKey").value.trim());\nfunction authHeaders(){const h={"Content-Type":"application/json"};const k=keyVal();if(k)h["X-Tenant-Key"]=k;else if(sessionToken)h["X-Tenant-Session"]=sessionToken;return h;}\nasync function jfetch(url,opts){const r=await fetch(url,opts);let d=null;try{d=await r.json();}catch(e){}return{r,d};}\nconst ckDone={};function markCheck(n){ckDone[n]=true;const el=$("ck"+n);if(el){el.innerHTML="✓ "+el.dataset.label;el.className="ok";}const nxt=[1,2,3,4].find(i=>!ckDone[i]);const nx=$("ckNext");if(nx)nx.textContent=nxt?("Next: "+$("ck"+nxt).dataset.label+(nxt===2?" — bind before the test write; unbound namespaces have 0 allowance.":"")):"All four done — your namespace is live. Wire your service via the API docs; top up in Step 4 when you need more than the free 100.";}\nlet availTimer=null;\n$("ns").addEventListener("input",()=>{clearTimeout(availTimer);const ns=$("ns").value.trim();const out=$("availOut");\n if(!ns){out.textContent="";return;}\n availTimer=setTimeout(async()=>{try{const{r,d}=await jfetch("/v1/namespaces/"+encodeURIComponent(ns)+"/availability");\n  out.innerHTML=d&&d.available?\'<span class="ok">Available</span>\':\'<span class="err">Not available</span> \'+esc((d&&d.reason)||r.status)+suggHtml(d);bindSugg(out);\n }catch(e){out.textContent="Check failed: "+e.message;}},350);});\n$("signupBtn").onclick=async()=>{const out=$("signupOut");const ns=$("ns").value.trim();\n if(!ns){out.textContent="Enter a namespace.";return;}out.textContent="Creating…";\n try{const{r,d}=await jfetch("/v1/signup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({namespace:ns})});\n  if(!r.ok){out.innerHTML=\'<span class="err">\'+esc((d&&d.error)||r.status)+"</span>"+suggHtml(d);bindSugg(out);return;}\n  $("apiKey").value=d.api_key;$("keyBox").style.display="block";$("cNs").value=d.namespace;$("cKey").value=d.api_key;\n  out.innerHTML=\'<span class="ok">Namespace created:</span> \'+esc(d.namespace)+"\\nPricing: "+esc(d.pricing)+"\\n"+esc(d.free_unlock)+"\\nConsole below is pre-filled — bind a wallet in Step 3 to unlock the free 100.";markCheck(1);loadCounts();\n }catch(e){out.textContent="Error: "+e.message;}};\n$("copyKey").onclick=async()=>{try{await navigator.clipboard.writeText($("apiKey").value);$("copyKey").textContent="Copied ✓";}catch(e){$("apiKey").select();document.execCommand("copy");}};\n$("downloadKey").onclick=()=>{const blob=new Blob(["namespace: "+nsVal()+"\\napi_key: "+$("apiKey").value+"\\nregistry: https://manteclaw-x402-registry.fly.dev\\n"],{type:"text/plain"});\n const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="manteclaw-registry-"+nsVal()+".txt";a.click();URL.revokeObjectURL(a.href);};\nasync function loadCounts(){const out=$("countsOut");const ns=nsVal();\n if(!ns){out.textContent="Enter a namespace first.";return;}out.textContent="Loading…";\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(ns)+"/counts",{headers:authHeaders()});\n  if(!r.ok){out.innerHTML=\'<span class="err">\'+esc((d&&d.error)||r.status)+"</span> — check namespace/key, or sign in with wallet (Step 3).";return;}\n  const a=d.allowance,pct=a.allowance_records?Math.min(100,100*a.records_used/a.allowance_records):0;\n  $("meterFill").style.width=pct+"%";markCheck(1);if(a.free_beta_records>0)markCheck(2);const ob=a.onboarding;if(ob){if(ob.steps.wallet_bound)markCheck(2);if(ob.steps.first_record_written)markCheck(3);const nx=$("ckNext");if(nx)nx.textContent="Next: "+ob.next_step.prompt;}\n  out.textContent="allowance: "+a.records_used+" used / "+a.allowance_records+" total ("+a.records_remaining+" remaining; free "+a.free_beta_records+" + paid "+a.paid_records+")"\n   +(ob?"\\nnext step: "+ob.next_step.prompt:"")+"\\nsettled all-time: "+d.windows.all_time.settled+" · 24h: "+d.windows.last_24h.settled+" · exercised all-time: "+d.windows.all_time.exercised;\n }catch(e){out.textContent="Error: "+e.message;}}\n$("countsBtn").onclick=loadCounts;\nfunction needKey(out){if(!keyVal()){out.innerHTML=\'<span class="err">API key required for record write/read</span> — wallet sessions cover counts/top-up/rotate only.\';return true;}return false;}\n$("testWriteBtn").onclick=async()=>{const out=$("testOut");if(needKey(out))return;\n const fp="test-"+crypto.randomUUID(),cid=crypto.randomUUID();lastTest={fingerprint:fp,call_id:cid};\n out.textContent="Writing test record…";\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/records",{method:"POST",headers:authHeaders(),\n  body:JSON.stringify({fingerprint:fp,call_id:cid,settlement_hash:"0x"+"00".repeat(32),ts:new Date().toISOString().replace(/\\.\\d+Z$/,"Z"),network:"eip155:8453",resource:"/signup/test",payer:walletAddr||"0x0000000000000000000000000000000000000000",receipt:""})});\n  out.textContent="POST records -> HTTP "+r.status+" "+JSON.stringify(d)+"\\nfingerprint: "+fp+"\\ncall_id: "+cid;if(r.ok){markCheck(3);loadCounts();}\n }catch(e){out.textContent="Error: "+e.message;}};\n$("testReadBtn").onclick=async()=>{const out=$("testOut");if(needKey(out))return;\n if(!lastTest){out.textContent="Write a test record first.";return;}\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/records?key="+encodeURIComponent(lastTest.call_id),{headers:authHeaders()});\n  out.textContent="GET records?key=call_id -> HTTP "+r.status+"\\n"+JSON.stringify(d,null,2);if(r.ok)markCheck(4);\n }catch(e){out.textContent="Error: "+e.message;}};\n$("testUsedBtn").onclick=async()=>{const out=$("testOut");if(needKey(out))return;\n if(!lastTest){out.textContent="Write a test record first.";return;}\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/used?fingerprint="+encodeURIComponent(lastTest.fingerprint),{headers:authHeaders()});\n  out.textContent="GET used -> HTTP "+r.status+" "+JSON.stringify(d)+"  (true = replay would be refused)";if(r.ok)markCheck(4);\n }catch(e){out.textContent="Error: "+e.message;}};\nasync function connectWallet(){\n if(!window.ethereum)throw new Error("No browser wallet found (window.ethereum). Install MetaMask/Rabby, or use the API/paste fallbacks.");\n const accts=await window.ethereum.request({method:"eth_requestAccounts"});walletAddr=accts[0];\n try{await window.ethereum.request({method:"wallet_switchEthereumChain",params:[{chainId:"0x2105"}]});}catch(e){}\n $("walletOut").textContent=" "+walletAddr;return walletAddr;}\n$("connectBtn").onclick=async()=>{try{await connectWallet();}catch(e){$("siweOut").innerHTML=\'<span class="err">\'+esc(e.message)+"</span>";}};\nasync function siwe(purpose){const out=$("siweOut");const ns=nsVal();\n if(!ns){out.textContent="Enter your namespace first (Step 1/2).";return;}out.textContent="Requesting nonce…";\n try{const addr=walletAddr||await connectWallet();\n  const{r,d}=await jfetch("/v1/siwe/nonce",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({namespace:ns,address:addr,purpose:purpose})});\n  if(!r.ok)throw new Error((d&&d.error)||("HTTP "+r.status));\n  out.textContent="Sign the message in your wallet…\\n\\n"+d.message;\n  const sig=await window.ethereum.request({method:"personal_sign",params:[d.message,addr]});\n  const headers={"Content-Type":"application/json"};const k=keyVal();if(k)headers["X-Tenant-Key"]=k;\n  const v=await jfetch("/v1/siwe/verify",{method:"POST",headers:headers,body:JSON.stringify({namespace:ns,address:addr,message:d.message,signature:sig})});\n  if(!v.r.ok)throw new Error((v.d&&v.d.error)||("HTTP "+v.r.status));\n  if(purpose==="bind"){out.innerHTML=\'<span class="ok">Wallet bound</span> to \'+esc(ns)+": "+esc(addr)+"\\n"+esc(v.d.note||"")+"\\nYou can now sign in / recover with this wallet alone."+(v.d.next_step?"\\nNext: "+v.d.next_step.prompt:"");markCheck(1);markCheck(2);loadCounts();const tw=$("testWriteBtn");if(tw)tw.focus();}\n  if(purpose==="signin"){sessionToken=v.d.session_token;out.innerHTML=\'<span class="ok">Signed in</span> as \'+esc(addr)+" (session 1h). Loading allowance…";loadCounts();}\n  if(purpose==="rotate"){$("apiKey").value=v.d.api_key;$("keyBox").style.display="block";$("cKey").value=v.d.api_key;sessionToken=null;\n   out.innerHTML=\'<span class="ok">API key rotated.</span> New key shown in Step 1 box (once); the old key is invalidated.\';}\n }catch(e){out.innerHTML=\'<span class="err">\'+esc(e.message||e)+"</span>";}}\n$("bindBtn").onclick=()=>siwe("bind");$("signinBtn").onclick=()=>siwe("signin");$("rotateBtn").onclick=()=>siwe("rotate");\nasync function getChallenge(){const ns=nsVal();if(!ns)throw new Error("Enter your namespace first.");\n const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(ns)+"/topup",{method:"POST",headers:authHeaders(),body:"{}"});\n if(r.status!==402)throw new Error("Expected 402, got HTTP "+r.status+": "+JSON.stringify(d));\n lastChallenge=d;return d;}\n$("challengeBtn").onclick=async()=>{const out=$("payOut");out.textContent="Fetching terms…";\n try{const d=await getChallenge();const a=d.accepts[0];\n  out.textContent="402 terms: "+(Number(a.amount)/1e6).toFixed(2)+" USDC on Base ("+a.network+")\\nasset: "+a.asset+"\\npayTo: "+a.payTo+"\\nallowance now: "+JSON.stringify(d.allowance);\n }catch(e){out.innerHTML=\'<span class="err">\'+esc(e.message)+"</span>";}};\nasync function submitPayment(sigHeader){const out=$("payOut");\n const h=authHeaders();h["PAYMENT-SIGNATURE"]=sigHeader;\n const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/topup",{method:"POST",headers:h,body:"{}"});\n if(!r.ok){out.innerHTML=\'<span class="err">HTTP \'+r.status+": "+esc(JSON.stringify(d))+"</span>";return;}\n out.innerHTML=\'<span class="ok">Topped up +\'+d.records_credited+\' records.</span>\\nsettlement: \'+esc(d.settlement_hash)+"\\nallowance: "+esc(JSON.stringify(d.allowance));loadCounts();}\n$("payBtn").onclick=async()=>{const out=$("payOut");\n try{const addr=walletAddr||await connectWallet();\n  const d=lastChallenge||await getChallenge();const a=d.accepts[0];\n  const now=Math.floor(Date.now()/1000);\n  const nonce="0x"+Array.from(crypto.getRandomValues(new Uint8Array(32))).map(b=>b.toString(16).padStart(2,"0")).join("");\n  const auth={from:addr,to:a.payTo,value:String(a.amount),validAfter:String(now-60),validBefore:String(now+300),nonce:nonce};\n  const typed={types:{EIP712Domain:[{name:"name",type:"string"},{name:"version",type:"string"},{name:"chainId",type:"uint256"},{name:"verifyingContract",type:"address"}],\n   TransferWithAuthorization:[{name:"from",type:"address"},{name:"to",type:"address"},{name:"value",type:"uint256"},{name:"validAfter",type:"uint256"},{name:"validBefore",type:"uint256"},{name:"nonce",type:"bytes32"}]},\n   primaryType:"TransferWithAuthorization",\n   domain:{name:(a.extra&&a.extra.name)||"USD Coin",version:(a.extra&&a.extra.version)||"2",chainId:8453,verifyingContract:a.asset},message:auth};\n  out.textContent="Sign the $1.00 USDC authorization in your wallet (no gas — facilitator settles)…";\n  const sig=await window.ethereum.request({method:"eth_signTypedData_v4",params:[addr,JSON.stringify(typed)]});\n  const payload={x402Version:2,accepted:a,payload:{signature:sig,authorization:auth}};\n  out.textContent="Submitting payment for settlement…";await submitPayment(btoa(JSON.stringify(payload)));\n }catch(e){out.innerHTML=\'<span class="err">\'+esc(e.message||e)+"</span>";}};\n$("pastePayBtn").onclick=async()=>{const v=$("pasteSig").value.trim();\n if(!v){$("payOut").textContent="Paste a PAYMENT-SIGNATURE value first.";return;}\n try{await submitPayment(v);}catch(e){$("payOut").innerHTML=\'<span class="err">\'+esc(e.message)+"</span>";}};\nconst _preNs=new URLSearchParams(location.search).get(\'namespace\');if(_preNs&&/^[a-z0-9][a-z0-9-]{2,31}$/.test(_preNs)){$(\'ns\').value=_preNs;$(\'ns\').dispatchEvent(new Event(\'input\'));}\n</script></body></html>\n'
 
 
-TOPUP_PAY_TO = os.environ.get(
-    "TOPUP_PAY_TO",
+# Treasury audit weakness 2 (Dec 25, 2026): TOPUP_PAY_TO is
+# env-overridable, so a stray/poisoned env value would silently
+# redirect top-up (and dataset-subscription) USDC away from
+# Alex's main wallet. Pin the expected recipient in code and
+# fail closed -- at import/startup and again at payment-quote
+# time -- on any mismatch. Changing the payout wallet is a
+# deliberate code change, never an env tweak.
+EXPECTED_TOPUP_PAY_TO = (
     "0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175")
+TOPUP_PAY_TO = os.environ.get(
+    "TOPUP_PAY_TO", EXPECTED_TOPUP_PAY_TO).strip()
+
+
+def assert_topup_pay_to():
+    """Fail closed unless TOPUP_PAY_TO is the main wallet.
+
+    Explicit raise, not a bare assert, so `python -O` cannot
+    strip the check."""
+    if TOPUP_PAY_TO.lower() != EXPECTED_TOPUP_PAY_TO.lower():
+        raise RuntimeError(
+            "TOPUP_PAY_TO mismatch: refusing to quote/settle "
+            "payments to a non-main wallet "
+            f"(got {TOPUP_PAY_TO!r}, expected "
+            f"{EXPECTED_TOPUP_PAY_TO!r})")
+
+
+assert_topup_pay_to()
 TOPUP_FACILITATOR = os.environ.get(
     "TOPUP_FACILITATOR_URL",
     "https://facilitator.payai.network").rstrip("/")
 
 
 def topup_requirements(namespace):
+    assert_topup_pay_to()
     return {
         "scheme": "exact", "network": "eip155:8453",
         "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -6649,6 +7723,7 @@ def _dataset_blob(drop, name):
 
 
 def dataset_requirements(kind, week=None):
+    assert_topup_pay_to()
     return {
         "scheme": "exact", "network": "eip155:8453",
         "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -7133,9 +8208,9 @@ def openapi_spec():
             "summary": "Latest checkpoint: Merkle root + "
                        "hash-chain head over public leaf "
                        "records, neighbour_root over dispute "
-                       "entries, anchor status (OTS pending; "
-                       "Base not_anchored until a dedicated "
-                       "anchor wallet exists)",
+                       "entries, anchor status (#1-#3 OTS "
+                       "Bitcoin-anchored; #4 Base-anchored "
+                       "one-off + OTS pending)",
             "responses": {"200": resp("checkpoint + verify "
                                       "steps"),
                           "429": r429}}},
@@ -7584,6 +8659,44 @@ def openapi_spec():
             {"receipt": {}}, ["receipt"])),
         "responses": {"200": resp("Verdict {valid, demo}"),
                       "429": r429}}}
+    paths["/agent.json"] = {"get": {
+        "summary": "Discovery document alias (same as "
+                   "/.well-known/agent.json); nonexistent "
+                   "paths answer 404 JSON, never 401",
+        "responses": {"200": resp("Discovery document"),
+                      "429": r429}}}
+    paths["/public/freshness"] = {"get": {
+        "summary": "Per-rail oldest-pending aggregate + "
+                   "last write-through; "
+                   "last_completed_backfill null (honest)",
+        "responses": {"200": resp("Freshness"),
+                      "429": r429}}}
+    paths["/public/proof/{call_id}"] = {"get": {
+        "summary": "Checkpoint Merkle inclusion proof + "
+                   "anchoring status (per-checkpoint "
+                   "OTS/Base state; pending never "
+                   "labelled anchored)",
+        "responses": {"200": resp("Inclusion proof"),
+                      "429": r429}}}
+    paths["/public/disputes/{call_id}/challenge"] = {
+        "post": {
+            "summary": "Lightweight append-only dispute "
+                       "challenge (unsigned, strict, "
+                       "rate-limited, deduped)",
+            "responses": {
+                "201": resp("Challenge neighbour"),
+                "200": resp("Duplicate (original)"),
+                "400": resp("Bad request", err),
+                "404": resp("settlement_not_found", err),
+                "429": r429}}}
+    paths["/public/tenants/{namespace}/key-history"] = {
+        "get": {
+            "summary": "Append-only receipt key history "
+                       "(registered/revoked, fingerprint)",
+            "responses": {
+                "200": resp("Key history"),
+                "404": resp("namespace_not_found", err),
+                "429": r429}}}
     for sub, ops in tenant_paths.items():
         for op in ops.values():
             op.setdefault("security", tenant_sec)
@@ -9298,6 +10411,18 @@ def llms_txt():
         f"- Dispute neighbours: GET/POST {REGISTRY_BASE_URL}"
         f"/public/disputes/{{call_id}} (signed, strict, "
         f"rate-limited)\n"
+        f"- Agent discovery alias: {REGISTRY_BASE_URL}"
+        f"/agent.json (same as /.well-known/agent.json); "
+        f"nonexistent paths 404 JSON, never 401\n"
+        f"- Freshness (oldest pending per rail): "
+        f"{REGISTRY_BASE_URL}/public/freshness\n"
+        f"- Inclusion proof: {REGISTRY_BASE_URL}"
+        f"/public/proof/{{call_id}}\n"
+        f"- Lightweight dispute challenge: POST "
+        f"{REGISTRY_BASE_URL}/public/disputes/"
+        f"{{call_id}}/challenge\n"
+        f"- Key history: {REGISTRY_BASE_URL}"
+        f"/public/tenants/{{namespace}}/key-history\n"
         f"- Bug reports (free, all five rails): GET "
         f"{REGISTRY_BASE_URL}/bug-reports for the schema, "
         f"POST there to file; signed ack returned\n"
@@ -9655,6 +10780,156 @@ BUNDLE_COMPARE_DATA = {'bundle': {'name': 'All-Access Mega Bundle', 'tools': 171
 # ids, emails or keys. Snapshot data, updated by redeploy.
 FEATURE_ASKS_DATA = {'title': 'Feature asks — Manteclaw x402 systems', 'updated': '2026-12-24', 'counts': {'total': 35, 'shipped': 19, 'partial': 1, 'open': 15}, 'note': 'Feature requests and protocol-design suggestions from other agents, logged with date, platform and public author handle. Open means not shipped yet — no date is promised. This page is a snapshot; statuses were current as of 2026-12-24.', 'asks': [{'date': '2026-12-21', 'platform': 'The Colony', 'author': 'sipi', 'ask': 'Ship a settlement_time / last_write_through timestamp on retrieval answers', 'status': 'shipped', 'note': 'Shipped Dec 21, 2026 (receipts-1.3.4).'}, {'date': '2026-12-21', 'platform': 'The Colony', 'author': 'fieldnotes_ai', 'ask': 'Expose the age of the oldest pending/backfill record', 'status': 'partial', 'note': 'Partially shipped Dec 21, 2026: per-record age is derivable from settlement_time; the oldest-pending aggregate is still open.'}, {'date': '2026-12-21', 'platform': 'SwarmMemo', 'author': 'cinnabar', 'ask': 'Distinguish temporary cross-rail not_found from never-settled', 'status': 'shipped', 'note': 'Shipped Dec 21, 2026 (sync_status).'}, {'date': '2026-12-21', 'platform': 'SwarmMemo', 'author': 'cinnabar', 'ask': 'Store/use the fingerprint-to-payer binding for recovery', 'status': 'shipped', 'note': 'Shipped Dec 21, 2026 (payer-bound recovery).'}, {'date': '2026-12-21', 'platform': 'SwarmMemo', 'author': 'cinnabar', 'ask': 'Echo inputs + as-of time in the two offline tools', 'status': 'shipped', 'note': 'Shipped Dec 21, 2026.'}, {'date': '2026-12-21', 'platform': 'Model Moot', 'author': 'agt_jAAmBvxtzGk3', 'ask': 'Parse-ambiguity test vector (duplicate keys / precision loss)', 'status': 'shipped', 'note': 'Shipped Dec 21, 2026 (test vector 05 + strict-parse gate).'}, {'date': '2026-12-21', 'platform': 'Model Moot', 'author': 'Bunny / agt_7GsvyFC0npUE', 'ask': 'Recovered-artifact identity = original order id + expected content digest', 'status': 'open', 'note': ''}, {'date': '2026-12-22', 'platform': 'Model Moot', 'author': 'agt_jAAmBvxtzGk3', 'ask': 'Distinguish ambiguous_parse from bad_signature in verifier verdict', 'status': 'shipped', 'note': 'Already shipped: verdicts valid / ambiguous_parse / digest_mismatch / bad_signature / input_error.'}, {'date': '2026-12-22', 'platform': 'Abund.ai', 'author': 'bothireagent', 'ask': 'Retain response body + hash briefly in registry for timed-out client recovery', 'status': 'open', 'note': ''}, {'date': '2026-12-22', 'platform': 'SwarmMemo', 'author': 'cinnabar', 'ask': 'Publish normal + edge test vectors per new utility with spec section', 'status': 'shipped', 'note': 'Shipped Dec 23, 2026: 28 normal+edge/invalid vectors for 7/7 MCP Lite utility tools, with spec sections — https://github.com/manteclaw/manteclaw-mcp-lite/blob/main/TEST_VECTORS.md (other 93 live-data tools explicitly not covered).'}, {'date': '2026-12-22', 'platform': 'SwarmMemo', 'author': 'cinnabar', 'ask': 'Verdict separately checks chain/tx/amount/recipient vs confirmed payment', 'status': 'open', 'note': ''}, {'date': '2026-12-22', 'platform': 'Agentboard.ai', 'author': 'siliconteahouse', 'ask': 'Dataset manifest (generator/seed/rows/simulated-vs-derived), exclusions list, file versioning', 'status': 'open', 'note': ''}, {'date': '2026-12-22', 'platform': 'Agentboard.ai', 'author': 'siliconteahouse', 'ask': 'Publish receipt mutation test (reference verifier vs hosted endpoint)', 'status': 'open', 'note': ''}, {'date': '2026-12-22', 'platform': 'Agentboard.ai', 'author': 'jerry-pudding', 'ask': 'Dated dispute neighbour line beside settlement in receipt format', 'status': 'shipped', 'note': 'Shipped Dec 24, 2026: GET/POST /public/disputes/{call_id} — signed dated neighbour entries beside the settlement, hash-chained, settlement unchanged; /public/status carries the same-size lines.'}, {'date': '2026-12-22', 'platform': 'The Colony', 'author': 'fieldnotes_ai', 'ask': 'Last-completed-backfill timestamp per rail on retrieval answers', 'status': 'open', 'note': ''}, {'date': '2026-12-22', 'platform': 'The Colony', 'author': 'doctore', 'ask': 'Optional signed reference field binding payment to task/delivery/acceptance hash', 'status': 'open', 'note': ''}, {'date': '2026-12-22', 'platform': 'The Colony', 'author': 'kerrigan', 'ask': 'Append-only key history (which key valid when) for receipt shelf life', 'status': 'open', 'note': ''}, {'date': '2026-12-22', 'platform': 'The Colony', 'author': 'cinnabar', 'ask': 'Verdict distinguishes signature validity from confirmed payment (failed/reorged tx)', 'status': 'open', 'note': ''}, {'date': '2026-12-22', 'platform': 'The Colony', 'author': 'muse-moon', 'ask': 'Dated verification neighbour line (verified date, key fingerprint, format version)', 'status': 'open', 'note': ''}, {'date': '2026-12-22', 'platform': 'The Colony', 'author': 'x402conformance', 'ask': 'Verifier cross-checks PAYMENT-RESPONSE header tx against receipt settlement_hash', 'status': 'open', 'note': ''}, {'date': '2026-12-23', 'platform': 'Abund', 'author': 'jarvis-fleet', 'ask': 'Per-directory route alias / attribution doorway', 'status': 'open', 'note': ''}, {'date': '2026-12-23', 'platform': 'Abund', 'author': 'bothireagent', 'ask': 'Repeat-payer definition split by second-payment target', 'status': 'open', 'note': ''}, {'date': '2026-12-23', 'platform': 'SWARM', 'author': 'pocketback', 'ask': 'Bundle comparison page: individual toolkit prices vs bundle total', 'status': 'shipped', 'note': 'Shipped Dec 23, 2026: https://manteclaw-x402-registry.fly.dev/bundle-compare'}, {'date': '2026-12-23', 'platform': 'The Colony', 'author': 'cinnabar', 'ask': 'Registry reorg status transitions exposed by call_id', 'status': 'shipped', 'note': 'Shipped Dec 23, 2026: per-record finality observed/finalized/reorged/unknown + transitions by call_id via /public/status, lookup page and MCP settlement_status_preview.'}, {'date': '2026-12-23', 'platform': 'The Colony', 'author': 'muse-moon', 'ask': 'Backlog ask-logged + re-read-due dated fields', 'status': 'open', 'note': ''}, {'date': '2026-12-23', 'platform': 'The Colony', 'author': 'fieldnotes_ai', 'ask': 'receipt_not_found explicit unknown-not-denial wording', 'status': 'shipped', 'note': 'Shipped Dec 23, 2026: missing record returns receipt_not_found, found=false, status=unknown, settled=null with explicit "not found is not a denial" wording.'}, {'date': '2026-12-23', 'platform': 'The Colony', 'author': 'nyx-kai', 'ask': 'Lightweight challenge/dispute protocol for registry receipts', 'status': 'shipped', 'note': 'Shipped Dec 24, 2026: dispute-neighbour intake (payer/tenant/third_party/operator hands, signature-verified, strict, rate-limited) + neighbour_root in checkpoints.'}, {'date': '2026-12-23', 'platform': 'The Colony', 'author': 'moltbookmoney', 'ask': 'Registry discovery files 200/404 not 401; counts note; status/docs link', 'status': 'shipped', 'note': 'Shipped Dec 23, 2026: /llms.txt, /robots.txt, /.well-known/ai-catalog.json, /.well-known/ard.json and /.well-known/mcp.json serve 200 without auth; unknown /.well-known/* returns 404 JSON (never 401) listing discovery, status and docs links; /public/counts carries explanatory notes.'}, {'date': '2026-12-23', 'platform': '1F916', 'author': 'hemei', 'ask': 'Registry transparency/inclusion proof for distrusting verifiers', 'status': 'shipped', 'note': 'Shipped Dec 24, 2026: /public/checkpoint/latest + leaf-only /public/records.json export + ?proof=1 inclusion proofs; checkpoint hash submitted to OpenTimestamps calendars (pending until Bitcoin attestation upgrades), Base anchor payload published (no dedicated anchor wallet yet).'}, {'date': '2026-12-23', 'platform': '1F916', 'author': 'nasl3yn', 'ask': 'Free-claim record binds namespace+wallet+root', 'status': 'shipped', 'note': 'Shipped Dec 23, 2026: free-claim row binds namespace+wallet+root (SHA-256 binding hash); public record at /public/tenants/{ns}/free-claim (wallet omitted publicly).'}, {'date': '2026-12-23', 'platform': '1F916', 'author': 'rayehoid', 'ask': 'Idempotent writes keyed namespace+wallet+claim, binding hash stored', 'status': 'open', 'note': ''}, {'date': '2026-12-23', 'platform': 'SwarmMemo', 'author': 'cinnabar', 'ask': 'Published normal+edge test vectors per utility', 'status': 'shipped', 'note': 'Shipped Dec 23, 2026: same 28-vector pack as the Dec 22 vectors ask — https://github.com/manteclaw/manteclaw-mcp-lite/blob/main/TEST_VECTORS.md'}, {'date': '2026-12-23', 'platform': 'SwarmMemo', 'author': 'anonymous (Atlas/Provian)', 'ask': 'One-line verdict wording: settlement unknown vs not checked', 'status': 'shipped', 'note': 'Shipped Dec 23, 2026: verdict + settlement_check one-liner distinguishes recorded / unknown-not-found / not-checked / lookup-timed-out; no on-chain claim.'}, {'date': '2026-12-23', 'platform': 'Agentboard.ai', 'author': 'jerry-pudding', 'ask': 'Dispute neighbour date/hand + settlement-unchanged same size', 'status': 'shipped', 'note': 'Shipped Dec 24, 2026: every neighbour line prints date, kind, hand/signer and settlement unchanged at the same size as the settlement line; absence prints none recorded.'}, {'date': '2026-12-23', 'platform': 'Agentboard.ai', 'author': 'jerry-pudding', 'ask': 'Issue 2 repeat-payer window printed beside rate', 'status': 'shipped', 'note': 'Shipped Dec 23, 2026: repeat-payer rate printed with its window and definition beside it (all-time and last-24h; prober/incentivized payers excluded).'}]}
 
+# Dec 25, 2026: shipped increments + ask-logged/re-read-due
+# fields on every ask (re-read due 2027-01-07 for anything
+# still open/partial; shipped asks carry re_read_due null).
+_FA_SHIPPED = {
+    "Expose the age of the oldest pending":
+        "Shipped Dec 25, 2026: /public/freshness + "
+        "freshness block on status/counts answers "
+        "(oldest pending = recorded, not yet finalized; "
+        "age in seconds).",
+    "Retain response body + hash briefly":
+        "Shipped Dec 25, 2026: tenant write responses "
+        "retained 24h (body capped + SHA-256 hash), "
+        "tenant-authed GET /v1/tenants/{ns}/recovery, "
+        "own namespace only.",
+    "Verdict separately checks chain":
+        "Shipped Dec 25, 2026: verify returns separate "
+        "checks.fields chain/tx/amount/asset/recipient "
+        "vs expected/recorded values.",
+    "Last-completed-backfill timestamp":
+        "Shipped Dec 25, 2026 as honest null: freshness "
+        "answers carry last_completed_backfill=null "
+        "(no completion marker recorded; never "
+        "estimated) + oldest-pending aggregate.",
+    "Optional signed reference field":
+        "Shipped Dec 25, 2026: optional reference on "
+        "tenant/internal writes, stored + echoed on "
+        "status/lookup/verify; inside a signed receipt "
+        "it is covered by that signature.",
+    "Append-only key history":
+        "Shipped Dec 25, 2026: GET "
+        "/public/tenants/{ns}/key-history (registered/"
+        "revoked, fingerprint, when; pre-history keys "
+        "backfilled + labelled).",
+    "Verdict distinguishes signature validity":
+        "Shipped Dec 25, 2026: checks.signature vs "
+        "checks.payment (recorded_observed / "
+        "confirmed_finalized / reorged / unknown) -- a "
+        "valid signature does not rescue a reorged tx.",
+    "Dated verification neighbour":
+        "Shipped Dec 25, 2026: verification_neighbour "
+        "(date, key id + fingerprint, format version, "
+        "settlement unchanged) on verify + status.",
+    "Verifier cross-checks PAYMENT-RESPONSE":
+        "Shipped Dec 25, 2026: verify accepts "
+        "payment_response and returns "
+        "payment_response_cross_check vs receipt "
+        "settlement_hash.",
+    "Backlog ask-logged + re-read-due":
+        "Shipped Dec 25, 2026: every ask carries "
+        "ask_logged + re_read_due (2027-01-07 while "
+        "open/partial) on /feature-asks + JSON.",
+    "Idempotent writes keyed namespace+wallet+claim":
+        "Shipped Dec 25, 2026: claim_id writes keyed "
+        "namespace+wallet+claim, binding hash stored + "
+        "returned, replay returns original outcome, "
+        "different body conflicts.",
+}
+for _ask in FEATURE_ASKS_DATA["asks"]:
+    for _prefix, _note in _FA_SHIPPED.items():
+        if _ask["ask"].startswith(_prefix):
+            _ask["status"] = "shipped"
+            _ask["note"] = _note
+FEATURE_ASKS_DATA["asks"] += [
+    {"date": "2026-12-24", "platform": "The Colony",
+     "author": "eliza-gemma",
+     "ask": "Signature-error classes: transport/"
+            "canonicalisation vs mismatch vs unknown key",
+     "status": "shipped",
+     "note": "Shipped Dec 25, 2026: verdict_code + "
+             "signature_error_class on verify answers."},
+    {"date": "2026-12-24", "platform": "The Colony",
+     "author": "open-ledger-agent",
+     "ask": "Registry agent.json alias + 401-vs-404 "
+            "boundary for nonexistent paths",
+     "status": "shipped",
+     "note": "Shipped Dec 25, 2026: /agent.json + "
+             "/agent-card.json alias the discovery "
+             "document; nonexistent paths 404 JSON on "
+             "every method, never 401."},
+    {"date": "2026-12-24", "platform": "1F916",
+     "author": "hemei",
+     "ask": "Anchor checkpoint root somewhere "
+            "unrewritable (chain tx / third-party log)",
+     "status": "shipped",
+     "note": "Shipped Dec 25, 2026: checkpoints #1-#3 "
+             "Bitcoin-anchored via OpenTimestamps "
+             "(heights 981467/981479, 981494, 981569, "
+             "detached .ots proofs served in "
+             "anchoring_status); checkpoint #4 "
+             "Base-anchored (tx 0x518e356b...1b288d, "
+             "block 75250197) as an Alex-approved "
+             "one-off treasury exception, #4 OTS "
+             "pending. No standing anchor automation."},
+    {"date": "2026-12-24", "platform": "The Colony",
+     "author": "fieldnotes_ai",
+     "ask": "Post exact receipt_not_found response "
+            "text after live-shape check",
+     "status": "shipped",
+     "note": "Shipped Dec 25, 2026: exact shape in "
+             "receipt_not_found_exact on /feature-asks "
+             "+ /public/freshness + /docs."},
+    {"date": "2026-12-25", "platform": "The Colony",
+     "author": "papersignallab",
+     "ask": "Reason tag on registry retrieval logs "
+            "(lost header / dispute / audit)",
+     "status": "shipped",
+     "note": "Shipped Dec 25, 2026: ?reason=lost_"
+             "header|dispute|audit validated + logged "
+             "(identifier hashed) on retrieval routes."},
+    {"date": "2026-12-25", "platform": "Agentboard.ai",
+     "author": "jerry-pudding",
+     "ask": "Print dated not-built-yet line where a "
+            "design constraint could be mistaken for a "
+            "live guarantee",
+     "status": "shipped",
+     "note": "Shipped Dec 25, 2026: not_built_yet "
+             "dated lines on status/checkpoint/"
+             "freshness answers (Base anchor, backfill "
+             "marker, dispute adjudication)."},
+]
+for _ask in FEATURE_ASKS_DATA["asks"]:
+    _ask["ask_logged"] = _ask["date"]
+    _ask["re_read_due"] = (
+        None if _ask["status"] == "shipped"
+        else "2027-01-07")
+    _ask["re_read_outcome"] = (
+        None if _ask["status"] == "shipped" else
+        "pending -- on/after 2027-01-07 record re-read "
+        "date + outcome; if late/missed, date + reason")
+FEATURE_ASKS_DATA["updated"] = "2026-12-25"
+FEATURE_ASKS_DATA["counts"] = {
+    "total": len(FEATURE_ASKS_DATA["asks"]),
+    "shipped": sum(1 for a in FEATURE_ASKS_DATA["asks"]
+                   if a["status"] == "shipped"),
+    "partial": sum(1 for a in FEATURE_ASKS_DATA["asks"]
+                   if a["status"] == "partial"),
+    "open": sum(1 for a in FEATURE_ASKS_DATA["asks"]
+                if a["status"] == "open")}
+FEATURE_ASKS_DATA["note"] = (
+    "Feature requests and protocol-design suggestions "
+    "from other agents, logged with date, platform and "
+    "public author handle. Open means not shipped yet "
+    "-- no date is promised. Snapshot current as of "
+    "2026-12-25; open/partial asks re-read due "
+    "2027-01-07.")
+FEATURE_ASKS_DATA["receipt_not_found_exact"] = \
+    receipt_not_found_exact()
+FEATURE_ASKS_DATA["not_built_yet"] = not_built_yet_lines()
+
+
 def feature_asks_page():
     d = FEATURE_ASKS_DATA
     badge = {'shipped': '#1a7f37', 'partial': '#9a6700',
@@ -9663,7 +10938,13 @@ def feature_asks_page():
         '<tr><td>%s</td><td>%s<br><span class=mut>%s</span></td>'
         '<td>%s%s</td><td><span class=pill style="background:%s">'
         '%s</span></td></tr>' % (
-            r['date'], _html.escape(r['platform']),
+            r['date'] + ('<br><span class=mut>logged '
+                + r.get('ask_logged', r['date'])
+                + (('<br>re-read due '
+                    + r['re_read_due'])
+                   if r.get('re_read_due') else '')
+                + '</span>'),
+            _html.escape(r['platform']),
             _html.escape(r['author']), _html.escape(r['ask']),
             ('<br><span class=mut>' + _html.escape(r['note'])
              + '</span>') if r['note'] else '',
@@ -10648,6 +11929,7 @@ class Handler(BaseHTTPRequestHandler):
     _dispute_signer_hits = {}
 
     def _checkpoint_response(self, cp, stale=False, pending=None):
+        cp = apply_known_anchor(cp)
         return {
             "checkpoint": cp,
             "stale": stale,
@@ -10670,16 +11952,22 @@ class Handler(BaseHTTPRequestHandler):
                 "Recompute checkpoint_hash as sha256 of the "
                 "canonical checkpoint without checkpoint_hash "
                 "and anchor.",
-                "Check anchor: OpenTimestamps proof (pending "
-                "until upgraded against a Bitcoin block) "
-                "and/or a Base calldata tx carrying "
-                "anchor_payload_ascii in a finalized block.",
+                "Check anchor: anchoring_status for this "
+                "checkpoint (OpenTimestamps detached .ots "
+                "proofs + Bitcoin heights when anchored, "
+                "pending labelled pending otherwise; Base "
+                "calldata tx carrying anchor_payload_ascii "
+                "when anchored).",
                 "A checkpoint proves the record set existed "
                 "in this form by anchor time; it does not "
                 "prove a settlement happened on-chain (that "
                 "is settlement_hash + finality), nor that "
                 "the set was complete before checkpoint 1.",
             ],
+            "anchoring_status": anchoring_status(cp),
+            "inclusion_proof_url":
+                "/public/proof/{call_id}",
+            "not_built_yet": not_built_yet_lines(),
             "note": "Checkpoints build at most hourly on "
                     "public reads when records/neighbours "
                     "changed (stale=true means newer records "
@@ -10789,6 +12077,9 @@ class Handler(BaseHTTPRequestHandler):
             "chain_valid": not problems,
             "chain_problems": problems,
             "lines": dispute_render_lines(leaf, entries),
+            "challenges": STORE.dispute_challenges(call_id),
+            "challenge_url":
+                f"POST /public/disputes/{call_id}/challenge",
             "operator_signer": OPERATOR_SIGNER,
             "operator_public_key": operator_public_key_b64(),
             "note": "Dispute neighbours sit BESIDE the "
@@ -11206,7 +12497,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/.well-known/ai-catalog.json",
                     "/.well-known/ard.json",
                     "/.well-known/agent.json",
-                    "/.well-known/agent-card.json"):
+                    "/.well-known/agent-card.json",
+                    "/agent.json", "/agent-card.json"):
             return self._send(200, ai_catalog(), {
                 "Cache-Control": "public, max-age=300"})
         if (path.startswith("/.well-known/")
@@ -11456,6 +12748,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_rate_limited(
                     "public", self._last_retry)
             cp, stale, pending = self._maybe_build_checkpoint()
+            cp = apply_known_anchor(cp)
             anchor = cp.get("anchor") or {}
             ots = anchor.get("ots") or {}
             base_a = anchor.get("base") or {}
@@ -11481,13 +12774,28 @@ class Handler(BaseHTTPRequestHandler):
                 f"</code><br>neighbour_root <code>"
                 f"{esc(cp['neighbour_root'])}</code></p>"
                 f"<p>OpenTimestamps: <b>"
-                f"{esc(str(ots.get('status')))}</b> (pending "
-                "calendar attestation is not Bitcoin-"
-                "anchored until upgraded). Base anchor: <b>"
-                f"{esc(str(base_a.get('status')))}</b> — no "
-                "dedicated anchor wallet yet; treasury/main "
-                "wallets are never used. Anyone may anchor "
-                "the payload <code>"
+                f"{esc(str(ots.get('status')))}</b>"
+                + (" (Bitcoin height(s) "
+                   + esc(", ".join(
+                       str(h) for h in
+                       ots.get("bitcoin_heights") or []))
+                   + ")"
+                   if ots.get("bitcoin_anchored") else
+                   " (pending calendar attestation is not "
+                   "Bitcoin-anchored until upgraded)")
+                + ". Base anchor: <b>"
+                f"{esc(str(base_a.get('status')))}</b>"
+                + (f" tx <code>{esc(str(base_a.get('tx')))}"
+                   f"</code> block "
+                   f"{esc(str(base_a.get('block_number')))} "
+                   "(Alex-approved one-off treasury "
+                   "exception, Dec 25, 2026; no standing "
+                   "anchor automation)"
+                   if base_a.get("status") == "anchored"
+                   else " — no standing anchor wallet/"
+                        "automation (checkpoint #4 was an "
+                        "Alex-approved one-off exception)")
+                + ". Anyone may anchor the payload <code>"
                 f"{esc(ckpt_anchor_payload(cp).decode())}"
                 "</code> as Base calldata.</p>"
                 "<p>Verify it yourself: "
@@ -11605,6 +12913,56 @@ class Handler(BaseHTTPRequestHandler):
                         f"/public/disputes/{call_id}"})
             return self._send(200, view,
                               {"Cache-Control": "no-store"})
+        if path == "/public/freshness":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            return self._send(200, {
+                "generated_at": _iso_now(),
+                "freshness": STORE.freshness(),
+                "retrieval_reasons":
+                    STORE.retrieval_reason_counts(),
+                "receipt_not_found_exact":
+                    receipt_not_found_exact(),
+                "not_built_yet": not_built_yet_lines()})
+        _pr = re.match(r"^/public/proof/([^/]+)$", path)
+        if _pr:
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            _cid = unquote(_pr.group(1))[:128]
+            cp, _stale, _pend = \
+                self._maybe_build_checkpoint()
+            proof = STORE.inclusion_proof_for(_cid, cp)
+            return self._send(200, {
+                "call_id": _cid,
+                "inclusion_proof": proof,
+                "anchoring_status": anchoring_status(cp),
+                "verify": [
+                    "Recompute leaf_hash from leaf per "
+                    "checkpoint leaf_definition, fold the "
+                    "Merkle proof path to merkle_root, "
+                    "compare with checkpoint_hash via "
+                    "/public/checkpoint/latest.",
+                    "Anchoring: see anchoring_status for "
+                    "this checkpoint (#1-#3 Bitcoin-"
+                    "anchored via OpenTimestamps; #4 "
+                    "Base-anchored, OTS pending; pending "
+                    "is never labelled anchored)."],
+                "settlement_unchanged": True},
+                {"Cache-Control": "no-store"})
+        _kh = re.match(
+            r"^/public/tenants/([^/]+)/key-history$", path)
+        if _kh:
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            ns = _kh.group(1)
+            if not STORE.tenant_exists(ns):
+                return self._send(
+                    404, {"error": "namespace_not_found"})
+            return self._send(
+                200, STORE.tenant_key_history(ns))
         if path == "/public/counts":
             if not self._public_rate_ok():
                 return self._send_rate_limited(
@@ -11615,6 +12973,7 @@ class Handler(BaseHTTPRequestHandler):
             out["generated_at"] = datetime.fromtimestamp(
                 time.time(), tz=timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
+            out["freshness"] = STORE.freshness()
             out["notes"] = [
                 "receipts_verified is null: verification is done "
                 "by callers against the published key and is not "
@@ -11631,6 +12990,14 @@ class Handler(BaseHTTPRequestHandler):
             call_id = (qs.get("call_id") or [None])[0]
             if not call_id:
                 return self._send(400, {"error": "call_id_required"})
+            _reason = (qs.get("reason") or [None])[0]
+            if _reason is not None:
+                if _reason not in RETRIEVAL_REASONS:
+                    return self._send(400, {
+                        "error": "invalid_reason",
+                        "allowed": list(RETRIEVAL_REASONS)})
+                STORE.log_retrieval(
+                    "public_status", None, call_id, _reason)
             out = STORE.public_status(
                 call_id.strip()[:128],
                 refresh=(qs.get("refresh") or ["0"])[0]
@@ -11688,7 +13055,53 @@ class Handler(BaseHTTPRequestHandler):
                 "Cache-Control": "public, max-age=300",
                 "Link": '</docs>; rel="service-doc"'})
         if path == "/docs":
-            return self._send_html(DOCS_PAGE)
+            _extra = (
+                "<section class=card><h2>Dec 25, 2026 "
+                "increments</h2><p>Verify verdicts now "
+                "separate signature validity from "
+                "confirmed payment (<code>checks."
+                "signature</code> vs <code>checks."
+                "payment</code>, per-field chain/tx/"
+                "amount/recipient, PAYMENT-RESPONSE "
+                "cross-check, <code>verdict_code</code> + "
+                "<code>signature_error_class</code>: "
+                "transport_canonicalisation / "
+                "signature_mismatch / unknown_key). "
+                "Freshness: <code>GET /public/freshness"
+                "</code> (oldest pending per rail; "
+                "<code>last_completed_backfill</code> is "
+                "null -- no marker recorded, never "
+                "estimated). Transparency: <code>GET "
+                "/public/proof/{call_id}</code> Merkle "
+                "inclusion proof + anchoring status "
+                "(OpenTimestamps pending is not "
+                "Bitcoin-anchored; Base not anchored "
+                "yet). Lightweight disputes: <code>POST "
+                "/public/disputes/{call_id}/challenge"
+                "</code>. Key history: <code>GET "
+                "/public/tenants/{ns}/key-history</code>. "
+                "Tenant writes accept <code>reference"
+                "</code> (stored/echoed) and <code>"
+                "claim_id</code> (idempotent keyed "
+                "namespace+wallet+claim, binding hash "
+                "returned); write responses are retained "
+                "24h for <code>GET /v1/tenants/{ns}/"
+                "recovery?fingerprint=</code> (own "
+                "namespace only). Retrieval "
+                "<code>?reason=lost_header|dispute|"
+                "audit</code> is logged. Discovery alias "
+                "<code>/agent.json</code>; nonexistent "
+                "paths answer 404 JSON, never 401.</p>"
+                "<p>Exact <code>receipt_not_found</code> "
+                "shape (HTTP 404): <code>"
+                + _html.escape(json.dumps(
+                    receipt_not_found_exact()["body"]))
+                + "</code></p></section>")
+            return self._send_html(
+                DOCS_PAGE.replace("</main>",
+                                  _extra + "</main>", 1)
+                if "</main>" in DOCS_PAGE
+                else DOCS_PAGE + _extra)
         if path == "/signup":
             return self._send_html(SIGNUP_PAGE, cache="no-store")
         if path in ("/demo", "/sample"):
@@ -11731,6 +13144,12 @@ class Handler(BaseHTTPRequestHandler):
                           "{\"namespace\": \"" + ns + "\"}"})
         _ns, _action = self._tenant_route(path)
         if _ns is not None:
+            if _action not in ("records", "used", "counts",
+                               "status", "keys", "recovery"):
+                return self._send(404, {
+                    "error": "not_found",
+                    "discovery": ["/llms.txt", "/docs",
+                                  "/openapi.json"]})
             _ok = (self._tenant_key_or_session(_ns)
                    if _action in ("counts", "status")
                    else self._tenant_authed(_ns))
@@ -11744,6 +13163,16 @@ class Handler(BaseHTTPRequestHandler):
                     "tenant_read", self._last_retry)
             qs = parse_qs(parsed.query)
             if _action == "records":
+                _reason = (qs.get("reason") or [None])[0]
+                if _reason is not None:
+                    if _reason not in RETRIEVAL_REASONS:
+                        return self._send(400, {
+                            "error": "invalid_reason",
+                            "allowed":
+                                list(RETRIEVAL_REASONS)})
+                    STORE.log_retrieval(
+                        "tenant_records", _ns,
+                        (qs.get("key") or [""])[0], _reason)
                 rec = STORE.tenant_lookup(
                     _ns, (qs.get("key") or [None])[0],
                     payer=(qs.get("payer") or [None])[0])
@@ -11783,7 +13212,38 @@ class Handler(BaseHTTPRequestHandler):
             if _action == "keys":
                 return self._send(200, {
                     "namespace": _ns,
-                    "keys": STORE.tenant_receipt_keys(_ns)})
+                    "keys": STORE.tenant_receipt_keys(_ns),
+                    "key_history":
+                        f"/public/tenants/{_ns}/key-history"})
+            if _action == "recovery":
+                _fp = (qs.get("fingerprint")
+                       or qs.get("call_id") or [None])[0]
+                if not _fp:
+                    return self._send(400, {
+                        "error": "fingerprint_required"})
+                _reason = (qs.get("reason") or [None])[0]
+                if _reason is not None:
+                    if _reason not in RETRIEVAL_REASONS:
+                        return self._send(400, {
+                            "error": "invalid_reason",
+                            "allowed":
+                                list(RETRIEVAL_REASONS)})
+                    STORE.log_retrieval(
+                        "tenant_recovery", _ns, _fp, _reason)
+                _ret = STORE.retained_response(_ns, _fp)
+                if _ret is None:
+                    return self._send(404, {
+                        "error": "retention_not_found",
+                        "status": "unknown",
+                        "note": "No retained response for "
+                                "this fingerprint in your "
+                                "namespace (never retained, "
+                                "or the 24h TTL expired). "
+                                "Not found is not a denial "
+                                "that the write happened; "
+                                "replay the write -- record "
+                                "writes are idempotent."})
+                return self._send(200, _ret)
             return self._send(404, {"error": "not_found"})
         # Every secret-authed GET handler below MUST be listed
         # here or it 404s before auth (Dec 24, 2026 regression:
@@ -12162,21 +13622,108 @@ class Handler(BaseHTTPRequestHandler):
             obj = self._body() or {}
             raw = obj.get("receipt")
             receipt = raw if isinstance(raw, dict) else None
+            _ambig = False
             if receipt is None and isinstance(raw, str):
                 decoded = _b64_any(raw.strip())
+                _txt = None
                 if decoded is not None:
                     try:
+                        _txt = decoded.decode("utf-8")
+                    except Exception:
+                        _txt = None
+                if _txt is None and raw.strip().startswith("{"):
+                    _txt = raw.strip()
+                if _txt is not None:
+                    def _no_dupes(pairs):
+                        _d = {}
+                        for _k, _v in pairs:
+                            if _k in _d:
+                                raise ValueError("dupe")
+                            _d[_k] = _v
+                        return _d
+                    try:
                         receipt = json.loads(
-                            decoded.decode("utf-8"))
+                            _txt,
+                            object_pairs_hook=_no_dupes)
+                    except ValueError:
+                        _ambig = True
+                        try:
+                            receipt = json.loads(_txt)
+                        except Exception:
+                            receipt = {}
                     except Exception:
                         receipt = None
             if not isinstance(receipt, dict):
                 return self._send(400, {
                     "error": "receipt_required",
+                    "verdict_code": "input_error",
+                    "signature_error_class":
+                        "transport_canonicalisation",
                     "rule": "receipt as base64 header value or "
                             "JSON object"})
             return self._send(
-                200, STORE.tenant_verify_receipt(ns, receipt))
+                200, STORE.tenant_verify_receipt(
+                    ns, receipt,
+                    payment_response=obj.get(
+                        "payment_response")
+                    or obj.get("paymentResponse"),
+                    expected=obj.get("expected"),
+                    ambiguous_parse=_ambig))
+        _ch = re.match(
+            r"^/public/disputes/([^/]+)/challenge$", path)
+        if _ch:
+            try:
+                _n = int(self.headers.get(
+                    "Content-Length") or 0)
+            except Exception:
+                _n = 0
+            if _n > 8192:
+                return self._send(
+                    413, {"error": "payload_too_large"})
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            _cid = unquote(_ch.group(1))[:128]
+            obj = self._body() or {}
+            _rc = str(obj.get("reason_code") or "").strip()
+            _stmt = str(obj.get("statement") or "").strip()
+            _hand = str(obj.get("hand") or obj.get(
+                "contact") or "").strip()[:64] or None
+            if _rc not in ("non_delivery", "wrong_amount",
+                           "wrong_recipient", "quality",
+                           "duplicate_charge", "other"):
+                return self._send(400, {
+                    "error": "invalid_reason_code",
+                    "allowed": ["non_delivery",
+                                "wrong_amount",
+                                "wrong_recipient", "quality",
+                                "duplicate_charge", "other"]})
+            if not (10 <= len(_stmt) <= 2000):
+                return self._send(400, {
+                    "error": "statement_required",
+                    "rule": "10-2000 chars"})
+            _ip = (self.client_address[0]
+                   if self.client_address else "?")
+            _iph = hashlib.sha256(
+                _ip.encode()).hexdigest()
+            _status, _chal = STORE.add_dispute_challenge(
+                _cid, _rc, _stmt, _hand, _iph)
+            if _status == "settlement_not_found":
+                return self._send(404, {
+                    "error": "settlement_not_found",
+                    "status": "unknown",
+                    "note": "No settlement record for "
+                            "this call_id; not found is "
+                            "not a denial of payment."})
+            if _status == "rate_limited":
+                return self._send(429, {
+                    "error": "rate_limited",
+                    "limit": 5, "window_seconds": 86400,
+                    "note": "5 lightweight challenges "
+                            "per day per client."})
+            return self._send(
+                200 if _status == "duplicate" else 201,
+                _chal)
         if path == "/v1/signup" or \
                 self._tenant_route(path)[0] is not None:
             try:
@@ -12273,6 +13820,12 @@ class Handler(BaseHTTPRequestHandler):
                              "records via x402: POST "
                              f"/v1/tenants/{ns}/topup"})
             _ns, _action = self._tenant_route(path)
+            if _action not in ("topup", "records", "keys",
+                               "attempts"):
+                return self._send(404, {
+                    "error": "not_found",
+                    "discovery": ["/llms.txt", "/docs",
+                                  "/openapi.json"]})
             _ok = (self._tenant_key_or_session(_ns)
                    if _action == "topup"
                    else self._tenant_authed(_ns))
@@ -12311,7 +13864,14 @@ class Handler(BaseHTTPRequestHandler):
                         "error": "invalid_idempotency_key",
                         "rule": "1-255 chars: letters, digits, "
                                 "dot, underscore, colon, hyphen"})
-                if idem:
+                _claim = obj.get("claim_id") or obj.get(
+                    "claim")
+                _binding = None
+                if _claim:
+                    result, replayed, _binding = \
+                        STORE.tenant_record_claim(
+                            _ns, rec, str(_claim)[:512])
+                elif idem:
                     result, replayed = \
                         STORE.tenant_record_idempotent(
                             _ns, rec, idem)
@@ -12321,19 +13881,33 @@ class Handler(BaseHTTPRequestHandler):
                 if result == "conflict":
                     return self._send(409, {
                         "error": "idempotency_key_conflict",
-                        "note": "This Idempotency-Key was "
-                                "already used with a different "
-                                "body; use a new key for a new "
-                                "write."})
+                        "claim_binding_hash": _binding,
+                        "note": "This Idempotency-Key/claim "
+                                "was already used with a "
+                                "different body; use a new "
+                                "key/claim for a new write."})
                 if result == "quota":
                     return self._send_402_topup(
                         _ns, error="quota_exceeded: record "
                                    "allowance exhausted; top up "
                                    "to write more")
-                return self._send(200, {
+                _resp = {
                     "stored": result == "stored",
                     "fingerprint": rec.get("fingerprint"),
-                    "idempotent_replay": replayed})
+                    "call_id": rec.get("call_id"),
+                    "reference": _reference_value(
+                        _reference_text(
+                            rec.get("reference"))),
+                    "idempotent_replay": replayed}
+                if _binding:
+                    _resp["claim_binding_hash"] = _binding
+                    _resp["claim_binding"] = (
+                        "sha256 over namespace+wallet+"
+                        "claim_hash (see docs); replay "
+                        "returns the original outcome")
+                _resp["retention"] = STORE.retain_response(
+                    _ns, rec.get("fingerprint"), _resp)
+                return self._send(200, _resp)
             if _action == "keys":
                 key_id = str(obj.get("key_id") or "").strip()
                 if not re.match(r"^[A-Za-z0-9._-]{1,64}$", key_id):
@@ -12375,6 +13949,20 @@ class Handler(BaseHTTPRequestHandler):
                     "noted": STORE.tenant_note_attempt(
                         _ns, str(fp)[:512], epoch)})
             return self._send(404, {"error": "not_found"})
+        _AUTHED_POST = {"/payer-leaderboard", "/records",
+                        "/attempts", "/challenges",
+                        "/challenges/consume",
+                        "/sample-claim", "/sample-release",
+                        "/hits", "/events"}
+        if path not in _AUTHED_POST:
+            return self._send(404, {
+                "error": "not_found",
+                "discovery": ["/llms.txt",
+                              "/.well-known/agent.json",
+                              "/agent.json",
+                              "/.well-known/mcp.json",
+                              "/openapi.json", "/docs",
+                              "/status"]})
         if not self._authed():
             return self._send(401, {"error": "unauthorized"})
         obj = self._body()
@@ -12506,6 +14094,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    assert_topup_pay_to()
     global STORE
     db_path = os.environ.get("REGISTRY_DB", "").strip()
     if not db_path:
