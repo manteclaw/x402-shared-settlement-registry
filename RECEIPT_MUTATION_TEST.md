@@ -97,3 +97,52 @@ them needs a per-rail expired construction reviewed for
 non-settleability first (unfunded ephemeral signer + expiry
 provably in the past), then the same observed-state recording
 as Base/Polygon above.
+
+### Update — 2026-12-25 (later same day): remaining three rails run
+
+Constructions reviewed for non-settleability first, then sent to
+the live paid route; observed state = HTTP status + error +
+receipt header + merchant balance / tx absence after.
+
+- **Solana — 2026-12-25, run:** `GET /chain/block/latest` on
+  manteclaw-x402-solana.fly.dev with a signed exact-SVM payload
+  (10000 USDC atomic, route's own 402 terms, fee-payer from
+  terms) built on a blockhash from 10,000 slots in the past and
+  signed by a fresh ephemeral zero-lamport keypair answered
+  **402 `invalid_exact_svm_transaction_simulation_failed`**, no
+  receipt header, no data served. Own RPC simulation of the same
+  transaction: `BlockhashNotFound` (expiry is the failure, not
+  just the empty account). Merchant USDC ATA unchanged at
+  0.060000 after. Nothing settled.
+- **XRPL — 2026-12-25, run:** `GET /status` on
+  manteclaw-x402-xrpl.fly.dev (5000 drops XRP terms). Two
+  constructions: (a) fresh ephemeral unfunded account
+  (`actNotFound` on-ledger) with `LastLedgerSequence` 1,000
+  ledgers in the past → **402 `verify_failed:account_not_found`**,
+  no receipt, tx absent from ledger (`txnNotFound`). (b) To
+  isolate expiry from the unfunded check, the same expired
+  `LastLedgerSequence` signed by our own funded buyer wallet
+  (an expired-LLS payment cannot settle on XRPL regardless of
+  funds) → **402
+  `settle_failed:submit_engine_result:tefMAX_LEDGER`** — the
+  facilitator's verify passed and expiry was enforced at ledger
+  submission, not pre-verify. No receipt header either time;
+  buyer balance/sequence unchanged; tx absent from ledger.
+  Nothing settled.
+- **Cardano — 2026-12-25, run:** `GET /status` on
+  manteclaw-x402-cardano.fly.dev with a signed transaction
+  (1,200,000 lovelace output to the merchant, route's own 402
+  terms) whose `ttl` (invalidHereafter) was 10,000 slots in the
+  past, signed by a fresh ephemeral key over a nonexistent
+  funding input (the payload nonce) answered **402
+  `invalid_exact_cardano_payload_ttl_expired`**, no receipt
+  header, no data served. Merchant balance unchanged at
+  2,754,712 lovelace; tx absent via Koios. Nothing settled.
+
+All five rails now have dated run lines: Base/Polygon reject
+the expired authorization at verify; Solana rejects at
+simulation (expired blockhash); Cardano rejects at verify with
+a named ttl-expired error; XRPL passes facilitator verify and
+is rejected by the ledger itself (`tefMAX_LEDGER`) at settle
+submission. No expired payload on any rail settled or issued a
+receipt.
