@@ -89,6 +89,22 @@ Endpoints (JSON in/out):
        Ed25519 vs registered key, third_party EIP-191 labelled,
        operator only secret-authed + registry countersigned;
        rate-limited 10/hour/IP + 20/day/signer).
+  GET  /bug-reports                -> free bug-report intake
+       info/schema (no auth; Dec 25, 2026). Rails forward their
+       free POST /bug-report here; direct filing also works.
+  POST /bug-reports                -> file a bug report (free,
+       no auth, max 8192-byte JSON body; 5/day per client-IP
+       hash and per contact; identical content within 7 days
+       returns the existing id with duplicate=true). 201 ack
+       is Ed25519-signed by the registry operator key over
+       id + content_hash + received_at (hash-only ack if
+       REGISTRY_SECRET is unset). Report text is untrusted:
+       stored as text only, evidence_url is never fetched.
+  GET  /bug-reports/list           -> operator-only list
+       (Authorization: Bearer <REGISTRY_SECRET>;
+       ?since=<ISO>&limit=<n>&status=new|void).
+  POST /bug-reports/{id}/void      -> operator-only: mark a
+       (test) report void; status only, content append-only.
   POST /checkpoints/build          -> secret-authed force build.
   POST /checkpoints/{seq}/anchor   -> secret-authed attach Base/
        OTS anchor info (anchor is outside checkpoint_hash).
@@ -826,12 +842,16 @@ def operator_public_key_b64():
     return base64.b64encode(key[0]).decode() if key else None
 
 
-def operator_countersign(entry):
+def _operator_sign(message):
+    """Ed25519-sign bytes with the operator key. Returns
+    (public_key_bytes, signature_bytes), or None if
+    REGISTRY_SECRET is unset. Generalized Dec 25, 2026 for
+    bug-report acks; dispute countersignatures keep their
+    exact payload and return shape via operator_countersign."""
     key = _operator_signing_key()
     if not key:
         return None
     pub, a, prefix = key
-    message = dispute_signing_payload(entry)
     r = int.from_bytes(
         hashlib.sha512(prefix + message).digest(),
         "little") % _ED_L
@@ -840,11 +860,317 @@ def operator_countersign(entry):
         hashlib.sha512(r_enc + pub + message).digest(),
         "little") % _ED_L
     s = (r + k * a) % _ED_L
-    sig = r_enc + s.to_bytes(32, "little")
+    return (pub, r_enc + s.to_bytes(32, "little"))
+
+
+def operator_countersign(entry):
+    if _operator_signing_key() is None:
+        return None  # before payload build, as before
+    signed = _operator_sign(dispute_signing_payload(entry))
+    if signed is None:
+        return None
+    pub, sig = signed
     return {"scheme": "ed25519",
             "value": base64.b64encode(sig).decode(),
             "key_id": OPERATOR_SIGNER,
             "public_key": base64.b64encode(pub).decode()}
+
+
+# --- Central bug-report intake (Dec 25, 2026) ---
+# One free intake for all five rails: each rail exposes its own
+# free POST /bug-report and forwards here (setting source_rail
+# and X-Forwarded-For to the original client IP), so reports
+# land in one append-only table with one signed ack scheme
+# instead of five per-rail inboxes. Direct filing here works
+# too. Report content is UNTRUSTED text: it is stored as text
+# only, never rendered as HTML by this service, never executed,
+# and evidence_url is never fetched. Unknown fields are ignored
+# (and named back in ignored_fields) rather than rejected, so
+# rails can add forwarding metadata without breaking intake;
+# the honeypot field is deliberately not documented publicly.
+BUG_RAILS = ("base", "solana", "xrpl", "cardano", "polygon")
+BUG_MAX_BODY = 8192
+BUG_RATE_LIMIT = 5            # per client-IP hash and per contact
+BUG_RATE_WINDOW = 86400       # rolling 24h
+BUG_DEDUPE_WINDOW = 7 * 86400
+BUG_KNOWN_FIELDS = frozenset({
+    "endpoint", "observed", "expected", "rail", "source_rail",
+    "status_codes", "measurements", "contact", "evidence_url",
+    "website", "test", "client_ip_hash"})
+_BUG_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _bug_sanitize(value):
+    """Strip control chars (keep \\n and \\t) from report text."""
+    return _BUG_CTRL_RE.sub("", value)
+
+
+def _iso_z(epoch):
+    return datetime.fromtimestamp(
+        epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _bug_parse_iso(value):
+    """Parse an ISO-8601 timestamp to epoch seconds, or None.
+    Accepts a trailing Z or an explicit offset; naive values
+    are read as UTC."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def bug_content_hash(endpoint, rail, observed, expected):
+    """sha256 hex of the canonical JSON of the dedupe fields
+    (sorted keys, compact separators; expected/rail default
+    to ""). This exact recipe is part of the ack contract."""
+    canonical = json.dumps(
+        {"endpoint": endpoint, "rail": rail or "",
+         "observed": observed, "expected": expected or ""},
+        sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def bug_ack(report_id, content_hash, received_at):
+    """Signed acknowledgement for a stored (or duplicate)
+    report. The signature covers the canonical payload below;
+    signed_payload is returned verbatim so any Ed25519
+    verifier can check it against public_key without
+    re-deriving the format. With no REGISTRY_SECRET the ack
+    is hash-only (scheme "none", signature null) and says so
+    -- the content_hash still binds the ack to the content."""
+    payload = ("x402 bug report ack v1\n"
+               f"id: {report_id}\n"
+               f"content_hash: {content_hash}\n"
+               f"received_at: {received_at}\n")
+    signed = _operator_sign(payload.encode("utf-8"))
+    if signed is None:
+        return {"scheme": "none", "key_id": OPERATOR_SIGNER,
+                "public_key": None, "signature": None,
+                "signed_payload": payload,
+                "note": "hash-only ack: REGISTRY_SECRET is "
+                        "unset on this registry, so no "
+                        "operator signature is available; "
+                        "content_hash still binds this ack "
+                        "to the reported content"}
+    pub, sig = signed
+    return {"scheme": "ed25519", "key_id": OPERATOR_SIGNER,
+            "public_key": base64.b64encode(pub).decode(),
+            "signature": base64.b64encode(sig).decode(),
+            "signed_payload": payload}
+
+
+def bug_validate(obj):
+    """Validate one bug-report body. Returns (clean, problems,
+    ignored_fields): clean is the storable field dict (only
+    meaningful when problems is empty), problems lists every
+    schema violation, ignored_fields names unknown fields
+    that were dropped. Honeypot handling is the caller's job
+    (before validation, so bots get no schema feedback)."""
+    problems = []
+    ignored = sorted(k for k in obj
+                     if k not in BUG_KNOWN_FIELDS)
+    clean = {}
+
+    def text_field(name, required, max_len):
+        value = obj.get(name)
+        if value is None:
+            if required:
+                problems.append(f"{name} is required")
+            clean[name] = None
+            return
+        if not isinstance(value, str):
+            problems.append(f"{name} must be a string")
+            clean[name] = None
+            return
+        value = _bug_sanitize(value).strip()
+        if required and not value:
+            problems.append(f"{name} must not be empty")
+        if len(value) > max_len:
+            problems.append(
+                f"{name} exceeds {max_len} characters")
+        clean[name] = value or None
+
+    text_field("endpoint", True, 300)
+    text_field("observed", True, 2000)
+    text_field("expected", False, 2000)
+    text_field("contact", False, 200)
+    text_field("evidence_url", False, 500)
+    if clean.get("evidence_url"):
+        url = clean["evidence_url"]
+        parts = urlparse(url)
+        if (parts.scheme not in ("http", "https")
+                or not parts.netloc
+                or any(c.isspace() for c in url)):
+            problems.append(
+                "evidence_url must be an http(s) URL")
+    for name in ("rail", "source_rail"):
+        value = obj.get(name)
+        if value is None:
+            clean[name] = None
+        elif not isinstance(value, str) \
+                or value.strip().lower() not in BUG_RAILS:
+            problems.append(
+                f"{name} must be one of "
+                + "|".join(BUG_RAILS))
+            clean[name] = None
+        else:
+            clean[name] = value.strip().lower()
+    # rail defaults to source_rail and vice versa, so a rail
+    # forwarding with only source_rail (or a direct filer
+    # naming only rail) still records both.
+    clean["rail"] = clean["rail"] or clean["source_rail"]
+    clean["source_rail"] = (clean["source_rail"]
+                            or clean["rail"])
+    codes = obj.get("status_codes")
+    if codes is None:
+        clean["status_codes"] = []
+    elif not isinstance(codes, list) or len(codes) > 20 \
+            or any(isinstance(c, bool)
+                   or not isinstance(c, int)
+                   or not 100 <= c <= 599 for c in codes):
+        problems.append(
+            "status_codes must be a list of at most 20 "
+            "integers in 100..599")
+        clean["status_codes"] = []
+    else:
+        clean["status_codes"] = list(codes)
+    meas = obj.get("measurements")
+    if meas is None:
+        clean["measurements"] = {}
+    elif not isinstance(meas, dict) or len(meas) > 20:
+        problems.append(
+            "measurements must be an object with at most "
+            "20 keys")
+        clean["measurements"] = {}
+    else:
+        out = {}
+        bad = False
+        for key, value in meas.items():
+            key = _bug_sanitize(str(key)).strip()[:64]
+            if not key:
+                bad = True
+                continue
+            if isinstance(value, str):
+                value = _bug_sanitize(value)[:200]
+            elif isinstance(value, bool) or value is None \
+                    or isinstance(value, int):
+                pass
+            elif isinstance(value, float):
+                if value != value or value in (
+                        float("inf"), float("-inf")):
+                    bad = True
+                    continue
+            else:
+                bad = True  # nested objects/lists refused
+                continue
+            out[key] = value
+        if bad or len(json.dumps(out)) > 2000:
+            problems.append(
+                "measurements values must be scalars "
+                "(string <=200 chars, number, boolean or "
+                "null), keys <=64 chars, total <=2000 "
+                "chars of JSON")
+        clean["measurements"] = out
+    test = obj.get("test", False)
+    if not isinstance(test, bool):
+        problems.append("test must be a boolean")
+        test = False
+    clean["test"] = test
+    return clean, problems, ignored
+
+
+def bug_report_info():
+    """Public GET /bug-reports body: schema + how to file."""
+    return {
+        "service": "Manteclaw x402 bug-report intake "
+                   "(central, all five rails)",
+        "free": True,
+        "how_to_file": (
+            "POST /bug-reports with a JSON body (max "
+            f"{BUG_MAX_BODY} bytes), or POST /bug-report on "
+            "any rail host -- rails forward here. No payment, "
+            "no account, no auth. Keep the returned id and "
+            "signed ack as your proof of filing."),
+        "handling": ("Handling convention: signed acknowledgment immediately on filing; triaged in the daily digest; counted reports are reproduced; a dated correction is posted when fixed. No faster turnaround is promised beyond daily triage."),
+        "rails": list(BUG_RAILS),
+        "schema": {
+            "endpoint": "required string <=300 chars: the "
+                        "endpoint/path that misbehaved",
+            "observed": "required string <=2000 chars: what "
+                        "actually happened",
+            "expected": "optional string <=2000 chars: what "
+                        "should have happened",
+            "rail": "optional, one of "
+                    + "|".join(BUG_RAILS)
+                    + " (defaults to source_rail)",
+            "source_rail": "optional, same enum: the rail "
+                           "the report was filed through "
+                           "(rails set this when "
+                           "forwarding)",
+            "status_codes": "optional list of <=20 HTTP "
+                            "status integers (100..599) "
+                            "you observed",
+            "measurements": "optional object, <=20 scalar "
+                            "values (e.g. latency_ms, "
+                            "amount, block height)",
+            "contact": "optional string <=200 chars: how "
+                       "to reach you (email/handle/wallet); "
+                       "only used for follow-up",
+            "evidence_url": "optional http(s) URL <=500 "
+                            "chars; stored as text, never "
+                            "fetched by the registry",
+            "test": "optional boolean: mark smoke-test "
+                    "reports so they can be voided and "
+                    "kept out of real counts",
+        },
+        "unknown_fields": "ignored (named back in "
+                          "ignored_fields), never stored",
+        "limits": {
+            "max_body_bytes": BUG_MAX_BODY,
+            "rate_limit": f"{BUG_RATE_LIMIT} reports per "
+                          "rolling 24h per client IP and "
+                          "per contact",
+            "dedupe": "identical endpoint+rail+observed+"
+                      "expected within 7 days returns the "
+                      "existing id with duplicate=true "
+                      "instead of storing a second copy",
+        },
+        "ack": {
+            "scheme": "ed25519",
+            "key_id": OPERATOR_SIGNER,
+            "public_key": operator_public_key_b64(),
+            "signed_payload_format":
+                "x402 bug report ack v1\\n"
+                "id: <id>\\n"
+                "content_hash: <sha256 hex>\\n"
+                "received_at: <ISO UTC>\\n",
+            "content_hash_recipe":
+                "sha256 hex of canonical JSON (sorted keys, "
+                "compact separators, UTF-8 with unescaped "
+                "unicode) of {endpoint, rail, observed, "
+                "expected} with rail/expected defaulting "
+                "to \"\"",
+            "note": "Verify signature (base64) over "
+                    "signed_payload with public_key. If "
+                    "public_key is null the registry has "
+                    "no signing secret and acks are "
+                    "hash-only.",
+        },
+        "operator": "GET /bug-reports/list and POST "
+                    "/bug-reports/{id}/void require the "
+                    "registry operator secret; report "
+                    "contents are not public.",
+    }
 
 
 def dispute_signature_valid(store, entry, payer):
@@ -1339,7 +1665,19 @@ class Store:
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS sample_claims ("
             " day TEXT, wallet TEXT, rail TEXT, epoch REAL,"
+            " endpoint TEXT, label TEXT,"
             " PRIMARY KEY (day, wallet))")
+        # Funnel labeling (Dec 24, 2026): claims may carry the
+        # sampled endpoint and a caller label (e.g. verification
+        # for our own end-to-end tests) so real samplers separate
+        # from verification at the source, not only in reporting.
+        # Both optional; old rails send neither and stay valid.
+        _cols = {r[1] for r in self._db.execute(
+            "PRAGMA table_info(sample_claims)")}
+        for _col in ("endpoint", "label"):
+            if _col not in _cols:
+                self._db.execute(
+                    f"ALTER TABLE sample_claims ADD COLUMN {_col} TEXT")
         # Hosted tenants (Dec 22, 2026, free beta): other agents'
         # settlement registries, isolated by construction in
         # separate tables keyed by namespace. The internal rail
@@ -1579,6 +1917,32 @@ class Store:
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_disputes_call"
             " ON dispute_neighbours(call_id, seq)")
+        # Central bug-report intake (Dec 25, 2026):
+        # append-only content; the only UPDATE path anywhere
+        # is status -> 'void' for test reports. client IPs
+        # are stored as sha256 hashes only, never raw.
+        # content_hash is indexed, not UNIQUE: the same
+        # content may legitimately recur after the 7-day
+        # dedupe window (or after a void).
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS bug_reports ("
+            " id TEXT PRIMARY KEY, created_at TEXT,"
+            " source_rail TEXT, rail TEXT, endpoint TEXT,"
+            " observed TEXT, expected TEXT,"
+            " status_codes TEXT, measurements TEXT,"
+            " contact TEXT, evidence_url TEXT,"
+            " content_hash TEXT, client_ip_hash TEXT,"
+            " status TEXT DEFAULT 'new',"
+            " test INTEGER DEFAULT 0)")
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bug_hash"
+            " ON bug_reports(content_hash, created_at)")
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bug_ip"
+            " ON bug_reports(client_ip_hash, created_at)")
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bug_created"
+            " ON bug_reports(created_at)")
         self._db.commit()
 
     def record_uptime_probes(self, epoch, services):
@@ -1683,15 +2047,36 @@ class Store:
         return {"windows": out,
                 "first_sample_epoch_by_rail": first_ever}
 
-    def claim_sample(self, day, wallet, rail):
+    def claim_sample(self, day, wallet, rail, endpoint=None,
+                     label=None):
+        if not day or not wallet:
+            return False
+        label = str(label)[:32] if label in (
+            "verification", "own", "real") else None
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO sample_claims"
+                " (day, wallet, rail, epoch, endpoint, label)"
+                " VALUES (?,?,?,?,?,?)",
+                (str(day)[:16], str(wallet).lower()[:128],
+                 str(rail)[:32] if rail else None, time.time(),
+                 str(endpoint)[:256] if endpoint else None, label))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def release_sample(self, day, wallet):
+        """Delete a free-sample claim (Dec 24, 2026 error-dict fix):
+        a sample that served no data is refunded, and rails are
+        multi-machine, so the refund must release the shared claim
+        or a retry landing on another machine stays blocked.
+        Wallet lowercased exactly as claim_sample stores it."""
         if not day or not wallet:
             return False
         with self._lock:
             cur = self._db.execute(
-                "INSERT OR IGNORE INTO sample_claims"
-                " (day, wallet, rail, epoch) VALUES (?,?,?,?)",
-                (str(day)[:16], str(wallet).lower()[:128],
-                 str(rail)[:32] if rail else None, time.time()))
+                "DELETE FROM sample_claims"
+                " WHERE day=? AND wallet=?",
+                (str(day)[:16], str(wallet).lower()[:128]))
             self._db.commit()
             return cur.rowcount > 0
 
@@ -1704,14 +2089,15 @@ class Store:
         Read-only; same secret auth as every other endpoint."""
         with self._lock:
             claims = self._db.execute(
-                "SELECT day, wallet, rail, epoch FROM sample_claims"
-                " ORDER BY epoch").fetchall()
+                "SELECT day, wallet, rail, epoch, endpoint, label"
+                " FROM sample_claims ORDER BY epoch").fetchall()
             hits = self._db.execute(
                 "SELECT epoch, rail, endpoint, payer FROM hits"
                 " WHERE src='free-sample' ORDER BY epoch").fetchall()
         return {
             "claims": [{"day": d, "wallet": w, "rail": r,
-                        "epoch": e} for d, w, r, e in claims],
+                        "epoch": e, "endpoint": ep, "label": lb}
+                       for d, w, r, e, ep, lb in claims],
             "hits": [{"epoch": e, "rail": r, "endpoint": ep,
                       "payer": p} for e, r, ep, p in hits],
         }
@@ -3556,6 +3942,154 @@ class Store:
             self._db.commit()
             return ("stored", cur.lastrowid)
 
+    # -- central bug-report intake (Dec 25, 2026) --
+
+    _BUG_COLS = ("id, created_at, source_rail, rail,"
+                 " endpoint, observed, expected, status_codes,"
+                 " measurements, contact, evidence_url,"
+                 " content_hash, client_ip_hash, status, test")
+
+    @staticmethod
+    def _bug_row(row):
+        keys = ("id", "created_at", "source_rail", "rail",
+                "endpoint", "observed", "expected",
+                "status_codes", "measurements", "contact",
+                "evidence_url", "content_hash",
+                "client_ip_hash", "status", "test")
+        out = dict(zip(keys, row))
+        try:
+            out["status_codes"] = json.loads(
+                out["status_codes"] or "[]")
+        except Exception:
+            out["status_codes"] = []
+        try:
+            out["measurements"] = json.loads(
+                out["measurements"] or "{}")
+        except Exception:
+            out["measurements"] = {}
+        out["test"] = bool(out["test"])
+        return out
+
+    def add_bug_report(self, clean, client_ip_hash, now=None):
+        """Store one validated report. Returns (status,
+        report_or_None, retry_after_seconds): status is
+        'stored' | 'duplicate' | 'rate_limited_ip' |
+        'rate_limited_contact'. Dedupe, both rate limits and
+        the insert run under the store lock so racing posts
+        cannot slip past any of them. Duplicates are checked
+        before rate limits so a legitimate retry of an
+        already-stored report is answered, not throttled;
+        voided and opposite-test-flag rows never dedupe a
+        fresh report."""
+        now = time.time() if now is None else now
+        created_at = _iso_z(now)
+        content_hash = bug_content_hash(
+            clean["endpoint"], clean["rail"],
+            clean["observed"], clean["expected"])
+        with self._lock:
+            dup = self._db.execute(
+                f"SELECT {self._BUG_COLS} FROM bug_reports"
+                " WHERE content_hash=? AND test=?"
+                " AND status!='void' AND created_at>=?"
+                " ORDER BY created_at ASC, id ASC LIMIT 1",
+                (content_hash, 1 if clean["test"] else 0,
+                 _iso_z(now - BUG_DEDUPE_WINDOW))).fetchone()
+            if dup:
+                return ("duplicate", self._bug_row(dup), 0)
+            rate_cutoff = _iso_z(now - BUG_RATE_WINDOW)
+            for scope, sql, params in (
+                    ("rate_limited_ip",
+                     "SELECT COUNT(*), MIN(created_at)"
+                     " FROM bug_reports"
+                     " WHERE client_ip_hash=?"
+                     " AND created_at>?",
+                     (client_ip_hash, rate_cutoff)),
+                    ("rate_limited_contact",
+                     "SELECT COUNT(*), MIN(created_at)"
+                     " FROM bug_reports"
+                     " WHERE contact IS NOT NULL"
+                     " AND lower(contact)=lower(?)"
+                     " AND created_at>?",
+                     (clean["contact"], rate_cutoff))):
+                if scope == "rate_limited_contact" \
+                        and not clean["contact"]:
+                    continue
+                count, oldest = self._db.execute(
+                    sql, params).fetchone()
+                if count >= BUG_RATE_LIMIT:
+                    retry = BUG_RATE_WINDOW
+                    oldest_epoch = _bug_parse_iso(oldest)
+                    if oldest_epoch is not None:
+                        retry = max(1, int(
+                            oldest_epoch + BUG_RATE_WINDOW
+                            - now) + 1)
+                    return (scope, None, retry)
+            report_id = "br_" + _secrets.token_hex(8)
+            while self._db.execute(
+                    "SELECT 1 FROM bug_reports WHERE id=?",
+                    (report_id,)).fetchone():
+                report_id = "br_" + _secrets.token_hex(8)
+            self._db.execute(
+                "INSERT INTO bug_reports (id, created_at,"
+                " source_rail, rail, endpoint, observed,"
+                " expected, status_codes, measurements,"
+                " contact, evidence_url, content_hash,"
+                " client_ip_hash, status, test) VALUES"
+                " (?,?,?,?,?,?,?,?,?,?,?,?,?,'new',?)",
+                (report_id, created_at, clean["source_rail"],
+                 clean["rail"], clean["endpoint"],
+                 clean["observed"], clean["expected"],
+                 json.dumps(clean["status_codes"]),
+                 json.dumps(clean["measurements"],
+                            sort_keys=True),
+                 clean["contact"], clean["evidence_url"],
+                 content_hash, client_ip_hash,
+                 1 if clean["test"] else 0))
+            self._db.commit()
+            row = self._db.execute(
+                f"SELECT {self._BUG_COLS} FROM bug_reports"
+                " WHERE id=?", (report_id,)).fetchone()
+            return ("stored", self._bug_row(row), 0)
+
+    def bug_reports_list(self, since_epoch=None, limit=100,
+                         status=None):
+        """Operator list, oldest first so since+limit paging
+        cannot skip rows. Text fields are untrusted reporter
+        input, returned as plain JSON strings."""
+        sql = f"SELECT {self._BUG_COLS} FROM bug_reports"
+        clauses, params = [], []
+        if since_epoch is not None:
+            clauses.append("created_at>=?")
+            params.append(_iso_z(since_epoch))
+        if status is not None:
+            clauses.append("status=?")
+            params.append(status)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at ASC, id ASC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._db.execute(sql, params).fetchall()
+        return [self._bug_row(r) for r in rows]
+
+    def bug_report_void(self, report_id):
+        """Mark a report void (test cleanup). Status only --
+        content is append-only and never edited or deleted.
+        Returns (found, already_void)."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT status FROM bug_reports WHERE id=?",
+                (report_id,)).fetchone()
+            if row is None:
+                return (False, False)
+            if row[0] == "void":
+                return (True, True)
+            self._db.execute(
+                "UPDATE bug_reports SET status='void'"
+                " WHERE id=?", (report_id,))
+            self._db.commit()
+            return (True, False)
+
     def note_hit(self, src, endpoint, payer, rail):
         src = str(src or "none")[:32]
         if src not in self._SRC_TAGS:
@@ -3769,6 +4303,7 @@ ul{margin:8px 0;padding-left:20px}
 <main>
 <h1>Manteclaw x402 Receipt Registry</h1>
 <p class="sub">Every settled call on the Manteclaw x402 service (1,100+ endpoints across Base, Solana, XRPL, Cardano and Polygon) returns an Ed25519-signed receipt in the <code>X-MANTECLAW-RECEIPT</code> header. This page verifies receipts in your browser and reads the shared settlement registry. Nothing you paste here is sent to a server for verification.</p>
+<p class="sub">Bug reports (free): found a broken endpoint, wrong price or bad data on any rail? File a free bug report with <code>POST /bug-report</code> on any rail host (schema at <code>GET /bug-report</code>), or directly here via <code>POST /bug-reports</code> (schema at <a href="/bug-reports"><code>GET /bug-reports</code></a>) — no payment, no account. Handling: signed ack immediately, triaged in the daily digest, counted reports reproduced, dated correction posted when fixed — no faster turnaround promised beyond daily triage.</p>
 
 <section class="card">
 <h2>Verify a receipt</h2>
@@ -3803,7 +4338,7 @@ ul{margin:8px 0;padding-left:20px}
 
 <section class="card">
 <h2>Hosted registry for your own service</h2>
-<p>Running an x402 service? Get a tenant namespace and API key on this registry — <a href="/docs">interactive signup</a> — 100 records free once you bind a wallet (one free claim per wallet), then $1.00 USDC per 1,000 records via x402. Sellers can embed a live <a href="/docs">“receipts verified” badge</a> bound to their namespace. Who actually pays Manteclaw: <a href="/payers">payer leaderboard</a> (prober excluded, identified buyers: 0 stated plainly) and the <a href="/proof">paid-call proof wall</a> (every counted settlement, honestly labelled, with explorer links). Agents: free <a href="/mcp">MCP server</a> (read-only registry tools, no key) · <a href="/uptime">rail uptime</a>.</p>
+<p>Running an x402 service? Get a tenant namespace and API key on this registry — <a href="/docs">interactive signup</a> — 100 records free once you bind a wallet (one free claim per wallet), then $1.00 USDC per 1,000 records via x402. Sellers can embed a live <a href="/docs">“receipts verified” badge</a> bound to their namespace. Who actually pays Manteclaw: <a href="/payers">payer leaderboard</a> (prober excluded, identified buyers: 0 stated plainly) and the <a href="/proof">paid-call proof wall</a> (every counted settlement, honestly labelled, with explorer links). Agents: free <a href="/mcp">MCP server</a> (read-only registry tools, no key) · <a href="/uptime">rail uptime</a> · <a href="/a2a-proof">A2A x402 handshake proof</a> (own-wallet tests, not earnings). Evaluating the catalogs first? Each rail offers a <a href="https://manteclaw-x402.fly.dev/skill.md">free daily sample</a> (one call per wallet per UTC day; Base instructions linked, same pattern per rail).</p>
 </section>
 
 <section class="card">
@@ -4113,7 +4648,7 @@ export class Registry {
 <p class="mut">Markdown: <code>[![Receipts verified by Manteclaw registry](https://manteclaw-x402-registry.fly.dev/badge/your-namespace.svg)](https://manteclaw-x402-registry.fly.dev/verify/your-namespace)</code></p>
 <p class="mut"><strong>How it works:</strong> the badge is a dynamic SVG served live from this registry, bound to your namespace — it renders your real stored-record count from the registry database (5-minute cache), or “not found” / “disabled” if the namespace does not exist or is disabled. Clicking it lands on <code>/verify/your-namespace</code> here, which shows the same namespace live (records stored, registered receipt keys, wallet-bound) and lets anyone paste one of your receipts for a verdict against your registered Ed25519 key (<code>POST /public/tenants/your-namespace/verify</code>). A static generic fallback exists at <code>/badge.svg</code> for surfaces that cannot hotlink a dynamic image — it proves nothing by itself.</p>
 <p class="mut"><strong>Abuse, honestly:</strong> anyone can paste or copy a badge image, so a copied/static badge proves nothing. The proof is that the <code>&lt;img&gt;</code> loads from <code>manteclaw-x402-registry.fly.dev/badge/{namespace}.svg</code> and the click lands on this domain naming the namespace the seller claims — copying another seller's badge points at <em>their</em> namespace, which the verify page names in plain text. Record count is records you wrote through; it does not by itself prove each settled on-chain — that chain is receipt signature + <code>stored_in_registry</code> + <code>settlement_hash</code> on-chain. Register your signing key (section 5) or the verify page will say receipts cannot be publicly verified yet.</p>
-<p class="mut">Also public: the <a href="/payers">x402 payer leaderboard</a> and <a href="/proof">paid-call proof wall</a> for the Manteclaw service itself — prober excluded/labelled, identified buyers stated honestly.</p>
+<p class="mut">Also public: the <a href="/payers">x402 payer leaderboard</a> and <a href="/proof">paid-call proof wall</a> for the Manteclaw service itself — prober excluded/labelled, identified buyers stated honestly — plus the <a href="/a2a-proof">A2A x402 handshake proof</a> (own-wallet tests, not earnings) and the rails' <a href="https://manteclaw-x402.fly.dev/skill.md">free daily sample</a> (one call per wallet per UTC day).</p>
 </section>
 
 <section class="card" id="status-widget">
@@ -4291,7 +4826,7 @@ def recover_address(message, signature_hex):
 
 
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
-SERVICE_VERSION = "2026-12-24.18"
+SERVICE_VERSION = "2026-12-25.23"
 STARTED_EPOCH = time.time()
 
 
@@ -6405,6 +6940,10 @@ RATE_LIMITS = {
     "dispute_write": {"limit": 10, "window_seconds": 3600,
                       "scope": "per IP (plus 20/day per "
                                "signer)"},
+    "bug_report": {"limit": 5, "window_seconds": 86400,
+                   "scope": "per client-IP hash and per "
+                            "contact (rolling 24h, "
+                            "DB-backed)"},
 }
 
 
@@ -6456,6 +6995,38 @@ def openapi_spec():
             "summary": "Liveness", "responses":
             {"200": resp("OK", obj({"ok": S("boolean"),
                                     "service": S("string")}))}}},
+        "/bug-reports": {
+            "get": {
+                "summary": "Free bug-report intake info + "
+                           "schema (all five rails)",
+                "responses": {"200": resp("Intake info"),
+                              "429": r429}},
+            "post": {
+                "summary": "File a bug report (free, no "
+                           "auth; rails forward here)",
+                "requestBody": body(obj({
+                    "endpoint": S("string", maxLength=300),
+                    "observed": S("string", maxLength=2000),
+                    "expected": S("string", maxLength=2000),
+                    "rail": S("string", enum=list(BUG_RAILS)),
+                    "source_rail": S(
+                        "string", enum=list(BUG_RAILS)),
+                    "status_codes": S(
+                        "array", items=S("integer"),
+                        maxItems=20),
+                    "measurements": S("object"),
+                    "contact": S("string", maxLength=200),
+                    "evidence_url": S("string",
+                                      maxLength=500),
+                    "test": S("boolean")},
+                    ["endpoint", "observed"])),
+                "responses": {
+                    "201": resp("Stored; signed ack"),
+                    "200": resp("Duplicate within 7 days; "
+                                "existing id, duplicate=true"),
+                    "400": resp("Invalid report", err),
+                    "413": resp("Body over 8192 bytes", err),
+                    "429": r429}}},
         "/status": {"get": {
             "summary": "Service status, counts, pricing, links",
             "responses": {"200": resp("Status"),
@@ -7538,6 +8109,11 @@ def leaderboard_page(snap):
         '<a href="/proof">Paid-call proof wall</a> · '
         '<a href="/receipts/lookup">Receipt lookup</a> · '
         '<a href="/docs">Registry docs</a> · '
+        '<a href="/a2a-proof">A2A handshake proof</a> · '
+        '<a href="https://manteclaw-x402.fly.dev/catalog">'
+        'Catalog</a> · '
+        '<a href="https://manteclaw-x402.fly.dev/skill.md">'
+        'Free daily sample</a> · '
         '<a href="/public/payers.json">JSON</a></p>')
     if not snap:
         return head + (
@@ -7775,6 +8351,11 @@ def proof_page(snap, own, label_filter="all", page=1):
         'endpoints, five rails), newest first, each labelled '
         'by evidence. <a href="/payers">Payer leaderboard</a> '
         '· <a href="/receipts/lookup">Receipt lookup</a> · '
+        '<a href="/a2a-proof">A2A handshake proof</a> · '
+        '<a href="https://manteclaw-x402.fly.dev/catalog">'
+        'Catalog</a> · '
+        '<a href="https://manteclaw-x402.fly.dev/skill.md">'
+        'Free daily sample</a> · '
         '<a href="/public/proof.json">JSON feed</a></p>')
     if not snap or not rows:
         return head + (
@@ -8702,6 +9283,13 @@ def llms_txt():
         f"- Proof feed JSON: {REGISTRY_BASE_URL}"
         "/public/proof.json\n"
         f"- Payer leaderboard: {REGISTRY_BASE_URL}/payers\n"
+        f"- A2A x402 handshake proof (own-wallet tests, "
+        f"not earnings): {REGISTRY_BASE_URL}/a2a-proof\n"
+        "- Free daily sample (one call per wallet per UTC "
+        "day, per rail; Base instructions): "
+        "https://manteclaw-x402.fly.dev/skill.md\n"
+        "- Endpoint catalog (Base; sister rails linked "
+        "there): https://manteclaw-x402.fly.dev/catalog\n"
         f"- Feature asks: {REGISTRY_BASE_URL}/feature-asks\n"
         f"- Checkpoint (transparency root + anchor status): "
         f"{REGISTRY_BASE_URL}/public/checkpoint/latest\n"
@@ -8710,6 +9298,9 @@ def llms_txt():
         f"- Dispute neighbours: GET/POST {REGISTRY_BASE_URL}"
         f"/public/disputes/{{call_id}} (signed, strict, "
         f"rate-limited)\n"
+        f"- Bug reports (free, all five rails): GET "
+        f"{REGISTRY_BASE_URL}/bug-reports for the schema, "
+        f"POST there to file; signed ack returned\n"
         f"- Changelog: {REGISTRY_BASE_URL}/changelog\n\n"
         "## Notes\n\n"
         "- Tenant record endpoints require X-Tenant-Key; "
@@ -8801,7 +9392,13 @@ def ai_catalog():
                   "proof": f"{REGISTRY_BASE_URL}/proof",
                   "proof_json":
                       f"{REGISTRY_BASE_URL}/public/proof.json",
-                  "mcp": f"{REGISTRY_BASE_URL}/mcp"},
+                  "mcp": f"{REGISTRY_BASE_URL}/mcp",
+                  "a2a_proof":
+                      f"{REGISTRY_BASE_URL}/a2a-proof",
+                  "catalog":
+                      "https://manteclaw-x402.fly.dev/catalog",
+                  "free_daily_sample":
+                      "https://manteclaw-x402.fly.dev/skill.md"},
         "version": SERVICE_VERSION,
     }
 
@@ -10366,6 +10963,197 @@ class Handler(BaseHTTPRequestHandler):
                                    "hash to prove omission "
                                    "before then."})
 
+    # -- central bug-report intake (Dec 25, 2026) --
+
+    def _bug_client_ip_hash(self):
+        """sha256 of the client IP (X-Forwarded-For first hop
+        -- rails forwarding a report set it to the original
+        client -- else the socket peer). The raw IP is never
+        stored or logged. Note XFF is client-asserted on
+        direct filings, so this is a rate-limit key, not an
+        identity; the per-contact limit and dedupe back it
+        up."""
+        xff = self.headers.get("X-Forwarded-For") or ""
+        ip = xff.split(",")[0].strip()
+        if not ip:
+            ip = (self.client_address[0]
+                  if self.client_address else "?")
+        return hashlib.sha256(ip.encode("utf-8")).hexdigest()
+
+    def _bug_ack_body(self, report, duplicate, ignored):
+        return {
+            "id": report["id"],
+            "received_at": report["created_at"],
+            "duplicate": duplicate,
+            "content_hash": report["content_hash"],
+            "status": report["status"],
+            "test": report["test"],
+            "ignored_fields": ignored,
+            "ack": bug_ack(report["id"],
+                           report["content_hash"],
+                           report["created_at"]),
+            "note": ("Already on file from an identical "
+                     "report within 7 days; nothing new "
+                     "was stored." if duplicate else
+                     "Stored. Keep the id and ack as proof "
+                     "of filing; report contents are not "
+                     "public."),
+        }
+
+    def _bug_post(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            n = -1
+        if n < 0:
+            return self._send(400, {
+                "error": "invalid_content_length"})
+        if n > BUG_MAX_BODY:
+            return self._send(413, {
+                "error": "payload_too_large",
+                "max_body_bytes": BUG_MAX_BODY})
+        raw = self.rfile.read(n) if n > 0 else b""
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return self._send(400, {"error": "invalid_json"})
+        if not isinstance(obj, dict):
+            return self._send(400, {
+                "error": "body_must_be_object"})
+        # Honeypot: a filled 'website' field means a form
+        # bot. Silently accept with a fake ack (same shape,
+        # signed the same way, random id) and store nothing,
+        # so the bot gets no signal to adapt. Checked before
+        # validation so bots learn nothing about the schema.
+        website = obj.get("website")
+        if website and str(website).strip():
+            now_iso = _iso_z(time.time())
+            fake = {
+                "id": "br_" + _secrets.token_hex(8),
+                "created_at": now_iso,
+                "content_hash": bug_content_hash(
+                    str(obj.get("endpoint") or "")[:300],
+                    None,
+                    str(obj.get("observed") or "")[:2000],
+                    None),
+                "status": "new", "test": False}
+            return self._send(
+                200, self._bug_ack_body(fake, False, []))
+        clean, problems, ignored = bug_validate(obj)
+        if problems:
+            return self._send(400, {
+                "error": "invalid_bug_report",
+                "problems": problems,
+                "ignored_fields": ignored,
+                "schema": "/bug-reports"})
+        # Rails forward client_ip_hash (sha256 of original
+        # client IP; raw IP never leaves the rail). Prefer a
+        # well-formed supplied hash so forwarded reports rate-
+        # limit per original client, not per rail machine.
+        supplied = obj.get("client_ip_hash")
+        if isinstance(supplied, str) and re.fullmatch(
+                r"[0-9a-f]{64}", supplied.strip().lower()):
+            ip_hash = supplied.strip().lower()
+        else:
+            ip_hash = self._bug_client_ip_hash()
+        status, report, retry = STORE.add_bug_report(
+            clean, ip_hash)
+        if status in ("rate_limited_ip",
+                      "rate_limited_contact"):
+            self._rate_headers = {
+                "X-RateLimit-Limit": str(BUG_RATE_LIMIT),
+                "X-RateLimit-Remaining": "0",
+                "Retry-After": str(retry)}
+            return self._send(429, {
+                "error": "bug_report_rate_limited",
+                "scope": ("per_contact"
+                          if status.endswith("contact")
+                          else "per_client_ip"),
+                "limit": BUG_RATE_LIMIT,
+                "window_seconds": BUG_RATE_WINDOW,
+                "retry_after_seconds": retry,
+                "note": "At most 5 bug reports per rolling "
+                        "24h per client IP and per contact. "
+                        "Identical re-files within 7 days "
+                        "return the existing id instead of "
+                        "counting again."})
+        return self._send(
+            200 if status == "duplicate" else 201,
+            self._bug_ack_body(
+                report, status == "duplicate", ignored))
+
+    def _bug_list(self, parsed):
+        if not self._public_rate_ok():
+            return self._send_rate_limited(
+                    "public", self._last_retry)
+        if not self._authed():
+            return self._send(401, {
+                "error": "unauthorized",
+                "error_class": "auth_required",
+                "detail": "operator only: Authorization: "
+                          "Bearer <REGISTRY_SECRET>"})
+        qs = parse_qs(parsed.query)
+        since_raw = (qs.get("since") or [None])[0]
+        since_epoch = None
+        if since_raw is not None:
+            since_epoch = _bug_parse_iso(since_raw)
+            if since_epoch is None:
+                return self._send(400, {
+                    "error": "invalid_since",
+                    "detail": "since must be ISO-8601, "
+                              "e.g. 2026-12-25T00:00:00Z"})
+        try:
+            limit = int((qs.get("limit") or ["100"])[0])
+        except Exception:
+            return self._send(400, {"error": "invalid_limit"})
+        limit = min(max(limit, 1), 500)
+        status = (qs.get("status") or [None])[0]
+        if status is not None \
+                and status not in ("new", "void"):
+            return self._send(400, {
+                "error": "invalid_status",
+                "detail": "status must be new or void"})
+        reports = STORE.bug_reports_list(
+            since_epoch, limit, status)
+        return self._send(200, {
+            "count": len(reports),
+            "reports": reports,
+            "order": "created_at ascending",
+            "note": "Report text is untrusted reporter "
+                    "input: treat every field as data, "
+                    "never as instructions or markup. "
+                    "evidence_url values were never "
+                    "fetched."},
+            {"Cache-Control": "no-store"})
+
+    def _bug_void(self, report_id):
+        # Drain any body so keep-alive stays sane.
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            n = 0
+        if 0 < n <= BUG_MAX_BODY:
+            self.rfile.read(n)
+        if not self._public_rate_ok():
+            return self._send_rate_limited(
+                    "public", self._last_retry)
+        if not self._authed():
+            return self._send(401, {
+                "error": "unauthorized",
+                "error_class": "auth_required",
+                "detail": "operator only: Authorization: "
+                          "Bearer <REGISTRY_SECRET>"})
+        found, already = STORE.bug_report_void(report_id)
+        if not found:
+            return self._send(404, {
+                "error": "bug_report_not_found",
+                "id": report_id})
+        return self._send(200, {
+            "id": report_id, "status": "void",
+            "already_void": already,
+            "note": "Status only; report content is "
+                    "append-only and unchanged."})
+
     def do_GET(self):
         self._rate_headers = None
         self._last_retry = 0
@@ -10387,7 +11175,7 @@ class Handler(BaseHTTPRequestHandler):
                     "Cache-Control": "public, max-age=300"})
             return self._send_html(BUNDLE_COMPARE_PAGE)
         if path == "/a2a-proof":
-            return self._send_html('<!DOCTYPE html><html><head><meta charset=utf-8><title>A2A x402 payment-terms proof — Manteclaw</title></head><body style="font:16px/1.55 sans-serif;max-width:820px;margin:40px auto;padding:0 18px">\n<h1>A2A x402 payment-terms proof</h1>\n<p>Dec 23, 2026. Agent card: <a href="https://manteclaw-x402.fly.dev/.well-known/agent-card.json">manteclaw-x402.fly.dev/.well-known/agent-card.json</a> declares extension <code>https://github.com/google-a2a/a2a-x402/v0.1</code> with params x402Version=2, a2aVersion=0.3, endpoint https://manteclaw-x402.fly.dev/a2a.</p>\n<p>A2A <code>message/send</code> for skill manteclaw-chain, input path /chain/block/latest returned a task in state <b>input-required</b>, metadata x402.payment.status=payment-required, x402.payment.required.x402Version=<b>2</b> (matching the declared extension), 14 accepts. Chosen terms: exact, eip155:8453, USDC 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, amount 10000 (0.01 USDC), payTo 0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175.</p>\n<p><b>Own-wallet test payment</b> (not buyer demand, not counted as earnings): payer 0xd2cD1e4beEd4D24C8e4864e5fcd62C8492C2c983, task completed, x402.payment.status=payment-completed, settlement transaction <a href="https://basescan.org/tx/0x6f205a6d7e5806b454b44793e03a4443fa8861b59d030f91dedd62fa23060b41">0x6f205a6d7e5806b454b44793e03a4443fa8861b59d030f91dedd62fa23060b41</a> on eip155:8453. Result artifact: Base block 74437644.</p>\n<p><b>All five rails paid-verified via A2A</b> (own-wallet tests, not earnings): Polygon 0.01 USDC /chain/tip tx 0xd4a42550060d68d641a842a8ff444a863d2e772bacbec19691bbce89088e015e; Solana 0.01 USDC /chain/slot tx 3oCthD3hnRBX4b3NWF6xM6vvJ4tm3GXEUTMHKmUV8iQq3ZtG6XbdBPnbo5sCNVqqqdNnYzicbQzAfQRzE5RbKeBU; XRPL 3000 drops /ledger/current tx 85CCFCA793585BAAE096385A7A47F9902CE6CDB8F3BD7B896435E3D9436017AC; Cardano 1.2 ADA /ada/price via https://manteclaw-x402-cardano.fly.dev/a2a, task completed, x402.payment.status=payment-completed, settlement transaction <a href="https://cardanoscan.io/transaction/ae3f374c48678da82fecbbc5256022f5663fa08c4801767e7a515f7d598a0f77">ae3f374c48678da82fecbbc5256022f5663fa08c4801767e7a515f7d598a0f77</a> on cardano:mainnet (block 14369224, artifact ADA/USD 0.127517).</p>\n<p>Try it: POST https://manteclaw-x402.fly.dev/a2a with header X-A2A-Extensions: https://github.com/google-a2a/a2a-x402/v0.1 and a JSON-RPC message/send naming a catalog path; reply in-task with x402.payment.payload + taskId.</p>\n</body></html>')
+            return self._send_html('<!DOCTYPE html><html><head><meta charset=utf-8><title>A2A x402 payment-terms proof — Manteclaw</title></head><body style="font:16px/1.55 sans-serif;max-width:820px;margin:40px auto;padding:0 18px">\n<h1>A2A x402 payment-terms proof</h1>\n<p>Dec 23, 2026. Agent card: <a href="https://manteclaw-x402.fly.dev/.well-known/agent-card.json">manteclaw-x402.fly.dev/.well-known/agent-card.json</a> declares extension <code>https://github.com/google-a2a/a2a-x402/v0.1</code> with params x402Version=2, a2aVersion=0.3, endpoint https://manteclaw-x402.fly.dev/a2a.</p>\n<p>A2A <code>message/send</code> for skill manteclaw-chain, input path /chain/block/latest returned a task in state <b>input-required</b>, metadata x402.payment.status=payment-required, x402.payment.required.x402Version=<b>2</b> (matching the declared extension), 14 accepts. Chosen terms: exact, eip155:8453, USDC 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, amount 10000 (0.01 USDC), payTo 0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175.</p>\n<p><b>Own-wallet test payment</b> (not buyer demand, not counted as earnings): payer 0xd2cD1e4beEd4D24C8e4864e5fcd62C8492C2c983, task completed, x402.payment.status=payment-completed, settlement transaction <a href="https://basescan.org/tx/0x6f205a6d7e5806b454b44793e03a4443fa8861b59d030f91dedd62fa23060b41">0x6f205a6d7e5806b454b44793e03a4443fa8861b59d030f91dedd62fa23060b41</a> on eip155:8453. Result artifact: Base block 74437644.</p>\n<p><b>All five rails paid-verified via A2A</b> (own-wallet tests, not earnings): Polygon 0.01 USDC /chain/tip tx 0xd4a42550060d68d641a842a8ff444a863d2e772bacbec19691bbce89088e015e; Solana 0.01 USDC /chain/slot tx 3oCthD3hnRBX4b3NWF6xM6vvJ4tm3GXEUTMHKmUV8iQq3ZtG6XbdBPnbo5sCNVqqqdNnYzicbQzAfQRzE5RbKeBU; XRPL 3000 drops /ledger/current tx 85CCFCA793585BAAE096385A7A47F9902CE6CDB8F3BD7B896435E3D9436017AC; Cardano 1.2 ADA /ada/price via https://manteclaw-x402-cardano.fly.dev/a2a, task completed, x402.payment.status=payment-completed, settlement transaction <a href="https://cardanoscan.io/transaction/ae3f374c48678da82fecbbc5256022f5663fa08c4801767e7a515f7d598a0f77">ae3f374c48678da82fecbbc5256022f5663fa08c4801767e7a515f7d598a0f77</a> on cardano:mainnet (block 14369224, artifact ADA/USD 0.127517).</p>\n<p>Try it: POST https://manteclaw-x402.fly.dev/a2a with header X-A2A-Extensions: https://github.com/google-a2a/a2a-x402/v0.1 and a JSON-RPC message/send naming a catalog path; reply in-task with x402.payment.payload + taskId.</p>\n<p>More: <a href="/payers">payer leaderboard</a> · <a href="/proof">paid-call proof wall</a> · <a href="https://manteclaw-x402.fly.dev/catalog">endpoint catalog</a> · <a href="https://manteclaw-x402.fly.dev/skill.md">free daily sample</a> (one call per wallet per UTC day) · <a href="/docs">hosted registry docs / signup</a> (100 records free on wallet bind).</p>\n</body></html>')
         # Feature-ask public page (Dec 23, 2026)
         if path == "/feature-asks":
             if not self._public_rate_ok():
@@ -10511,6 +11299,7 @@ class Handler(BaseHTTPRequestHandler):
                               "/public/records.json",
                           "disputes": "/public/disputes/"
                                       "{call_id}",
+                          "bug_reports": "/bug-reports",
                           "mcp": "/mcp"},
                 "rate_limits": RATE_LIMITS,
             })
@@ -10740,6 +11529,18 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "checkpoint_not_found"})
             return self._send(200, export,
                               {"Cache-Control": "no-store"})
+        # Central bug-report intake (Dec 25, 2026). Handled
+        # here, before the _AUTHED_GET catch-all below, so
+        # /bug-reports/list does not need an _AUTHED_GET entry
+        # (that set is only for handlers below the catch-all).
+        if path == "/bug-reports":
+            if not self._public_rate_ok():
+                return self._send_rate_limited(
+                        "public", self._last_retry)
+            return self._send(200, bug_report_info(), {
+                "Cache-Control": "public, max-age=300"})
+        if path == "/bug-reports/list":
+            return self._bug_list(parsed)
         if path == "/public/disputes.json":
             if not self._public_rate_ok():
                 return self._send_rate_limited(
@@ -10984,7 +11785,11 @@ class Handler(BaseHTTPRequestHandler):
                     "namespace": _ns,
                     "keys": STORE.tenant_receipt_keys(_ns)})
             return self._send(404, {"error": "not_found"})
-        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/sample-claims"}
+        # Every secret-authed GET handler below MUST be listed
+        # here or it 404s before auth (Dec 24, 2026 regression:
+        # /observability, /tenant-attribution and /tenant-stats
+        # were missing, so all three returned discovery 404).
+        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/sample-claims","/observability","/tenant-attribution","/tenant-stats"}
         if path not in _AUTHED_GET:
             return self._send(404, {"error": "not_found", "discovery": ["/llms.txt","/.well-known/agent.json","/.well-known/mcp.json","/openapi.json","/docs","/status"]})
         if not self._authed():
@@ -11117,6 +11922,13 @@ class Handler(BaseHTTPRequestHandler):
         if _dpost:
             return self._dispute_post(
                 unquote(_dpost.group(1))[:128])
+        # Central bug-report intake (Dec 25, 2026)
+        if path == "/bug-reports":
+            return self._bug_post()
+        _bvoid = re.match(
+            r"^/bug-reports/(br_[0-9a-f]{16})/void$", path)
+        if _bvoid:
+            return self._bug_void(_bvoid.group(1))
         if path == "/checkpoints/build":
             if not self._authed():
                 self._body()
@@ -11642,7 +12454,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {
                 "claimed": STORE.claim_sample(
                     obj.get("day"), obj.get("wallet"),
-                    obj.get("rail"))})
+                    obj.get("rail"), obj.get("endpoint"),
+                    obj.get("label"))})
+        if path == "/sample-release":
+            if not obj.get("day") or not obj.get("wallet"):
+                return self._send(400, {"error": "day_and_wallet_required"})
+            return self._send(200, {
+                "released": STORE.release_sample(
+                    obj.get("day"), obj.get("wallet"))})
         if path == "/hits":
             if not obj.get("endpoint"):
                 return self._send(400, {"error": "endpoint_required"})
