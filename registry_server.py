@@ -34,7 +34,13 @@ Endpoints (JSON in/out):
   GET  /  and  /receipts/lookup    -> public receipt lookup page
        (HTML, no auth; read-only, Dec 22, 2026)
   GET  /public/counts              -> per-rail + total call counts
-       (no auth; aggregates only, no payer data)
+       (no auth; aggregates only, no payer data). Units
+       stated in-band (Dec 26, 2026): settled/receipts =
+       unique settlement records deduped by fingerprint;
+       wallets/wallet_days/demand_wallet_days distinct
+       payer units with payer_coverage; operator flag
+       moves demand only, never settlement count
+       (offline dedup test: test_counts_dedup.py).
   GET  /uptime                     -> public status page: all five
        rails + this registry, live health probes cached 60s
        (no auth; Dec 23, 2026). JSON twin: GET /uptime.json
@@ -139,7 +145,9 @@ Endpoints (JSON in/out):
   GET  /v1/tenants/{ns}/recovery?fingerprint= -> tenant-authed
        brief response-body retention (body capped, SHA-256
        hash, 24h TTL, own namespace only) for timed-out
-       client recovery.
+       client recovery. Carries artifact_identity:
+       original_order_id/original_call_id +
+       expected_content_digest (Dec 26, 2026).
   POST /public/tenants/{ns}/verify also accepts
        payment_response / expected and returns separate
        signature vs confirmed-payment checks (chain/tx/amount/
@@ -1583,13 +1591,21 @@ def anchoring_status(cp):
             + ". Detached .ots proofs in upgraded_proofs; "
               "verify against the Bitcoin block header with "
               "a standard OTS client.")
-    else:
+    elif ots.get("status") in ("pending", "submitted"):
         ots_note = (
             "Pending calendar attestation is not Bitcoin "
             "anchoring; that exists only after upgrade + "
             "verification against a Bitcoin block header "
             "(standard OTS client). This checkpoint is "
             "still pending.")
+    else:
+        ots_note = (
+            "Not submitted to OpenTimestamps: no calendar "
+            "attestation and no Bitcoin anchoring for "
+            "this checkpoint (checkpoints #1-#3 are "
+            "Bitcoin-anchored, #4 OTS pending; later "
+            "checkpoints are not submitted until "
+            "separately approved/upgraded).")
     if base.get("status") == "anchored":
         base_note = base.get("note") or (
             "Base-anchored: payload_ascii carried as "
@@ -1966,6 +1982,82 @@ def _reference_value(text):
         return obj if isinstance(obj, dict) else text
     except Exception:
         return text
+
+
+
+COUNTS_UNITS = {
+    "exercised": "unique attempt fingerprints (records, "
+                 "not wallets)",
+    "settled": "unique settlement records, deduped by "
+               "payment fingerprint (records, not wallets "
+               "or wallet-days)",
+    "receipts_issued": "unique settlement records (same "
+                       "unit as settled)",
+    "wallets": "distinct payer wallets among settled "
+               "records that carry a payer (records "
+               "without a payer are excluded, never "
+               "estimated; see payer_coverage)",
+    "wallet_days": "distinct (payer wallet, UTC day) pairs "
+                   "among settled records that carry a "
+                   "payer",
+    "demand_wallet_days": "wallet_days excluding "
+                          "operator-flagged settlements; "
+                          "the operator flag moves demand "
+                          "only, never the settlement "
+                          "count",
+    "receipts_verified": "null: not observable here",
+}
+
+
+def dedup_count_units(rows):
+    """Offline dedup/count-unit semantics (arquia f0262257,
+    Dec 26, 2026). Rows: dicts with fingerprint (or id),
+    payer/wallet, ts/day, optional operator flag. Duplicate
+    imports (same fingerprint) count once. Returns input
+    count, unique settlements, wallets, wallet-days and
+    demand wallet-days (operator-flagged excluded from
+    demand only; settlement count unchanged)."""
+    rows = list(rows or [])
+    seen = {}
+    for r in rows:
+        key = str(r.get("fingerprint") or r.get("id")
+                  or r.get("call_id") or "")
+        if key and key not in seen:
+            seen[key] = r
+    uniq = list(seen.values())
+    wallets, wallet_days, demand_days = set(), set(), set()
+    with_payer = 0
+    for r in uniq:
+        wallet = str(r.get("payer") or r.get("wallet")
+                     or "").strip().lower()
+        if not wallet:
+            continue
+        with_payer += 1
+        wallets.add(wallet)
+        day = r.get("day")
+        if not day:
+            e = _epoch_of(r.get("ts")
+                          or r.get("settlement_time"))
+            day = (datetime.fromtimestamp(
+                e, tz=timezone.utc).strftime("%Y-%m-%d")
+                if e is not None else None)
+        if day:
+            wallet_days.add((wallet, str(day)))
+            if not r.get("operator"):
+                demand_days.add((wallet, str(day)))
+    return {
+        "inputs": len(rows),
+        "unique_settlements": len(uniq),
+        "duplicates_dropped": len(rows) - len(uniq),
+        "wallets": len(wallets),
+        "wallet_days": len(wallet_days),
+        "demand_wallet_days": len(demand_days),
+        "operator_settlements": sum(
+            1 for r in uniq if r.get("operator")),
+        "records_with_payer": with_payer,
+        "payer_coverage": (f"{with_payer}/{len(uniq)}"
+                           if uniq else "0/0"),
+    }
 
 
 class Store:
@@ -2702,20 +2794,35 @@ class Store:
         windows = (("last_24h", 86400), ("last_7d", 7 * 86400),
                    ("last_30d", 30 * 86400), ("all_time", None))
         attempts = self.attempts_map(rail)
-        records = self.settlements(rail)
+        with self._lock:
+            records = [
+                {"fingerprint": r[0], "ts": r[1],
+                 "payer": r[2]}
+                for r in self._db.execute(
+                    "SELECT fingerprint, ts, payer FROM"
+                    " records WHERE rail=?", (rail,))]
         out = {}
         for name, span in windows:
             cutoff = None if span is None else now - span
             ex = sum(1 for e in attempts.values()
                      if cutoff is None or e >= cutoff)
-            st = 0
+            in_window = []
             for rec in records:
                 e = _epoch_of(rec.get("ts"))
-                if cutoff is None or (e is not None and e >= cutoff):
-                    st += 1
+                if cutoff is None or (e is not None
+                                      and e >= cutoff):
+                    in_window.append(rec)
+            units = dedup_count_units(in_window)
+            st = units["unique_settlements"]
             out[name] = {
                 "exercised": ex, "settled": st,
-                "receipts_issued": st, "receipts_verified": None,
+                "receipts_issued": st,
+                "receipts_verified": None,
+                "wallets": units["wallets"],
+                "wallet_days": units["wallet_days"],
+                "demand_wallet_days":
+                    units["demand_wallet_days"],
+                "payer_coverage": units["payer_coverage"],
             }
         return out
 
@@ -3062,22 +3169,36 @@ class Store:
             attempts = [r[0] for r in self._db.execute(
                 "SELECT epoch FROM tenant_attempts WHERE tenant=?",
                 (tenant,)).fetchall()]
-            records = [r[0] for r in self._db.execute(
-                "SELECT ts FROM tenant_records WHERE tenant=?",
-                (tenant,)).fetchall()]
+            records = [
+                {"fingerprint": r[0], "ts": r[1],
+                 "payer": r[2]}
+                for r in self._db.execute(
+                    "SELECT fingerprint, ts, payer FROM"
+                    " tenant_records WHERE tenant=?",
+                    (tenant,)).fetchall()]
         out = {}
         for name, span in windows:
             cutoff = None if span is None else now - span
             ex = sum(1 for e in attempts
                      if cutoff is None or e >= cutoff)
-            st = 0
-            for ts in records:
-                e = _epoch_of(ts)
-                if cutoff is None or (e is not None and e >= cutoff):
-                    st += 1
+            in_window = []
+            for rec in records:
+                e = _epoch_of(rec.get("ts"))
+                if cutoff is None or (e is not None
+                                      and e >= cutoff):
+                    in_window.append(rec)
+            units = dedup_count_units(in_window)
+            st = units["unique_settlements"]
             out[name] = {"exercised": ex, "settled": st,
                          "receipts_issued": st,
-                         "receipts_verified": None}
+                         "receipts_verified": None,
+                         "wallets": units["wallets"],
+                         "wallet_days":
+                             units["wallet_days"],
+                         "demand_wallet_days":
+                             units["demand_wallet_days"],
+                         "payer_coverage":
+                             units["payer_coverage"]}
         return out
 
     TOPUP_PRICE_ATOMIC = "1000000"  # $1.00 USDC per 1,000 records
@@ -3966,8 +4087,46 @@ class Store:
             body = json.loads(row[0])
         except Exception:
             body = row[0]
+        # Recovered-artifact identity (Bunny rpl_NJ4N_5R6guKs):
+        # original order/call id + expected content digest, so
+        # a recovered artifact can be matched to the original
+        # order and checked byte-for-byte, not just trusted.
+        call_id = None
+        if isinstance(body, dict):
+            call_id = body.get("call_id") or body.get(
+                "original_order_id")
+        with self._lock:
+            rec = self._db.execute(
+                "SELECT call_id FROM tenant_records WHERE"
+                " tenant=? AND (fingerprint=? OR call_id=?)"
+                " LIMIT 1",
+                (tenant, str(fingerprint)[:512],
+                 str(fingerprint)[:512])).fetchone()
+        if rec and rec[0]:
+            call_id = rec[0]
+        identity = {
+            "original_order_id": call_id,
+            "original_call_id": call_id,
+            "expected_content_digest": row[1],
+            "digest_algorithm": "sha256",
+            "digest_scope": "SHA-256 of the canonical "
+                            "retained body (JSON, sorted "
+                            "keys, compact separators, "
+                            "capped at retention cap); "
+                            "recompute over body in that "
+                            "form and compare before use",
+            "identity_rule": "recovered artifact identity "
+                             "= original_order_id + "
+                             "expected_content_digest; "
+                             "both must match the "
+                             "original order",
+        }
         return {"namespace": tenant,
                 "fingerprint": str(fingerprint),
+                "original_order_id": call_id,
+                "original_call_id": call_id,
+                "expected_content_digest": row[1],
+                "artifact_identity": identity,
                 "body": body, "body_hash": row[1],
                 "body_hash_algorithm": "sha256",
                 "stored_at": _iso_of(row[2]),
@@ -4112,9 +4271,22 @@ class Store:
         for name in ("last_24h", "last_7d", "last_30d", "all_time"):
             total[name] = {
                 k: sum(per[r][name][k] for r in rails)
-                for k in ("exercised", "settled", "receipts_issued")}
+                for k in ("exercised", "settled",
+                          "receipts_issued", "wallets",
+                          "wallet_days",
+                          "demand_wallet_days")}
             total[name]["receipts_verified"] = None
-        return {"rails": per, "total": total}
+            _cov = sum(int(per[r][name]
+                           ["payer_coverage"].split("/")[0])
+                       for r in rails)
+            total[name]["payer_coverage"] = (
+                str(_cov) + "/" + str(total[name]["settled"]))
+        return {"rails": per, "total": total,
+                "units": dict(COUNTS_UNITS),
+                "total_units_note": "total wallets/"
+                "wallet_days sum the per-rail distinct "
+                "counts, so a wallet active on two rails "
+                "counts once per rail in the total."}
 
     def public_tenant_badge(self, namespace):
         """Live public facts behind a seller badge / verify page
@@ -5875,7 +6047,7 @@ def recover_address(message, signature_hex):
 
 
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
-SERVICE_VERSION = "2026-12-25.26"
+SERVICE_VERSION = "2026-12-26.27"
 STARTED_EPOCH = time.time()
 
 
