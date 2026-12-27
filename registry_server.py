@@ -400,6 +400,17 @@ def ed25519_verify(public_key, signature, message):
         R = _ed_decode(signature[:32])
         if A is None or R is None:
             return False
+        # Strict verifier: reject small-order A/R ([8]P ==
+        # identity) and x=0 with sign bit set. Cofactorless
+        # verification under a weak/small-order tenant key is
+        # forgeable without the private key.
+        if (A[0] == 0 and public_key[31] >> 7) or \
+                (R[0] == 0 and signature[31] >> 7):
+            return False
+        _ident = (0, 1, 1, 0)
+        if _ed_equal(_ed_mul(_ed_ext(A), 8), _ident) or \
+                _ed_equal(_ed_mul(_ed_ext(R), 8), _ident):
+            return False
         S = int.from_bytes(signature[32:], "little")
         if S >= _ED_L:
             return False
@@ -414,9 +425,23 @@ def ed25519_verify(public_key, signature, message):
         return False
 
 
+def ed25519_public_key_strict(public_key):
+    """True iff a registrable tenant key: canonical prime-order
+    point (not small-order/weak)."""
+    try:
+        if len(public_key) != 32:
+            return False
+        A = _ed_decode(public_key)
+        if A is None or (A[0] == 0 and public_key[31] >> 7):
+            return False
+        return not _ed_equal(_ed_mul(_ed_ext(A), 8), (0, 1, 1, 0))
+    except Exception:
+        return False
+
+
 def _b64_any(value):
     """Decode standard or urlsafe base64, padding optional."""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) > 16384:
         return None
     s = value.strip().replace("-", "+").replace("_", "/")
     s += "=" * (-len(s) % 4)
@@ -535,19 +560,51 @@ _EVM_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 def ckpt_canonical(obj):
     """Canonical JSON bytes; floats rejected so 1.0 vs 1 can never
     split a leaf/entry hash."""
-    def check(o):
+    def check(o, _depth=0):
+        if _depth > 64:
+            raise ValueError("nested too deeply")
         if isinstance(o, float):
             raise ValueError("float not allowed in canonical form")
         if isinstance(o, dict):
             for v in o.values():
-                check(v)
+                check(v, _depth + 1)
         elif isinstance(o, (list, tuple)):
             for v in o:
-                check(v)
+                check(v, _depth + 1)
     check(obj)
     return json.dumps(obj, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False).encode("utf-8")
 
+
+
+def _json_too_deep(text, limit=128):
+    """Iterative bracket-depth scan (string/escape aware) so
+    deeply nested JSON is refused before the recursive parser
+    can exhaust the C stack (RecursionError is not reliably
+    raised by the C scanner)."""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8", "replace")
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
 
 def ckpt_strict_loads(raw):
     """Parse JSON rejecting duplicate keys (parse-ambiguity gate)."""
@@ -558,8 +615,13 @@ def ckpt_strict_loads(raw):
                 raise ValueError(f"duplicate JSON key: {k!r}")
             obj[k] = v
         return obj
-    return json.loads(raw.decode("utf-8"),
-                      object_pairs_hook=no_dupes)
+    if _json_too_deep(raw):
+        raise ValueError("JSON nested too deeply")
+    try:
+        return json.loads(raw.decode("utf-8"),
+                          object_pairs_hook=no_dupes)
+    except RecursionError:
+        raise ValueError("JSON nested too deeply")
 
 
 def ckpt_leaf(row):
@@ -1063,7 +1125,9 @@ def _finality_post(url, payload, timeout=6):
                          "User-Agent": "manteclaw-registry/1.0",
                          "Accept-Encoding": "gzip"})
             with urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
+                raw = resp.read(1048577)
+                if len(raw) > 1048576:
+                    raise ValueError("RPC response too large")
                 if resp.headers.get(
                         "Content-Encoding") == "gzip":
                     raw = gzip.decompress(raw)
@@ -1084,8 +1148,159 @@ def _fin(status, detail, block=None, block_hash=None):
             "block_hash": block_hash}
 
 
+
+_TRANSFER_TOPIC = ("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4"
+                   "a11628f55a4df523b3ef")
+
+
+def _expected_amount(expected):
+    try:
+        v = (expected or {}).get("amount")
+        return int(str(v)) if v is not None else None
+    except Exception:
+        return None
+
+
+def _evm_payment_match(receipt, tx, expected):
+    """True/False/None: does this EVM tx pay expected amount of
+    expected asset to expected pay_to (from expected payer when
+    known)? None = expected fields insufficient to check."""
+    if not expected:
+        return None
+    pay_to = str(expected.get("pay_to") or "").lower()
+    amount = _expected_amount(expected)
+    if not re.fullmatch(r"0x[0-9a-f]{40}", pay_to) or amount is None:
+        return None
+    payer = str(expected.get("payer") or "").lower()
+    asset = str(expected.get("asset") or "").lower()
+    if re.fullmatch(r"0x[0-9a-f]{40}", asset):
+        for log in receipt.get("logs") or []:
+            topics = [str(t).lower() for t in log.get("topics") or []]
+            if str(log.get("address") or "").lower() != asset:
+                continue
+            if len(topics) < 3 or topics[0] != _TRANSFER_TOPIC:
+                continue
+            if topics[2][-40:] != pay_to[2:]:
+                continue
+            if re.fullmatch(r"0x[0-9a-f]{40}", payer) \
+                    and topics[1][-40:] != payer[2:]:
+                continue
+            try:
+                if int(log.get("data") or "0x0", 16) == amount:
+                    return True
+            except Exception:
+                continue
+        return False
+    if not tx:
+        return None
+    try:
+        ok = (str(tx.get("to") or "").lower() == pay_to
+              and int(tx.get("value") or "0x0", 16) == amount)
+    except Exception:
+        return False
+    if ok and re.fullmatch(r"0x[0-9a-f]{40}", payer):
+        ok = str(tx.get("from") or "").lower() == payer
+    return ok
+
+
+def _xrpl_payment_match(result, expected):
+    if not expected:
+        return None
+    pay_to = str(expected.get("pay_to") or "")
+    amount = _expected_amount(expected)
+    if not pay_to or amount is None:
+        return None
+    if result.get("Destination") != pay_to:
+        return False
+    payer = str(expected.get("payer") or "")
+    if payer and result.get("Account") != payer:
+        return False
+    delivered = result.get("delivered_amount",
+                           result.get("Amount"))
+    asset = str(expected.get("asset") or "")
+    try:
+        if isinstance(delivered, dict):
+            # Issued currency: value is decimal, not atomic drops;
+            # only compare when asset names the currency.
+            if asset and delivered.get("currency") != asset:
+                return False
+            return int(float(delivered.get("value"))) == amount \
+                if asset else None
+        return int(delivered) == amount
+    except Exception:
+        return False
+
+
+def _solana_payment_match(tx, expected):
+    if not expected or not tx:
+        return None
+    pay_to = str(expected.get("pay_to") or "")
+    amount = _expected_amount(expected)
+    if not pay_to or amount is None:
+        return None
+    meta = tx.get("meta") or {}
+    asset = str(expected.get("asset") or "")
+    payer = str(expected.get("payer") or "")
+    if asset:
+        def bal(rows):
+            out = {}
+            for r in rows or []:
+                if r.get("mint") == asset:
+                    out[r.get("owner")] = int(
+                        (r.get("uiTokenAmount") or {}).get(
+                            "amount") or 0)
+            return out
+        pre, post = bal(meta.get("preTokenBalances")), \
+            bal(meta.get("postTokenBalances"))
+        if pay_to not in post and pay_to not in pre:
+            return False
+        if post.get(pay_to, 0) - pre.get(pay_to, 0) != amount:
+            return False
+        if payer:
+            return pre.get(payer, 0) - post.get(payer, 0) == amount
+        return True
+    keys = [k.get("pubkey") if isinstance(k, dict) else k
+            for k in ((tx.get("transaction") or {}).get(
+                "message") or {}).get("accountKeys") or []]
+    if pay_to not in keys:
+        return False
+    i = keys.index(pay_to)
+    try:
+        return (meta["postBalances"][i]
+                - meta["preBalances"][i]) == amount
+    except Exception:
+        return None
+
+
+def _cardano_payment_match(row, expected):
+    if not expected:
+        return None
+    pay_to = str(expected.get("pay_to") or "")
+    amount = _expected_amount(expected)
+    outputs = row.get("outputs") if isinstance(row, dict) else None
+    if not pay_to or amount is None or not isinstance(outputs, list):
+        return None
+    for o in outputs:
+        if not isinstance(o, dict):
+            continue
+        addr = o.get("payment_addr") or o.get("address") or ""
+        if isinstance(addr, dict):
+            addr = addr.get("bech32") or ""
+        if addr != pay_to:
+            continue
+        val = o.get("value")
+        lovelace = val.get("lovelace") if isinstance(val, dict) \
+            else val
+        try:
+            if int(lovelace) == amount:
+                return True
+        except Exception:
+            continue
+    return False
+
 def check_finality(rail, settlement_hash, prior_block=None,
-                   prior_block_hash=None, transport=None):
+                   prior_block_hash=None, transport=None,
+                   expected=None):
     """One chain check. Returns {status, detail, block,
     block_hash}; status in FINALITY_STATES. Never raises."""
     h = str(settlement_hash or "").strip()
@@ -1112,6 +1327,22 @@ def check_finality(rail, settlement_hash, prior_block=None,
             if receipt.get("status") == "0x0":
                 return _fin("unknown", "tx_failed_on_chain",
                             block, block_hash)
+            _pm = None
+            if expected:
+                _tx = None
+                try:
+                    _tx = (_finality_rpc(rail, {
+                        "jsonrpc": "2.0", "id": 3,
+                        "method": "eth_getTransactionByHash",
+                        "params": [h]}, transport)
+                        .get("result"))
+                except Exception:
+                    _tx = None
+                _pm = _evm_payment_match(receipt, _tx, expected)
+                if _pm is False:
+                    return _fin("unknown",
+                                "payment_fields_mismatch",
+                                block, block_hash)
             reincluded = bool(prior_block_hash and block_hash
                               and prior_block_hash.lower()
                               != block_hash.lower())
@@ -1129,12 +1360,18 @@ def check_finality(rail, settlement_hash, prior_block=None,
                 return _fin("finalized",
                             "receipt_block_<=_finalized_block_tag"
                             + ("_after_reorg_reinclusion"
-                               if reincluded else ""),
+                               if reincluded else "")
+                            + ("_payment_fields_verified"
+                               if _pm else
+                               "_payment_fields_unverified"),
                             block, block_hash)
             return _fin("observed",
                         "receipt_seen_not_yet_finalized"
                         + ("_after_reorg_reinclusion"
-                           if reincluded else ""),
+                           if reincluded else "")
+                        + ("_payment_fields_verified"
+                           if _pm else
+                           "_payment_fields_unverified"),
                         block, block_hash)
         if rail == "solana":
             if not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,88}", h):
@@ -1150,14 +1387,32 @@ def check_finality(rail, settlement_hash, prior_block=None,
             if st.get("err"):
                 return _fin("unknown", "tx_failed_on_chain",
                             st.get("slot"))
+            _pm = None
+            if expected:
+                try:
+                    _tx = (_finality_rpc(rail, {
+                        "jsonrpc": "2.0", "id": 2,
+                        "method": "getTransaction",
+                        "params": [h, {"encoding": "jsonParsed",
+                                       "maxSupportedTransactionVersion": 0}]},
+                        transport).get("result"))
+                except Exception:
+                    _tx = None
+                _pm = _solana_payment_match(_tx, expected)
+                if _pm is False:
+                    return _fin("unknown",
+                                "payment_fields_mismatch",
+                                st.get("slot"))
+            _sfx = ("_payment_fields_verified" if _pm else
+                    "_payment_fields_unverified")
             if st.get("confirmationStatus") == "finalized":
                 return _fin("finalized",
-                            "solana_confirmation_status_finalized",
-                            st.get("slot"))
+                            "solana_confirmation_status_finalized"
+                            + _sfx, st.get("slot"))
             return _fin("observed",
                         "solana_confirmation_status_"
                         + str(st.get("confirmationStatus")
-                              or "processed"),
+                              or "processed") + _sfx,
                         st.get("slot"))
         if rail == "xrpl":
             if not re.fullmatch(r"[0-9a-fA-F]{64}", h):
@@ -1172,10 +1427,18 @@ def check_finality(rail, settlement_hash, prior_block=None,
                 if result.get("error") not in (None, "txnNotFound"):
                     return _fin("unknown", "rpc_unavailable")
                 return _fin(*absent)
-            if result.get("validated"):
-                return _fin("finalized", "xrpl_validated_ledger",
+            _pm = _xrpl_payment_match(result, expected)
+            if _pm is False:
+                return _fin("unknown", "payment_fields_mismatch",
                             result.get("ledger_index"))
-            return _fin("observed", "xrpl_tx_not_yet_validated",
+            _sfx = ("_payment_fields_verified" if _pm else
+                    "_payment_fields_unverified")
+            if result.get("validated"):
+                return _fin("finalized",
+                            "xrpl_validated_ledger" + _sfx,
+                            result.get("ledger_index"))
+            return _fin("observed",
+                        "xrpl_tx_not_yet_validated" + _sfx,
                         result.get("ledger_index"))
         # cardano via Koios (public, no key)
         if not re.fullmatch(r"[0-9a-fA-F]{64}", h):
@@ -1201,13 +1464,19 @@ def check_finality(rail, settlement_hash, prior_block=None,
                     "observed",
                     "cardano_seen_confirmations_unknown",
                     rows[0].get("block_height"))
+        _pm = _cardano_payment_match(rows[0], expected)
+        if _pm is False:
+            return _fin("unknown", "payment_fields_mismatch",
+                        rows[0].get("block_height"))
+        _sfx = ("_payment_fields_verified" if _pm else
+                "_payment_fields_unverified")
         conf = conf or 0
         if conf >= _CARDANO_FINALITY_CONFIRMATIONS:
             return _fin("finalized",
-                        f"cardano_confirmations_{conf}>=2160",
+                        f"cardano_confirmations_{conf}>=2160" + _sfx,
                         rows[0].get("block_height"))
         return _fin("observed",
-                    f"cardano_confirmations_{conf}<2160",
+                    f"cardano_confirmations_{conf}<2160" + _sfx,
                     rows[0].get("block_height"))
     except Exception:
         return _fin("unknown", "rpc_unavailable")
@@ -1546,6 +1815,10 @@ class Store:
             " message TEXT, expires_epoch REAL,"
             " used INTEGER DEFAULT 0)")
         self._db.execute(
+            "CREATE TABLE IF NOT EXISTS dataset_payment_challenges ("
+            " nonce TEXT PRIMARY KEY, resource TEXT,"
+            " expires_epoch REAL, used INTEGER DEFAULT 0)")
+        self._db.execute(
             "CREATE TABLE IF NOT EXISTS dataset_downloads ("
             " payer TEXT, week TEXT, count INTEGER,"
             " PRIMARY KEY (payer, week))")
@@ -1805,7 +2078,10 @@ class Store:
                 " finality_block_hash, finality_transitions"
                 " FROM records"
                 " WHERE fingerprint=? OR call_id=? OR settlement_hash=?"
-                " LIMIT 1", (key, key, key)).fetchone()
+                " LIMIT 3", (key, key, key)).fetchall()
+        if row and len({r[0] for r in row}) > 1:
+            return None  # ambiguous key: fail closed
+        row = row[0] if row else None
         if not row:
             FALLBACK_LOOKUP_COUNTS["miss"] += 1
             return None
@@ -2122,8 +2398,11 @@ class Store:
         th = hashlib.sha256(presented.encode()).hexdigest()
         with self._lock:
             row = self._db.execute(
-                "SELECT namespace, expires_epoch"
-                " FROM tenant_sessions WHERE token_hash=?",
+                "SELECT s.namespace, s.expires_epoch"
+                " FROM tenant_sessions s JOIN tenants t"
+                " ON t.namespace=s.namespace"
+                " WHERE s.token_hash=?"
+                " AND COALESCE(t.disabled,0)=0",
                 (th,)).fetchone()
         return bool(row and row[0] == namespace
                     and row[1] > time.time())
@@ -2212,10 +2491,13 @@ class Store:
                 " finality_block_hash, finality_transitions"
                 " FROM tenant_records"
                 " WHERE tenant=? AND (fingerprint=? OR call_id=?"
-                " OR settlement_hash=?) LIMIT 1",
-                (tenant, key, key, key)).fetchone()
+                " OR settlement_hash=?) LIMIT 3",
+                (tenant, key, key, key)).fetchall()
         if not row:
             return None
+        if len({r[0] for r in row}) > 1:
+            return "ambiguous"
+        row = row[0]
         if payer is not None and (
                 not row[7]
                 or row[7].lower() != str(payer).lower()):
@@ -2535,6 +2817,39 @@ class Store:
             self._db.commit()
             return cur.rowcount > 0
 
+    DATASET_CHALLENGE_TTL_SECONDS = 600
+
+    def create_dataset_challenge(self, resource):
+        """Single-use EIP-3009 nonce bound to this dataset
+        resource (kind+week). Without it a signed $4
+        authorization for one drop could be presented for
+        another (the authorization binds only from/to/value/
+        validity/nonce)."""
+        nonce = "0x" + _secrets.token_hex(32)
+        expires = time.time() + self.DATASET_CHALLENGE_TTL_SECONDS
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM dataset_payment_challenges"
+                " WHERE expires_epoch<?", (time.time(),))
+            self._db.execute(
+                "INSERT INTO dataset_payment_challenges"
+                " (nonce, resource, expires_epoch, used)"
+                " VALUES (?,?,?,0)", (nonce, resource, expires))
+            self._db.commit()
+        return nonce, expires
+
+    def consume_dataset_challenge(self, resource, nonce):
+        if not isinstance(nonce, str):
+            return False
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE dataset_payment_challenges SET used=1"
+                " WHERE nonce=? AND resource=? AND used=0"
+                " AND expires_epoch>?",
+                (nonce.lower(), resource, time.time()))
+            self._db.commit()
+            return cur.rowcount == 1
+
     def dataset_fail_payment(self, fingerprint):
         with self._lock:
             self._db.execute(
@@ -2755,7 +3070,12 @@ class Store:
                 verdict["reason"] = "key_not_registered"; verdict["error_class"] = "unknown_key"
                 verdict["key_id"] = want
                 return verdict
-        message = canonical_receipt(receipt)
+        try:
+            message = canonical_receipt(receipt)
+        except Exception:
+            verdict["reason"] = "receipt_not_canonicalisable"
+            verdict["error_class"] = "malformed"
+            return verdict
         for k in keys:
             pub = _b64_any(k["public_key"]) or b""
             if ed25519_verify(pub, sig, message):
@@ -2868,6 +3188,9 @@ class Store:
         return True
 
     def get_payer_leaderboard(self):
+        # Public surface: payer correlation redacted on read
+        # (stored snapshot may carry truncated payers from the
+        # digest push; they no longer leave the server).
         with self._lock:
             row = self._db.execute(
                 "SELECT payload, updated_epoch"
@@ -2879,6 +3202,13 @@ class Store:
         except Exception:
             return None
         out["snapshot_pushed_epoch"] = row[1]
+        for _k in ("rows", "settlements"):
+            if isinstance(out.get(_k), list):
+                out[_k] = [
+                    {kk: vv for kk, vv in r.items()
+                     if kk != "payer_truncated"}
+                    if isinstance(r, dict) else r
+                    for r in out[_k]]
         return out
 
     def own_wallet_tests(self, limit=200):
@@ -2913,9 +3243,7 @@ class Store:
                 "ts": stime or ts, "rail": rail,
                 "network": network,
                 "label": "own-wallet-test",
-                "payer_truncated": (payer[:10] + "…"
-                                    if len(payer) > 11
-                                    else payer),
+                "payer_truncated": None,
                 "resource": (resource or "").split("?")[0][:120],
                 "amount": amount,
                 "asset_truncated": (str(asset)[:14] + "…"
@@ -3162,7 +3490,8 @@ class Store:
                 "SELECT settlement_hash, network,"
                 " finality_status, finality_detail,"
                 " finality_checked_epoch, finality_block,"
-                " finality_block_hash, finality_transitions"
+                " finality_block_hash, finality_transitions,"
+                " payer, receipt"
                 + (", rail" if table == "records" else "")
                 + f" FROM {table} WHERE {where} LIMIT 1",
                 params).fetchone()
@@ -3170,10 +3499,23 @@ class Store:
             return None
         if row[2] == "finalized":
             return _finality_view(*row[2:8])
-        rail = (row[8] if table == "records" else None) \
+        rail = (row[10] if table == "records" else None) \
             or rail_for_network(row[1])
+        _expected = {"payer": row[8]}
+        try:
+            _rec = json.loads(base64.b64decode(row[9]))
+            if isinstance(_rec, dict):
+                for _k in ("amount", "asset", "pay_to", "payer"):
+                    if _rec.get(_k) is not None:
+                        _expected[_k] = _rec[_k]
+                if _rec.get("amount_usdc") is not None:
+                    _expected["amount"] = str(int(
+                        float(_rec["amount_usdc"]) * 1000000))
+        except Exception:
+            pass
         result = check_finality(rail, row[0], prior_block=row[5],
-                                prior_block_hash=row[6])
+                                prior_block_hash=row[6],
+                                expected=_expected)
         with self._lock:
             self._apply_finality_locked(
                 table, where, params, (row[2], row[7]), result)
@@ -6220,14 +6562,22 @@ def _dataset_blob(drop, name):
         base64.b64decode(drop["files"][name]))
 
 
-def dataset_requirements(kind, week=None):
+def dataset_requirements(kind, week=None, challenge_nonce=None,
+                         challenge_expires=None):
+    extra = {"name": "USD Coin", "version": "2"}
+    if challenge_nonce:
+        extra["datasetNonce"] = challenge_nonce
+        extra["datasetResource"] = (
+            "/datasets/weekly/pass-4w" if kind == "pass"
+            else f"/datasets/weekly/drop/{week}")
+        extra["datasetNonceExpires"] = int(challenge_expires or 0)
     return {
         "scheme": "exact", "network": "eip155:8453",
         "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
         "amount": (DATASET_PASS_PRICE_ATOMIC if kind == "pass"
                    else DATASET_DROP_PRICE_ATOMIC),
         "payTo": TOPUP_PAY_TO, "maxTimeoutSeconds": 300,
-        "extra": {"name": "USD Coin", "version": "2"},
+        "extra": extra,
     }
 
 
@@ -7798,7 +8148,9 @@ def proof_snapshot(snap, own):
     """JSON shape for /public/proof.json; also feeds the page.
     Breakdown is computed from the rows themselves so what is
     shown always sums to what is listed."""
-    rows = (snap or {}).get("settlements") or []
+    rows = [{k: v for k, v in r.items()
+             if k != "payer_truncated"}
+            for r in ((snap or {}).get("settlements") or [])]
     breakdown = {}
     for label in PROOF_LABELS:
         sel = [r for r in rows if r.get("label") == label]
@@ -9502,11 +9854,42 @@ class Handler(BaseHTTPRequestHandler):
 
     _public_hits = {}
 
+    def _client_ip(self):
+        """Rate-limit identity. Behind Fly's proxy every
+        client_address is the proxy, so per-IP limits were
+        effectively global (one abuser starves everyone).
+        Fly-Client-IP is set/overwritten by Fly's edge; trust
+        it only on Fly (FLY_APP_NAME) or explicit opt-in, so a
+        direct/local deployment cannot be spoofed by header."""
+        if os.environ.get("FLY_APP_NAME") or os.environ.get(
+                "REGISTRY_TRUST_FLY_CLIENT_IP") == "1":
+            hdr = (self.headers.get("Fly-Client-IP") or "").strip()
+            try:
+                import ipaddress as _ip
+                return str(_ip.ip_address(hdr))
+            except Exception:
+                pass
+        return self.client_address[0] if self.client_address else "?"
+
     def _rate_check(self, bucket, key, limit, window):
         """Sliding-window check. Returns (ok, retry_after).
         Sets X-RateLimit-* headers for the next _send so
         agents can pace themselves before hitting a 429."""
         now = time.time()
+        key = str(key)[:256]
+        if len(bucket) > 8192:
+            # Bound bucket memory: sweep day-expired keys
+            # (longest window is 1 day); if still huge, refuse
+            # new keys rather than grow without limit.
+            for _k in [k for k, v in bucket.items()
+                       if not v or now - max(v) >= 86400]:
+                del bucket[_k]
+            if len(bucket) > 16384 and key not in bucket:
+                self._rate_headers = {
+                    "X-RateLimit-Limit": str(limit),
+                    "X-RateLimit-Remaining": "0",
+                    "Retry-After": "60"}
+                return (False, 60)
         hits = [t for t in bucket.get(key, [])
                 if now - t < window]
         if len(hits) >= limit:
@@ -9538,7 +9921,7 @@ class Handler(BaseHTTPRequestHandler):
                     "fingerprint / Idempotency-Key."})
 
     def _public_rate_ok(self):
-        ip = self.client_address[0] if self.client_address else "?"
+        ip = self._client_ip()
         ok, retry = self._rate_check(
             self._public_hits, ip,
             RATE_LIMITS["public"]["limit"],
@@ -9852,7 +10235,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_402_dataset(self, kind, week,
                           error="Payment required"):
-        req = dataset_requirements(kind, week)
+        _resource = ("/datasets/weekly/pass-4w"
+                     if kind == "pass"
+                     else f"/datasets/weekly/drop/{week}")
+        _nonce, _exp = STORE.create_dataset_challenge(_resource)
+        req = dataset_requirements(kind, week, _nonce, _exp)
         if kind == "pass":
             url = f"{DATASET_BASE_URL}/datasets/weekly/pass-4w"
             desc = ("4-week pass for the Manteclaw weekly "
@@ -9943,6 +10330,18 @@ class Handler(BaseHTTPRequestHandler):
         resource = ("/datasets/weekly/pass-4w"
                     if kind == "pass"
                     else f"/datasets/weekly/drop/{week}")
+        if str(auth.get("to") or "").lower() != req["payTo"].lower() \
+                or str(auth.get("value") or "") != str(req["amount"]):
+            return self._send_402_dataset(
+                kind, week,
+                error="payment_invalid: authorization to/value")
+        if not STORE.consume_dataset_challenge(
+                resource, auth.get("nonce")):
+            return self._send_402_dataset(
+                kind, week,
+                error="payment_invalid: dataset nonce not issued "
+                      "for this resource (use extra.datasetNonce "
+                      "from the 402 as authorization.nonce)")
         fingerprint = hashlib.sha256(json.dumps(
             payload, sort_keys=True,
             separators=(",", ":")).encode()).hexdigest()
@@ -9975,6 +10374,15 @@ class Handler(BaseHTTPRequestHandler):
                         "hash; do not pay again with a new "
                         "payment until reconciled."})
         tx = settle.get("transaction")
+        if not tx or (settle.get("payer")
+                      and str(settle["payer"]).lower()
+                      != payer.lower()):
+            STORE.dataset_fail_payment(fingerprint)
+            return self._send(502, {
+                "error": "settlement_failed",
+                "reason": "facilitator success without matching "
+                          "transaction/payer; no entitlement "
+                          "credited"})
         if not STORE.dataset_settle_payment(fingerprint, tx):
             return self._send(409, {
                 "error": "payment_replay_refused"})
@@ -10457,8 +10865,7 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def _dispute_post(self, call_id):
-        ip = self.client_address[0] if self.client_address \
-            else "?"
+        ip = self._client_ip()
         if not self._rate_ok(
                 self._dispute_hits, ip,
                 RATE_LIMITS["dispute_write"]["limit"],
@@ -10482,14 +10889,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(entry, dict):
             return self._send(400,
                               {"error": "entry_must_be_object"})
-        signer_key = str(entry.get("signer") or "?").lower()
-        if not self._rate_ok(
-                self._dispute_signer_hits, signer_key, 20,
-                86400):
-            return self._send(429, {
-                "error": "dispute_signer_rate_limited",
-                "limit": 20, "window_seconds": 86400,
-                "retry_after_seconds": self._last_retry})
+        signer_key = str(entry.get("signer") or "?")[:128].lower()
         if entry.get("call_id") != call_id:
             return self._send(400, {
                 "error": "call_id_mismatch",
@@ -10545,6 +10945,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(409, {
                 "error": "dispute_chain_full",
                 "limit": DISPUTE_MAX_ENTRIES_PER_CALL})
+        if entry.get("hand") == "third_party" and sum(
+                1 for e in entries
+                if e.get("hand") == "third_party") >= 10:
+            # Sybil third parties must not fill the chain and
+            # lock out payer/tenant/operator entries.
+            return self._send(409, {
+                "error": "dispute_third_party_cap",
+                "limit": 10,
+                "note": "third-party entries capped per "
+                        "call_id; payer/tenant/operator "
+                        "entries remain open"})
         head = (entries[-1]["entry_hash"] if entries
                 else dispute_genesis(call_id, leaf_hash))
         if entry["prev_entry_hash"] != head:
@@ -10594,6 +11005,17 @@ class Handler(BaseHTTPRequestHandler):
                     "signing_payload":
                         dispute_signing_payload(
                             entry).decode()})
+        # Signer quota counted only for signature-verified
+        # entries (above): counting the claimed signer pre-auth
+        # let anyone burn a victim signer's daily quota with
+        # invalid entries.
+        if not self._rate_ok(
+                self._dispute_signer_hits, signer_key, 20,
+                86400):
+            return self._send(429, {
+                "error": "dispute_signer_rate_limited",
+                "limit": 20, "window_seconds": 86400,
+                "retry_after_seconds": self._last_retry})
         status, seq = STORE.add_dispute_entry(entry)
         if status == "chain_conflict":
             return self._send(409, {
@@ -11203,6 +11625,12 @@ class Handler(BaseHTTPRequestHandler):
                         404, _unknown_lookup_body(
                             namespace=_ns,
                             settlement_check="not_found"))
+                if rec == "ambiguous":
+                    return self._send(409, {
+                        "error": "ambiguous_lookup_key",
+                        "note": "Key matches multiple records "
+                                "under different fields; look up "
+                                "by fingerprint."})
                 if rec == "payer_mismatch":
                     return self._send(
                         403, {"error": "payer_mismatch"})
@@ -11236,7 +11664,7 @@ class Handler(BaseHTTPRequestHandler):
                     "namespace": _ns,
                     "keys": STORE.tenant_receipt_keys(_ns)})
             return self._send(404, {"error": "not_found"})
-        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/sample-claims"}
+        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/sample-claims","/observability","/tenant-attribution","/tenant-stats"}
         if path not in _AUTHED_GET:
             return self._send(404, {"error": "not_found", "discovery": ["/llms.txt","/.well-known/agent.json","/.well-known/mcp.json","/openapi.json","/docs","/status"]})
         if not self._authed():
@@ -11473,8 +11901,7 @@ class Handler(BaseHTTPRequestHandler):
                 _n = 0
             if _n > 65536:
                 return self._send(413, {"error": "payload_too_large"})
-            ip = (self.client_address[0]
-                  if self.client_address else "?")
+            ip = self._client_ip()
             if not self._rate_ok(
                     self._signup_hits, "siwe:" + ip,
                     RATE_LIMITS["siwe"]["limit"],
@@ -11637,8 +12064,7 @@ class Handler(BaseHTTPRequestHandler):
                         "rule": "3-32 chars, lowercase letters, "
                                 "digits, hyphens; reserved names "
                                 "refused"})
-                ip = (self.client_address[0]
-                      if self.client_address else "?")
+                ip = self._client_ip()
                 if not self._rate_ok(
                         self._signup_hits, ip,
                         RATE_LIMITS["signup"]["limit"],
@@ -11737,12 +12163,34 @@ class Handler(BaseHTTPRequestHandler):
                 if not obj.get("fingerprint"):
                     return self._send(
                         400, {"error": "fingerprint_required"})
-                if len(str(obj.get("receipt") or "")) > 16384:
+                # Validation: allowlisted string fields only.
+                # Arbitrary types previously reached SQLite
+                # (500s) and unbounded/duplicate lookup keys
+                # made tenant_lookup ambiguous.
+                _limits = {"fingerprint": 512,
+                           "settlement_hash": 256, "call_id": 128,
+                           "ts": 64, "network": 128,
+                           "resource": 512, "receipt": 16384,
+                           "payer": 256, "settlement_time": 64}
+                rec = {}
+                for _k, _lim in _limits.items():
+                    _v = obj.get(_k)
+                    if _v is None:
+                        continue
+                    if isinstance(_v, (int, float)) and _k in (
+                            "ts", "settlement_time"):
+                        _v = str(_v)
+                    if not isinstance(_v, str) or len(_v) > _lim \
+                            or any(ord(c) < 32 for c in _v):
+                        return self._send(400, {
+                            "error": "invalid_record_field",
+                            "field": _k,
+                            "rule": f"string <= {_lim} chars, "
+                                    "no control characters"})
+                    rec[_k] = _v
+                if not rec.get("fingerprint"):
                     return self._send(
-                        413, {"error": "receipt_too_large"})
-                rec = {k: (str(v)[:512] if isinstance(v, str)
-                           and k != "receipt" else v)
-                       for k, v in obj.items()}
+                        400, {"error": "fingerprint_required"})
                 idem = (self.headers.get("Idempotency-Key")
                         or "").strip()
                 if idem and not re.match(
@@ -11782,7 +12230,8 @@ class Handler(BaseHTTPRequestHandler):
                         "rule": "1-64 chars: letters, digits, "
                                 "dot, underscore, hyphen"})
                 pub = _b64_any(str(obj.get("public_key") or ""))
-                if pub is None or len(pub) != 32:
+                if pub is None or len(pub) != 32 \
+                        or not ed25519_public_key_strict(pub):
                     return self._send(400, {
                         "error": "invalid_public_key",
                         "rule": "base64 of the raw 32-byte "
