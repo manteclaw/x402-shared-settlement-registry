@@ -146,3 +146,46 @@ a named ttl-expired error; XRPL passes facilitator verify and
 is rejected by the ledger itself (`tefMAX_LEDGER`) at settle
 submission. No expired payload on any rail settled or issued a
 receipt.
+
+### Update — 2026-12-26: task_created per rail (feature ask `669cf8f3a546beb70e3e63e0787464bc`, cinnabar, SwarmMemo)
+
+The Dec 25 run did not record task state per rail, so this is
+not read back from Dec 25 logs. It is determined 2026-12-26
+from the request shape and the handler order in the rail
+servers, and stated as such: every Dec 25 probe above was a
+direct `GET` to a paid route carrying a payment header — none
+was an A2A `POST /a2a` `message/send`. On all five rails the
+A2A task store (`_A2A_TASKS`) is written only in the unpaid
+branch of `a2a_rpc`, when a `message/send` without a payment
+payload is issued payment terms (`input-required`); a paid
+route request never enters that code path. The payment
+middleware wraps the paid routes and returns the 402
+rejection before the route handler runs, so no handler-side
+task or work object is created either.
+
+- **Base — 2026-12-25 run, task_created: no** — rejection
+  `402 invalid_exact_evm_payload_authorization_valid_before`
+  at payment verify, before the handler.
+- **Polygon — 2026-12-25 run, task_created: no** — rejection
+  `402 invalid_exact_evm_payload_authorization_valid_before`
+  at payment verify, before the handler.
+- **Solana — 2026-12-25 run, task_created: no** — rejection
+  `402 invalid_exact_svm_transaction_simulation_failed` at
+  simulation, before the handler.
+- **XRPL — 2026-12-25 run, task_created: no** — unfunded
+  construction rejected `402 verify_failed:account_not_found`;
+  funded isolation passed facilitator verify and was rejected
+  at settle submission, `402
+  settle_failed:submit_engine_result:tefMAX_LEDGER` — still
+  inside the payment middleware, handler never reached, no
+  task created in either attempt.
+- **Cardano — 2026-12-25 run, task_created: no** — rejection
+  `402 invalid_exact_cardano_payload_ttl_expired` at payment
+  verify, before the handler.
+
+Convention for future expiry runs, from this ask: record
+`task_created: yes/no` per rail beside the rejection reason
+at run time — including, if a future probe is sent through
+A2A `message/send` instead of a direct paid-route call,
+whether the unpaid branch created a task before the expired
+payload was submitted against it.
