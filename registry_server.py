@@ -190,6 +190,12 @@ Endpoints (JSON in/out):
        window + settlements in the window attributed by payer +
        endpoint correlation to a preceding tagged hit within
        corr_hours (default 24), plus the unattributed count.
+  GET  /usage?hours=<h>&format=json|html
+                                   -> secret-authed aggregate
+       endpoint usage: counts by rail/endpoint/kind, first/last
+       seen, UTC day/hour buckets (Dec 27, 2026). No payer/src/
+       UA/amount, so no payer correlation. HTML dashboard also
+       pulls MCP Lite /usage.json client-side.
   GET  /sample-claims              -> every free-sample claim row
        {day, wallet, rail, epoch} + free-sample hits {epoch, rail,
        endpoint, payer} (Improvement 4 conversion tracking)
@@ -5756,6 +5762,141 @@ class Store:
                       "correlation window; not proof of causation"),
         }
 
+
+    def usage_report(self, hours, limit=500):
+        """Which x402 endpoints get used when (Dec 27, 2026).
+
+        Aggregate-only: counts by rail/endpoint/kind with
+        first/last seen and UTC day/hour buckets. NEVER returns
+        payer, src, UA, referral or amount, so no payer can be
+        correlated to an endpoint or a time from this report.
+        Raw hits carry exact epochs; anonymous bulk hits older
+        than the raw window survive only as daily rollup, so
+        their first/last is day-granular and hour buckets cover
+        raw rows only. Raw and rollup are disjoint (rollup rows
+        are deleted from hits in the same commit), no double
+        count. A rollup day straddling the cutoff is included
+        whole and flagged via rollup_day_granular.
+        """
+        now = time.time()
+        cutoff = now - hours * 3600.0
+        cutoff_day = time.strftime("%Y-%m-%d", time.gmtime(cutoff))
+
+        def _iso(epoch):
+            return (datetime.fromtimestamp(epoch, tz=timezone.utc)
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if epoch else None)
+
+        eps = {}
+
+        def _slot(rail, endpoint):
+            key = (rail or "unknown", endpoint or "")
+            return eps.setdefault(key, {
+                "rail": key[0], "endpoint": key[1], "total": 0,
+                "kinds": {}, "first_epoch": None,
+                "last_epoch": None, "by_day": {}, "by_hour_utc": {},
+                "rollup_hits": 0})
+
+        with self._lock:
+            raw_rows = self._db.execute(
+                "SELECT rail, endpoint, COALESCE(kind,'legacy'),"
+                " COUNT(*), MIN(epoch), MAX(epoch) FROM hits"
+                " WHERE epoch >= ?"
+                " GROUP BY rail, endpoint, kind",
+                (cutoff,)).fetchall()
+            hour_rows = self._db.execute(
+                "SELECT rail, endpoint,"
+                " strftime('%Y-%m-%dT%H:00Z', epoch,"
+                " 'unixepoch'), COUNT(*) FROM hits"
+                " WHERE epoch >= ? GROUP BY rail, endpoint, 3",
+                (cutoff,)).fetchall()
+            day_rows = self._db.execute(
+                "SELECT rail, endpoint,"
+                " strftime('%Y-%m-%d', epoch, 'unixepoch'),"
+                " COUNT(*) FROM hits WHERE epoch >= ?"
+                " GROUP BY rail, endpoint, 3",
+                (cutoff,)).fetchall()
+            roll_rows = self._db.execute(
+                "SELECT day, rail, endpoint,"
+                " COALESCE(NULLIF(kind,''),'legacy'), SUM(hits)"
+                " FROM hits_daily_rollup WHERE day >= ?"
+                " GROUP BY day, rail, endpoint, kind",
+                (cutoff_day,)).fetchall()
+        for rail, endpoint, kind, n, first, last in raw_rows:
+            s = _slot(rail, endpoint)
+            s["total"] += n
+            s["kinds"][kind] = s["kinds"].get(kind, 0) + n
+            if first and (s["first_epoch"] is None
+                          or first < s["first_epoch"]):
+                s["first_epoch"] = first
+            if last and (s["last_epoch"] is None
+                         or last > s["last_epoch"]):
+                s["last_epoch"] = last
+        for rail, endpoint, hour, n in hour_rows:
+            s = _slot(rail, endpoint)
+            s["by_hour_utc"][hour] = \
+                s["by_hour_utc"].get(hour, 0) + n
+        for rail, endpoint, day, n in day_rows:
+            s = _slot(rail, endpoint)
+            s["by_day"][day] = s["by_day"].get(day, 0) + n
+        rollup_total = 0
+        for day, rail, endpoint, kind, n in roll_rows:
+            s = _slot(rail, endpoint)
+            s["total"] += n
+            s["rollup_hits"] += n
+            rollup_total += n
+            s["kinds"][kind] = s["kinds"].get(kind, 0) + n
+            s["by_day"][day] = s["by_day"].get(day, 0) + n
+            day_epoch = datetime.strptime(
+                day, "%Y-%m-%d").replace(
+                tzinfo=timezone.utc).timestamp()
+            if s["first_epoch"] is None \
+                    or day_epoch < s["first_epoch"]:
+                s["first_epoch"] = day_epoch
+            if s["last_epoch"] is None \
+                    or day_epoch + 86399 > s["last_epoch"]:
+                # Only widen last to end-of-day when no raw row
+                # is newer; day-granular, flagged below.
+                if s["last_epoch"] is None \
+                        or s["last_epoch"] < day_epoch:
+                    s["last_epoch"] = day_epoch + 86399
+        endpoints = sorted(
+            eps.values(), key=lambda s: (-s["total"], s["rail"],
+                                         s["endpoint"]))
+        by_kind, by_rail = {}, {}
+        for s in endpoints:
+            by_rail[s["rail"]] = by_rail.get(s["rail"], 0) \
+                + s["total"]
+            for k, n in s["kinds"].items():
+                by_kind[k] = by_kind.get(k, 0) + n
+            s["first_seen_utc"] = _iso(s.pop("first_epoch"))
+            s["last_seen_utc"] = _iso(s.pop("last_epoch"))
+            s["by_day"] = dict(sorted(s["by_day"].items()))
+            s["by_hour_utc"] = dict(sorted(
+                s["by_hour_utc"].items()))
+            s["kinds"] = dict(sorted(s["kinds"].items()))
+        return {
+            "window_hours": hours,
+            "window_start_utc": _iso(cutoff),
+            "generated_at": _iso(now),
+            "total_hits": sum(s["total"] for s in endpoints),
+            "rollup_hits_included": rollup_total,
+            "rollup_day_granular": rollup_total > 0,
+            "distinct_endpoints": len(endpoints),
+            "by_kind": dict(sorted(by_kind.items())),
+            "by_rail": dict(sorted(by_rail.items())),
+            "endpoints": endpoints[:limit],
+            "endpoints_truncated": len(endpoints) > limit,
+            "privacy": ("aggregate counts only; no payer, src,"
+                        " user-agent, referral or amount is"
+                        " returned, so no payer-endpoint or"
+                        " payer-time correlation is possible"
+                        " from this report"),
+            "basis": ("front-proxy hits (kind set) plus legacy"
+                      " rail hits (kind=legacy); anonymous bulk"
+                      " older than the raw window is daily"
+                      " rollup, hour buckets are raw-only"),
+        }
 
     # -- hits retention / rollup (Dec 27, 2026, item 3) --
     _HITS_BULK_WHERE = (
@@ -11625,7 +11766,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(402, body,
                           {"PAYMENT-REQUIRED": hdr})
 
-    def _send_html(self, html, cache="public, max-age=300"):
+    def _send_html(self, html, cache="public, max-age=300",
+                   connect_extra=""):
         body = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -11635,7 +11777,8 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Security-Policy",
             "default-src 'self'; script-src 'unsafe-inline'; "
             "style-src 'unsafe-inline'; "
-            "connect-src 'self' https://manteclaw-x402.fly.dev; "
+            "connect-src 'self' https://manteclaw-x402.fly.dev"
+            + connect_extra + "; "
             "img-src 'self' data:; base-uri 'none'; "
             "form-action 'none'; frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -13850,7 +13993,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "writes are idempotent."})
                 return self._send(200, _ret)
             return self._send(404, {"error": "not_found"})
-        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/funnel","/hits-retention","/sample-claims","/observability","/tenant-attribution","/tenant-stats"}
+        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/funnel","/usage","/hits-retention","/sample-claims","/observability","/tenant-attribution","/tenant-stats"}
         if path not in _AUTHED_GET:
             return self._send(404, {"error": "not_found", "discovery": ["/llms.txt","/.well-known/agent.json","/.well-known/mcp.json","/openapi.json","/docs","/status"]})
         if not self._authed():
@@ -13921,6 +14064,77 @@ class Handler(BaseHTTPRequestHandler):
                 time.time(), tz=timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
             return self._send(200, out)
+        if path == "/usage":
+            try:
+                hours = float((qs.get("hours") or ["168"])[0])
+            except Exception:
+                hours = 168.0
+            hours = min(max(hours, 1.0), 24.0 * 90)
+            try:
+                limit = int((qs.get("limit") or ["500"])[0])
+            except Exception:
+                limit = 500
+            limit = min(max(limit, 1), 2000)
+            out = STORE.usage_report(hours, limit)
+            out["service"] = ("Manteclaw x402 endpoint usage"
+                              " (shared registry)")
+            if (qs.get("format") or ["json"])[0] != "html":
+                return self._send(200, out)
+            e = _html.escape
+            kind_cols = sorted(out["by_kind"])
+            rows = []
+            for s in out["endpoints"][:100]:
+                rows.append(
+                    "<tr><td>%s</td><td>%s</td><td>%d</td>%s"
+                    "<td>%s</td></tr>" % (
+                        e(s["rail"]), e(s["endpoint"]),
+                        s["total"],
+                        "".join("<td>%d</td>" % s["kinds"].get(
+                            k, 0) for k in kind_cols),
+                        e(s["last_seen_utc"] or "")))
+            page = (
+                "<!doctype html><meta charset=utf-8>"
+                "<title>Manteclaw usage</title>"
+                "<style>body{font-family:system-ui,sans-serif;"
+                "margin:2rem}table{border-collapse:collapse}"
+                "td,th{border:1px solid #ccc;padding:4px 8px;"
+                "font-size:14px;text-align:left}</style>"
+                "<h1>Endpoint + tool usage</h1>"
+                "<p>Window: last %g hours from %s. Total hits "
+                "%d across %d endpoints. Aggregate counts "
+                "only — no payer, src or user-agent, so no "
+                "payer correlation is possible from this "
+                "page.</p>"
+                "<h2>x402 endpoints (top 100)</h2><table>"
+                "<tr><th>rail</th><th>endpoint</th><th>total"
+                "</th>%s<th>last seen (UTC)</th></tr>%s</table>"
+                "<h2>MCP Lite tools</h2><div id=mcp>loading…"
+                "</div><script>"
+                "fetch('https://manteclaw-mcp-lite.fly.dev"
+                "/usage.json').then(r=>r.json()).then(d=>{"
+                "let h='<p>'+d.total_calls+' tool calls, '"
+                "+d.distinct_tools_used+' tools used since '"
+                "+(d.since_utc||'logging start')+'</p><table>'"
+                "+'<tr><th>tool</th><th>calls</th><th>last "
+                "used (UTC)</th></tr>';"
+                "for(const t of d.tools.slice(0,100))"
+                "h+='<tr><td>'+t.tool+'</td><td>'+t.count"
+                "+'</td><td>'+(t.last_used_utc||'')+'</td>"
+                "</tr>';"
+                "document.getElementById('mcp').innerHTML="
+                "h+'</table>';}).catch(()=>{document"
+                ".getElementById('mcp').textContent="
+                "'MCP Lite usage unavailable';});"
+                "</script>") % (
+                    hours, e(out["window_start_utc"]),
+                    out["total_hits"], out["distinct_endpoints"],
+                    "".join("<th>%s</th>" % e(k)
+                            for k in kind_cols),
+                    "".join(rows))
+            return self._send_html(
+                page, cache="no-store",
+                connect_extra=(
+                    " https://manteclaw-mcp-lite.fly.dev"))
         if path == "/hits-retention":
             return self._send(200, {
                 "service": ("Manteclaw x402 hits retention"
