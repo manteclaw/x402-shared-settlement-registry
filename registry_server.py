@@ -5822,6 +5822,19 @@ class Store:
                 " FROM hits_daily_rollup WHERE day >= ?"
                 " GROUP BY day, rail, endpoint, kind",
                 (cutoff_day,)).fetchall()
+            # Private record only (Alex, Dec 27 2026): payer
+            # addresses are tracked in hits and shown ONLY on
+            # this secret-authed report; never on any public
+            # page/feed. Counts/first/last per payer, no
+            # endpoint list.
+            payer_rows = self._db.execute(
+                "SELECT payer, COUNT(*),"
+                " SUM(kind='paid_success'), MIN(epoch),"
+                " MAX(epoch), GROUP_CONCAT(DISTINCT rail)"
+                " FROM hits WHERE epoch >= ?"
+                " AND payer IS NOT NULL GROUP BY payer"
+                " ORDER BY 3 DESC, 2 DESC LIMIT 50",
+                (cutoff,)).fetchall()
         for rail, endpoint, kind, n, first, last in raw_rows:
             s = _slot(rail, endpoint)
             s["total"] += n
@@ -5887,11 +5900,18 @@ class Store:
             "by_rail": dict(sorted(by_rail.items())),
             "endpoints": endpoints[:limit],
             "endpoints_truncated": len(endpoints) > limit,
-            "privacy": ("aggregate counts only; no payer, src,"
-                        " user-agent, referral or amount is"
-                        " returned, so no payer-endpoint or"
-                        " payer-time correlation is possible"
-                        " from this report"),
+            "private_payers": [{
+                "payer": p, "hits": n, "paid_success": paid or 0,
+                "first_seen_utc": _iso(first),
+                "last_seen_utc": _iso(last),
+                "rails": sorted((rails or "").split(",")),
+            } for p, n, paid, first, last, rails in payer_rows],
+            "privacy": ("secret-authed private report; endpoint"
+                        " aggregates carry no payer/src/UA/"
+                        "amount. Payer addresses appear ONLY in"
+                        " private_payers on this authed report"
+                        " for our record, never publicly; public"
+                        " surfaces are aggregate/anonymized"),
             "basis": ("front-proxy hits (kind set) plus legacy"
                       " rail hits (kind=legacy); anonymous bulk"
                       " older than the raw window is daily"
@@ -14102,12 +14122,16 @@ class Handler(BaseHTTPRequestHandler):
                 "<h1>Endpoint + tool usage</h1>"
                 "<p>Window: last %g hours from %s. Total hits "
                 "%d across %d endpoints. Aggregate counts "
-                "only — no payer, src or user-agent, so no "
-                "payer correlation is possible from this "
-                "page.</p>"
+                "only in public aggregates; payer addresses "
+                "below are private record on this authed page "
+                "only, never public.</p>"
                 "<h2>x402 endpoints (top 100)</h2><table>"
                 "<tr><th>rail</th><th>endpoint</th><th>total"
                 "</th>%s<th>last seen (UTC)</th></tr>%s</table>"
+                "<h2>Private payer record (authed only, never "
+                "public)</h2><table><tr><th>payer</th><th>paid"
+                "</th><th>hits</th><th>last seen (UTC)</th>"
+                "</tr>%s</table>"
                 "<h2>MCP Lite tools</h2><div id=mcp>loading…"
                 "</div><script>"
                 "fetch('https://manteclaw-mcp-lite.fly.dev"
@@ -14130,7 +14154,14 @@ class Handler(BaseHTTPRequestHandler):
                     out["total_hits"], out["distinct_endpoints"],
                     "".join("<th>%s</th>" % e(k)
                             for k in kind_cols),
-                    "".join(rows))
+                    "".join(rows),
+                    "".join(
+                        "<tr><td>%s</td><td>%d</td><td>%d</td>"
+                        "<td>%s</td></tr>" % (
+                            e(pp["payer"]), pp["paid_success"],
+                            pp["hits"],
+                            e(pp["last_seen_utc"] or ""))
+                        for pp in out["private_payers"]))
             return self._send_html(
                 page, cache="no-store",
                 connect_extra=(
