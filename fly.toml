@@ -1,0 +1,36 @@
+# Fly.io config for the x402 shared settlement registry.
+# SINGLE machine by design: this service is the one shared store the
+# five rail servers write through to, so it must never scale out.
+# Region iad matches the rails; shared-cpu-1x 256MB always-on is
+# $2.19/mo, under Fly.io's under-$5 bill waiver.
+app = "manteclaw-x402-registry"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["app"]
+
+  [[http_service.checks]]
+    name = "health"
+    path = "/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+
+# Shared settlement registry (Dec 19, 2026): SQLite on a persistent
+# volume at /data. The REGISTRY_SECRET arrives as a Fly secret, never
+# as an [env] value and never in the repo.
+[[mounts]]
+  source = "registry_data"
+  destination = "/data"
