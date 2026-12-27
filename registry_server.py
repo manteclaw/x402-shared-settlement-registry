@@ -34,13 +34,9 @@ Endpoints (JSON in/out):
   GET  /  and  /receipts/lookup    -> public receipt lookup page
        (HTML, no auth; read-only, Dec 22, 2026)
   GET  /public/counts              -> per-rail + total call counts
-       (no auth; aggregates only, no payer data). Units
-       stated in-band (Dec 26, 2026): settled/receipts =
-       unique settlement records deduped by fingerprint;
-       wallets/wallet_days/demand_wallet_days distinct
-       payer units with payer_coverage; operator flag
-       moves demand only, never settlement count
-       (offline dedup test: test_counts_dedup.py).
+       (no auth; aggregates only). Units in-band:
+       settled=unique records; wallets/wallet_days/
+       demand_wallet_days + payer_coverage (Dec 26).
   GET  /uptime                     -> public status page: all five
        rails + this registry, live health probes cached 60s
        (no auth; Dec 23, 2026). JSON twin: GET /uptime.json
@@ -145,9 +141,7 @@ Endpoints (JSON in/out):
   GET  /v1/tenants/{ns}/recovery?fingerprint= -> tenant-authed
        brief response-body retention (body capped, SHA-256
        hash, 24h TTL, own namespace only) for timed-out
-       client recovery. Carries artifact_identity:
-       original_order_id/original_call_id +
-       expected_content_digest (Dec 26, 2026).
+       client recovery + artifact_identity (Dec 26).
   POST /public/tenants/{ns}/verify also accepts
        payment_response / expected and returns separate
        signature vs confirmed-payment checks (chain/tx/amount/
@@ -1600,12 +1594,9 @@ def anchoring_status(cp):
             "still pending.")
     else:
         ots_note = (
-            "Not submitted to OpenTimestamps: no calendar "
-            "attestation and no Bitcoin anchoring for "
-            "this checkpoint (checkpoints #1-#3 are "
-            "Bitcoin-anchored, #4 OTS pending; later "
-            "checkpoints are not submitted until "
-            "separately approved/upgraded).")
+            "Not submitted to OpenTimestamps: no Bitcoin "
+            "anchoring for this checkpoint (#1-#3 "
+            "Bitcoin-anchored, #4 OTS pending).")
     if base.get("status") == "anchored":
         base_note = base.get("note") or (
             "Base-anchored: payload_ascii carried as "
@@ -1984,39 +1975,24 @@ def _reference_value(text):
         return text
 
 
-
 COUNTS_UNITS = {
-    "exercised": "unique attempt fingerprints (records, "
-                 "not wallets)",
-    "settled": "unique settlement records, deduped by "
-               "payment fingerprint (records, not wallets "
-               "or wallet-days)",
+    "exercised": "unique attempt fingerprints (records)",
+    "settled": "unique settlement records deduped by "
+               "fingerprint (records, not wallets)",
     "receipts_issued": "unique settlement records (same "
                        "unit as settled)",
-    "wallets": "distinct payer wallets among settled "
-               "records that carry a payer (records "
-               "without a payer are excluded, never "
-               "estimated; see payer_coverage)",
-    "wallet_days": "distinct (payer wallet, UTC day) pairs "
-                   "among settled records that carry a "
-                   "payer",
-    "demand_wallet_days": "wallet_days excluding "
-                          "operator-flagged settlements; "
-                          "the operator flag moves demand "
-                          "only, never the settlement "
-                          "count",
+    "wallets": "distinct payer wallets (payer-less "
+               "records excluded; see payer_coverage)",
+    "wallet_days": "distinct (payer, UTC day) pairs",
+    "demand_wallet_days": "wallet_days excl. operator-"
+                          "flagged; flag moves demand "
+                          "only, never settlement count",
     "receipts_verified": "null: not observable here",
 }
 
 
 def dedup_count_units(rows):
-    """Offline dedup/count-unit semantics (arquia f0262257,
-    Dec 26, 2026). Rows: dicts with fingerprint (or id),
-    payer/wallet, ts/day, optional operator flag. Duplicate
-    imports (same fingerprint) count once. Returns input
-    count, unique settlements, wallets, wallet-days and
-    demand wallet-days (operator-flagged excluded from
-    demand only; settlement count unchanged)."""
+    """Offline dedup units (arquia f0262257)."""
     rows = list(rows or [])
     seen = {}
     for r in rows:
@@ -2038,26 +2014,23 @@ def dedup_count_units(rows):
         if not day:
             e = _epoch_of(r.get("ts")
                           or r.get("settlement_time"))
-            day = (datetime.fromtimestamp(
-                e, tz=timezone.utc).strftime("%Y-%m-%d")
-                if e is not None else None)
+            day = (datetime.fromtimestamp(e, tz=timezone.utc)
+                   .strftime("%Y-%m-%d")
+                   if e is not None else None)
         if day:
             wallet_days.add((wallet, str(day)))
             if not r.get("operator"):
                 demand_days.add((wallet, str(day)))
-    return {
-        "inputs": len(rows),
-        "unique_settlements": len(uniq),
-        "duplicates_dropped": len(rows) - len(uniq),
-        "wallets": len(wallets),
-        "wallet_days": len(wallet_days),
-        "demand_wallet_days": len(demand_days),
-        "operator_settlements": sum(
-            1 for r in uniq if r.get("operator")),
-        "records_with_payer": with_payer,
-        "payer_coverage": (f"{with_payer}/{len(uniq)}"
-                           if uniq else "0/0"),
-    }
+    return {"inputs": len(rows),
+            "unique_settlements": len(uniq),
+            "duplicates_dropped": len(rows) - len(uniq),
+            "wallets": len(wallets),
+            "wallet_days": len(wallet_days),
+            "demand_wallet_days": len(demand_days),
+            "operator_settlements": sum(
+                1 for r in uniq if r.get("operator")),
+            "records_with_payer": with_payer,
+            "payer_coverage": f"{with_payer}/{len(uniq)}"}
 
 
 class Store:
@@ -2814,16 +2787,14 @@ class Store:
                     in_window.append(rec)
             units = dedup_count_units(in_window)
             st = units["unique_settlements"]
-            out[name] = {
-                "exercised": ex, "settled": st,
+            out[name] = {"exercised": ex, "settled": st,
                 "receipts_issued": st,
                 "receipts_verified": None,
                 "wallets": units["wallets"],
                 "wallet_days": units["wallet_days"],
                 "demand_wallet_days":
                     units["demand_wallet_days"],
-                "payer_coverage": units["payer_coverage"],
-            }
+                "payer_coverage": units["payer_coverage"]}
         return out
 
     # -- hosted tenants (free beta) --
@@ -3190,15 +3161,13 @@ class Store:
             units = dedup_count_units(in_window)
             st = units["unique_settlements"]
             out[name] = {"exercised": ex, "settled": st,
-                         "receipts_issued": st,
-                         "receipts_verified": None,
-                         "wallets": units["wallets"],
-                         "wallet_days":
-                             units["wallet_days"],
-                         "demand_wallet_days":
-                             units["demand_wallet_days"],
-                         "payer_coverage":
-                             units["payer_coverage"]}
+                "receipts_issued": st,
+                "receipts_verified": None,
+                "wallets": units["wallets"],
+                "wallet_days": units["wallet_days"],
+                "demand_wallet_days":
+                    units["demand_wallet_days"],
+                "payer_coverage": units["payer_coverage"]}
         return out
 
     TOPUP_PRICE_ATOMIC = "1000000"  # $1.00 USDC per 1,000 records
@@ -4087,10 +4056,7 @@ class Store:
             body = json.loads(row[0])
         except Exception:
             body = row[0]
-        # Recovered-artifact identity (Bunny rpl_NJ4N_5R6guKs):
-        # original order/call id + expected content digest, so
-        # a recovered artifact can be matched to the original
-        # order and checked byte-for-byte, not just trusted.
+        # Artifact identity (Bunny rpl_NJ4N_5R6guKs).
         call_id = None
         if isinstance(body, dict):
             call_id = body.get("call_id") or body.get(
@@ -4109,17 +4075,10 @@ class Store:
             "original_call_id": call_id,
             "expected_content_digest": row[1],
             "digest_algorithm": "sha256",
-            "digest_scope": "SHA-256 of the canonical "
-                            "retained body (JSON, sorted "
-                            "keys, compact separators, "
-                            "capped at retention cap); "
-                            "recompute over body in that "
-                            "form and compare before use",
-            "identity_rule": "recovered artifact identity "
-                             "= original_order_id + "
-                             "expected_content_digest; "
-                             "both must match the "
-                             "original order",
+            "digest_scope": "sha256 of canonical retained "
+                            "body (sorted keys, compact)",
+            "identity_rule": "original_order_id + "
+                             "expected_content_digest",
         }
         return {"namespace": tenant,
                 "fingerprint": str(fingerprint),
@@ -4283,10 +4242,8 @@ class Store:
                 str(_cov) + "/" + str(total[name]["settled"]))
         return {"rails": per, "total": total,
                 "units": dict(COUNTS_UNITS),
-                "total_units_note": "total wallets/"
-                "wallet_days sum the per-rail distinct "
-                "counts, so a wallet active on two rails "
-                "counts once per rail in the total."}
+                "total_units_note": "total wallet units "
+                "sum per-rail distinct counts."}
 
     def public_tenant_badge(self, namespace):
         """Live public facts behind a seller badge / verify page
