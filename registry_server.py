@@ -1903,7 +1903,9 @@ class Store:
                            ("amount_atomic", "TEXT"),
                            ("asset", "TEXT"), ("network", "TEXT"),
                            ("referral_host", "TEXT"),
-                           ("ua_class", "TEXT")):
+                           ("ua_class", "TEXT"),
+                           ("rejection_stage", "TEXT"),
+                           ("rejection_reason", "TEXT")):
             if _col not in _hit_cols:
                 self._db.execute(
                     f"ALTER TABLE hits ADD COLUMN {_col} {_typ}")
@@ -1913,6 +1915,24 @@ class Store:
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_hits_payer"
             " ON hits(payer)")
+        # Hits retention (Dec 27, 2026, improve item 3): hits hit
+        # 868k rows / 56MB (+24MB indexes) in 6 days (~130k/day,
+        # 99.97% anonymous src=none) on a 256MB machine / 1GB
+        # volume. Anonymous bulk hits older than the raw window
+        # (72h default) roll up here by UTC day/rail/src/kind/
+        # endpoint, then the raw rows delete in batches.
+        # Payer-bearing, free-sample and paid-kind hits stay raw
+        # forever (attribution correlation + sample conversion +
+        # funnel classification read them; they are ~300 rows).
+        # Tenant tables and records are never pruned.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS hits_daily_rollup ("
+            " day TEXT, rail TEXT, src TEXT, kind TEXT,"
+            " endpoint TEXT, hits INTEGER,"
+            " PRIMARY KEY (day, rail, src, kind, endpoint))")
+        # No epoch-only index: it cost ~15MB at 868k rows;
+        # idx_hits_kind_epoch + capped raw size suffice.
+        self._last_hits_prune = None
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS attempts ("
             " fingerprint TEXT PRIMARY KEY, rail TEXT, epoch REAL)")
@@ -4943,10 +4963,15 @@ class Store:
     _UA_CLASSES = frozenset({
         "verifier", "crawler", "browser", "sdk", "other", "unknown"})
 
+    _REJECTION_STAGES = frozenset({
+        "verify", "settle", "payment_rejected",
+        "payment_failed_no_reason", "upstream_5xx"})
+
     def note_hit(self, src, endpoint, payer, rail, kind=None,
                  status=None, method=None, amount_atomic=None,
                  asset=None, network=None, referral_host=None,
-                 ua_class=None):
+                 ua_class=None, rejection_stage=None,
+                 rejection_reason=None):
         src = str(src or "none")[:32]
         if src not in self._SRC_TAGS and src != "paycheck":
             src = "unknown"
@@ -4954,6 +4979,26 @@ class Store:
             return False
         kind = kind if kind in self._FUNNEL_KINDS else None
         ua_class = ua_class if ua_class in self._UA_CLASSES else None
+        # Sanitized counts only: stage allowlist + reason token
+        # regex; stored only for failed paid attempts.
+        if kind != "paid_attempt_failed":
+            rejection_stage = rejection_reason = None
+        else:
+            rejection_stage = (rejection_stage if rejection_stage
+                               in self._REJECTION_STAGES else None)
+            rejection_reason = (rejection_reason if isinstance(
+                rejection_reason, str) and re.fullmatch(
+                r"[a-z0-9_]{3,96}", rejection_reason) else None)
+        # Sanitized counts only: stage allowlist + reason token
+        # regex; stored only for failed paid attempts.
+        if kind != "paid_attempt_failed":
+            rejection_stage = rejection_reason = None
+        else:
+            rejection_stage = (rejection_stage if rejection_stage
+                               in self._REJECTION_STAGES else None)
+            rejection_reason = (rejection_reason if isinstance(
+                rejection_reason, str) and re.fullmatch(
+                r"[a-z0-9_]{3,96}", rejection_reason) else None)
         amount = str(amount_atomic)[:32] if amount_atomic else None
         if amount is not None and not amount.isdigit():
             amount = None
@@ -4970,15 +5015,17 @@ class Store:
             self._db.execute(
                 "INSERT INTO hits (epoch, rail, src, endpoint,"
                 " payer, kind, status, method, amount_atomic,"
-                " asset, network, referral_host, ua_class)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " asset, network, referral_host, ua_class,"
+                " rejection_stage, rejection_reason)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (time.time(), str(rail)[:32] if rail else None,
                  src, str(endpoint)[:256],
                  str(payer)[:128] if payer else None, kind, status,
                  str(method)[:8] if method else None, amount,
                  str(asset)[:128] if asset else None,
                  str(network)[:64] if network else None,
-                 host, ua_class))
+                 host, ua_class, rejection_stage,
+                 rejection_reason))
             self._db.commit()
         return True
 
@@ -5002,11 +5049,28 @@ class Store:
         """
         cutoff = time.time() - hours * 3600.0
         with self._lock:
+            # SQL aggregates + payer-only rows: loading every
+            # kind hit (80k/day) OOMs the 256MB machine on long
+            # windows (Dec 27, 2026 attribution 168h 502).
             rows = self._db.execute(
                 "SELECT epoch, rail, src, endpoint, payer, kind,"
                 " status, amount_atomic, asset, referral_host,"
-                " ua_class FROM hits WHERE epoch >= ?"
-                " AND kind IS NOT NULL", (cutoff,)).fetchall()
+                " ua_class, rejection_stage, rejection_reason"
+                " FROM hits WHERE epoch >= ?"
+                " AND kind IS NOT NULL AND payer IS NOT NULL",
+                (cutoff,)).fetchall()
+            stage_rows = self._db.execute(
+                "SELECT kind, rail, src, COUNT(*) FROM hits"
+                " WHERE epoch >= ? AND kind IS NOT NULL"
+                " GROUP BY kind, rail, src",
+                (cutoff,)).fetchall()
+            rej_rows = self._db.execute(
+                "SELECT rail, rejection_stage,"
+                " rejection_reason, COUNT(*) FROM hits"
+                " WHERE epoch >= ?"
+                " AND kind='paid_attempt_failed'"
+                " GROUP BY rail, rejection_stage,"
+                " rejection_reason", (cutoff,)).fetchall()
             legacy = self._db.execute(
                 "SELECT COUNT(*) FROM hits WHERE epoch >= ?"
                 " AND kind IS NULL", (cutoff,)).fetchone()[0]
@@ -5023,16 +5087,48 @@ class Store:
         stages = {}
         by_rail = {}
         by_src = {}
-        payers = {}
-        for (epoch, rail, src, endpoint, payer, kind, status,
-             amount, asset, ref_host, ua) in rows:
-            stages[kind] = stages.get(kind, 0) + 1
+        # Rolled-up anonymous hits (retention, Dec 27 2026):
+        # stage counts only; payer classification below reads
+        # raw payer hits, which are never pruned.
+        rollup_hits = 0
+        for _d, rail, src, kind, n in \
+                self._rollup_since(cutoff):
+            rollup_hits += n
+            if not kind:
+                legacy += n
+                continue
+            stages[kind] = stages.get(kind, 0) + n
             by_rail.setdefault(rail or "unknown", {})
             by_rail[rail or "unknown"][kind] = \
-                by_rail[rail or "unknown"].get(kind, 0) + 1
+                by_rail[rail or "unknown"].get(kind, 0) + n
             by_src.setdefault(src or "none", {})
             by_src[src or "none"][kind] = \
-                by_src[src or "none"].get(kind, 0) + 1
+                by_src[src or "none"].get(kind, 0) + n
+        for kind, rail, src, n in stage_rows:
+            stages[kind] = stages.get(kind, 0) + n
+            by_rail.setdefault(rail or "unknown", {})
+            by_rail[rail or "unknown"][kind] = \
+                by_rail[rail or "unknown"].get(kind, 0) + n
+            by_src.setdefault(src or "none", {})
+            by_src[src or "none"][kind] = \
+                by_src[src or "none"].get(kind, 0) + n
+        payers = {}
+        rejections = {"total": 0, "by_stage": {}, "by_reason": {},
+                      "by_rail_stage": {}}
+        for rail, rej_stage, rej_reason, n in rej_rows:
+            rejections["total"] += n
+            _s = rej_stage or "unstaged_legacy"
+            rejections["by_stage"][_s] = \
+                rejections["by_stage"].get(_s, 0) + n
+            _r = rej_reason or "no_reason_token"
+            rejections["by_reason"][_r] = \
+                rejections["by_reason"].get(_r, 0) + n
+            _k = "%s:%s" % (rail or "unknown", _s)
+            rejections["by_rail_stage"][_k] = \
+                rejections["by_rail_stage"].get(_k, 0) + n
+        for (epoch, rail, src, endpoint, payer, kind, status,
+             amount, asset, ref_host, ua, rej_stage,
+             rej_reason) in rows:
             if payer:
                 p = payers.setdefault(payer.lower(), {
                     "payer": payer, "kinds": {}, "endpoints": set(),
@@ -5140,6 +5236,9 @@ class Store:
             "stages_by_rail": by_rail,
             "stages_by_src": by_src,
             "legacy_hits_excluded": legacy,
+            "hits_rollup_included": rollup_hits,
+            "rejections": rejections,
+            "rejections": rejections,
             "distinct_payers": len(payers),
             "classification_counts": dict(sorted(counts.items())),
             "identified_buyers": 0,
@@ -5182,15 +5281,26 @@ class Store:
         cutoff = time.time() - hours * 3600.0
         corr = corr_hours * 3600.0
         with self._lock:
-            hit_rows = self._db.execute(
-                "SELECT epoch, rail, src, endpoint, payer FROM hits"
-                " WHERE epoch >= ?", (cutoff,)).fetchall()
+            # SQL aggregate: loading 455k raw hit tuples OOMed
+            # the 256MB machine (attribution 168h 502, Dec 27).
+            hit_src_rows = self._db.execute(
+                "SELECT src, COUNT(*) FROM hits"
+                " WHERE epoch >= ? GROUP BY src",
+                (cutoff,)).fetchall()
             rec_rows = self._db.execute(
                 "SELECT ts, settlement_time, rail, resource, payer"
                 " FROM records").fetchall()
         hits_by_src = {}
-        for _e, _r, src, _ep, _p in hit_rows:
-            hits_by_src[src] = hits_by_src.get(src, 0) + 1
+        raw_hits = 0
+        for src, n in hit_src_rows:
+            hits_by_src[src] = hits_by_src.get(src, 0) + n
+            raw_hits += n
+        # Rolled-up anonymous hits (retention, Dec 27 2026):
+        # counts only, day-granular at the window edge.
+        rollup_hits = 0
+        for _d, _r, src, _k, n in self._rollup_since(cutoff):
+            hits_by_src[src] = hits_by_src.get(src, 0) + n
+            rollup_hits += n
         with self._lock:
             corr_rows = self._db.execute(
                 "SELECT epoch, rail, src, endpoint, payer FROM hits"
@@ -5228,7 +5338,8 @@ class Store:
             "window_hours": hours,
             "correlation_window_hours": corr_hours,
             "hits_by_src": dict(sorted(hits_by_src.items())),
-            "hits_total": len(hit_rows),
+            "hits_total": raw_hits + rollup_hits,
+            "hits_rollup_included": rollup_hits,
             "settlements_in_window": settled,
             "attributed_by_src": dict(sorted(attributed.items())),
             "attributed_total": sum(attributed.values()),
@@ -5239,6 +5350,137 @@ class Store:
                       "correlation window; not proof of causation"),
         }
 
+
+    # -- hits retention / rollup (Dec 27, 2026, item 3) --
+    _HITS_BULK_WHERE = (
+        "epoch < ? AND payer IS NULL AND src <> 'free-sample'"
+        " AND (kind IS NULL OR kind IN"
+        " ('discovery','unpaid_402','free_other'))")
+
+    def prune_hits_once(self, now=None, raw_hours=None,
+                        batch=25000):
+        """Roll up + delete anonymous bulk hits past the raw
+        window. Batched (25k) with the lock released between
+        batches so note_hit writes are never blocked long.
+        Returns {cutoff_epoch, pruned, rollup_groups}. The
+        rollup upsert and its batch delete commit together, so
+        a crash mid-prune cannot double-count or lose counts.
+        Never touches payer/free-sample/paid-kind hits, tenant
+        tables, or records."""
+        now = time.time() if now is None else now
+        if raw_hours is None:
+            try:
+                raw_hours = float(os.environ.get(
+                    "HITS_RAW_RETENTION_HOURS", "72"))
+            except Exception:
+                raw_hours = 72.0
+        raw_hours = min(max(raw_hours, 24.0), 24.0 * 30)
+        cutoff = now - raw_hours * 3600.0
+        pruned = 0
+        groups = 0
+        while True:
+            with self._lock:
+                rows = self._db.execute(
+                    "DELETE FROM hits WHERE rowid IN"
+                    " (SELECT rowid FROM hits WHERE "
+                    + self._HITS_BULK_WHERE
+                    + " LIMIT ?) RETURNING epoch, rail, src,"
+                    " kind, endpoint",
+                    (cutoff, batch)).fetchall()
+                if rows:
+                    agg = {}
+                    for e, rail, s, kind, ep in rows:
+                        day = time.strftime(
+                            "%Y-%m-%d", time.gmtime(e))
+                        key = (day, rail or "", s or "",
+                               kind or "", ep or "")
+                        agg[key] = agg.get(key, 0) + 1
+                    self._db.executemany(
+                        "INSERT INTO hits_daily_rollup"
+                        " (day, rail, src, kind, endpoint, hits)"
+                        " VALUES (?,?,?,?,?,?)"
+                        " ON CONFLICT(day, rail, src, kind,"
+                        " endpoint) DO UPDATE SET"
+                        " hits = hits + excluded.hits",
+                        [k + (v,) for k, v in agg.items()])
+                    groups += len(agg)
+                self._db.commit()
+            pruned += len(rows)
+            if len(rows) < batch:
+                break
+            time.sleep(0.05)
+        # Return freed pages when the DB is in incremental
+        # auto-vacuum mode (enabled once, Dec 27 2026, with the
+        # first retention vacuum); no-op otherwise.
+        try:
+            with self._lock:
+                if self._db.execute(
+                        "PRAGMA auto_vacuum").fetchone()[0] == 2:
+                    self._db.execute(
+                        "PRAGMA incremental_vacuum(50000)")
+                    self._db.commit()
+        except Exception:
+            pass
+        self._last_hits_prune = {
+            "at_epoch": now, "cutoff_epoch": cutoff,
+            "raw_hours": raw_hours, "pruned": pruned}
+        return {"cutoff_epoch": cutoff, "pruned": pruned,
+                "rollup_groups_touched": groups}
+
+    def hits_retention_status(self):
+        with self._lock:
+            raw = self._db.execute(
+                "SELECT COUNT(*), MIN(epoch), MAX(epoch)"
+                " FROM hits").fetchone()
+            preserved = self._db.execute(
+                "SELECT COUNT(*) FROM hits WHERE payer IS NOT"
+                " NULL OR src='free-sample' OR kind IN"
+                " ('paid_success','paid_attempt_failed',"
+                "'paid_200_no_settle_header','free_sample')"
+            ).fetchone()[0]
+            roll = self._db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(hits),0),"
+                " MIN(day), MAX(day) FROM hits_daily_rollup"
+            ).fetchone()
+            pages = self._db.execute(
+                "PRAGMA page_count").fetchone()[0]
+            freelist = self._db.execute(
+                "PRAGMA freelist_count").fetchone()[0]
+            page_size = self._db.execute(
+                "PRAGMA page_size").fetchone()[0]
+        return {
+            "raw_hits": raw[0], "raw_oldest_epoch": raw[1],
+            "raw_newest_epoch": raw[2],
+            "preserved_raw_hits": preserved,
+            "rollup_groups": roll[0],
+            "rollup_hits_total": roll[1],
+            "rollup_day_min": roll[2],
+            "rollup_day_max": roll[3],
+            "db_bytes": pages * page_size,
+            "db_freelist_bytes": freelist * page_size,
+            "last_prune": self._last_hits_prune,
+            "policy": ("anonymous bulk hits (payer NULL, not"
+                       " free-sample, kind NULL/discovery/"
+                       "unpaid_402/free_other) roll up by UTC"
+                       " day/rail/src/kind/endpoint after 72h"
+                       " raw (HITS_RAW_RETENTION_HOURS);"
+                       " payer-bearing, free-sample and"
+                       " paid-kind hits preserved raw;"
+                       " tenant records/receipts never"
+                       " pruned"),
+        }
+
+    def _rollup_since(self, cutoff):
+        """Rollup rows for UTC days on/after the cutoff day.
+        Day-granular: the cutoff day may include hits from
+        before the exact cutoff hour (labelled by callers)."""
+        day = time.strftime("%Y-%m-%d", time.gmtime(cutoff))
+        with self._lock:
+            return self._db.execute(
+                "SELECT day, rail, src, kind, SUM(hits)"
+                " FROM hits_daily_rollup WHERE day >= ?"
+                " GROUP BY day, rail, src, kind",
+                (day,)).fetchall()
 
     def note_event(self, kind, reason, rail, fingerprint):
         if not kind:
@@ -5867,7 +6109,7 @@ def recover_address(message, signature_hex):
         return None
 
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
-SERVICE_VERSION = "2026-12-26.28"
+SERVICE_VERSION = "2026-12-27.31"
 STARTED_EPOCH = time.time()
 
 def siwe_message(namespace, address, purpose, nonce, issued,
@@ -12987,7 +13229,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "writes are idempotent."})
                 return self._send(200, _ret)
             return self._send(404, {"error": "not_found"})
-        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/funnel","/sample-claims","/observability","/tenant-attribution","/tenant-stats"}
+        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/funnel","/hits-retention","/sample-claims","/observability","/tenant-attribution","/tenant-stats"}
         if path not in _AUTHED_GET:
             return self._send(404, {"error": "not_found", "discovery": ["/llms.txt","/.well-known/agent.json","/.well-known/mcp.json","/openapi.json","/docs","/status"]})
         if not self._authed():
@@ -13058,6 +13300,14 @@ class Handler(BaseHTTPRequestHandler):
                 time.time(), tz=timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
             return self._send(200, out)
+        if path == "/hits-retention":
+            return self._send(200, {
+                "service": ("Manteclaw x402 hits retention"
+                            " (shared registry)"),
+                "generated_at": datetime.fromtimestamp(
+                    time.time(), tz=timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"),
+                **STORE.hits_retention_status()})
         if path == "/sample-claims":
             out = STORE.sample_claims()
             out["service"] = ("Manteclaw x402 free-sample claims "
@@ -13807,7 +14057,10 @@ class Handler(BaseHTTPRequestHandler):
                     asset=obj.get("asset"),
                     network=obj.get("network"),
                     referral_host=obj.get("referral_host"),
-                    ua_class=obj.get("ua_class"))})
+                    ua_class=obj.get("ua_class"),
+                    rejection_stage=obj.get("rejection_stage"),
+                    rejection_reason=obj.get(
+                        "rejection_reason"))})
         if path == "/events":
             if not obj.get("kind"):
                 return self._send(400, {"error": "kind_required"})
@@ -13876,6 +14129,22 @@ def main():
                     pass
                 time.sleep(300)
         threading.Thread(target=_finality_sweeper,
+                         daemon=True).start()
+    if os.environ.get("HITS_RETENTION_DISABLED") != "1":
+        def _hits_pruner():
+            # Hits retention (Dec 27, 2026, item 3): first run
+            # shortly after boot (clears the pre-retention
+            # backlog in batches), then hourly. Failures are
+            # swallowed and retried next hour; the prune is
+            # idempotent and tenant data is never touched.
+            time.sleep(30)
+            while True:
+                try:
+                    STORE.prune_hits_once()
+                except Exception:
+                    pass
+                time.sleep(3600)
+        threading.Thread(target=_hits_pruner,
                          daemon=True).start()
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
