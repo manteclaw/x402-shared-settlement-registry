@@ -294,7 +294,6 @@ _RAIL_BY_NETWORK_PREFIX = (
     ("cardano:", "cardano"),
 )
 
-
 # --- Task 2/7 (Dec 23, 2026): not-found = unknown, not denial ---
 # A missing call_id/record only proves this registry has no matching
 # record right now. It must never be worded (or encoded, e.g.
@@ -309,7 +308,6 @@ NOT_FOUND_UNKNOWN_NOTE = (
     "have been written yet, backfill may be incomplete, or "
     "it may predate this registry. Retry later or check the "
     "settlement hash on-chain.")
-
 
 def _unknown_lookup_body(call_id=None, namespace=None,
                          settlement_check=None):
@@ -328,14 +326,12 @@ def _unknown_lookup_body(call_id=None, namespace=None,
     return body
 # --- end Task 2/7 helper ---
 
-
 def rail_for_network(network, default=None):
     if network:
         for prefix, rail in _RAIL_BY_NETWORK_PREFIX:
             if network.startswith(prefix):
                 return rail
     return default
-
 
 def _epoch_of(value):
     if isinstance(value, (int, float)):
@@ -349,21 +345,13 @@ def _epoch_of(value):
             return None
     return None
 
-
 # -- Ed25519 verification (pure stdlib; RFC 8032) --
 # The registry image has no crypto library, and tenant receipt
-# verification must not add one. Affine arithmetic with modular
-# inverses via pow() only when decoding points; the scalar
-# multiplies run in extended coordinates (no inversions), so a
-# verify is milliseconds at public-route rate limits. Rejects
-# non-canonical S and
-# points that do not decode onto the curve.
 
 _ED_Q = 2 ** 255 - 19
 _ED_L = 2 ** 252 + 27742317777372353535851937790883648493
 _ED_D = (-121665 * pow(121666, _ED_Q - 2, _ED_Q)) % _ED_Q
 _ED_I = pow(2, (_ED_Q - 1) // 4, _ED_Q)
-
 
 def _ed_xrecover(y):
     xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_Q - 2, _ED_Q) % _ED_Q
@@ -374,13 +362,11 @@ def _ed_xrecover(y):
         return None
     return x
 
-
 _ED_BY = (4 * pow(5, _ED_Q - 2, _ED_Q)) % _ED_Q
 _ED_BX = _ed_xrecover(_ED_BY)
 if _ED_BX & 1:  # base point x is even (sign bit 0)
     _ED_BX = _ED_Q - _ED_BX
 _ED_B = (_ED_BX, _ED_BY)
-
 
 def _ed_decode(data):
     if len(data) != 32:
@@ -397,11 +383,9 @@ def _ed_decode(data):
         x = _ED_Q - x
     return (x, y)
 
-
 def _ed_ext(P):
     x, y = P
     return (x, y, 1, x * y % _ED_Q)
-
 
 def _ed_add(P, Q):
     # Extended coordinates (Hisil et al.), a = -1. No inversions
@@ -420,7 +404,6 @@ def _ed_add(P, Q):
     return (E * F % _ED_Q, G * H % _ED_Q,
             F * G % _ED_Q, E * H % _ED_Q)
 
-
 def _ed_double(P):
     x1, y1, z1, _t1 = P
     A = x1 * x1 % _ED_Q
@@ -434,7 +417,6 @@ def _ed_double(P):
     return (E * F % _ED_Q, G * H % _ED_Q,
             F * G % _ED_Q, E * H % _ED_Q)
 
-
 def _ed_mul(P, e):
     Q = (0, 1, 1, 0)
     while e > 0:
@@ -444,10 +426,8 @@ def _ed_mul(P, e):
         e >>= 1
     return Q
 
-
 def _ed_equal(P, Q):
     return (P[0] * Q[2] - Q[0] * P[2]) % _ED_Q == 0 and         (P[1] * Q[2] - Q[1] * P[2]) % _ED_Q == 0
-
 
 def ed25519_verify(public_key, signature, message):
     """True iff signature (64B) is a valid Ed25519 signature of
@@ -472,7 +452,6 @@ def ed25519_verify(public_key, signature, message):
     except Exception:
         return False
 
-
 def _b64_any(value):
     """Decode standard or urlsafe base64, padding optional."""
     if not isinstance(value, str):
@@ -483,7 +462,6 @@ def _b64_any(value):
         return base64.b64decode(s, validate=True)
     except Exception:
         return None
-
 
 def canonical_receipt(receipt):
     """Canonical signed form, matching the lookup page / rails:
@@ -497,7 +475,6 @@ def canonical_receipt(receipt):
                       ensure_ascii=False,
                       sort_keys=True).encode("utf-8")
 
-
 FREE_CLAIM_ROOT_DEFINITION = (
     "root = sha256 hex of UTF-8 lines joined by \\n: "
     "'manteclaw-x402-registry:free-claim:v1', "
@@ -509,7 +486,6 @@ FREE_CLAIM_ROOT_DEFINITION = (
     "and check the claim was recorded for exactly that "
     "namespace+wallet+grant+time; it reveals nothing about "
     "the wallet by itself.")
-
 
 def free_claim_root(namespace, wallet, records, epoch):
     """Binding hash for a free-tier claim (Dec 23, 2026).
@@ -529,35 +505,8 @@ def free_claim_root(namespace, wallet, records, epoch):
     ))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-
-
 # --- Checkpoint anchoring + dispute neighbours (Dec 24, 2026) ---
 # Production wiring of the tested prototype in
-# x402-service/nonurgent-2026-12-24/ (checkpoint.py +
-# dispute_neighbour.py, 12/12 tests). A checkpoint commits to the
-# PUBLIC leaf shape of every settlement record (allowlist below;
-# never payer/fingerprint/receipt, never mutable finality) plus a
-# neighbour_root over dispute-neighbour entry hashes, so neither
-# the settlement set nor the dispute log can be quietly rewritten
-# after the checkpoint hash is anchored. Anchoring: the hash is
-# submitted free to OpenTimestamps calendars (pending calendar
-# attestation until a Bitcoin attestation upgrades it -- never
-# claimed as Bitcoin-anchored while pending). Checkpoints #1-#3
-# upgraded to Bitcoin attestations (heights 981467/981479,
-# 981494, 981569; recorded Dec 25, 2026, see
-# KNOWN_CHECKPOINT_ANCHORS). A Base calldata anchor was sent for
-# checkpoint #4 only, as an Alex-approved one-off treasury
-# exception Dec 25, 2026 (tx in KNOWN_CHECKPOINT_ANCHORS); there
-# is no standing anchor wallet/automation, so other/future
-# checkpoints publish unanchored-on-Base with the exact anchor
-# payload anyone can anchor themselves (measured cost Dec 24,
-# 2026: 24,619 gas at 0.006 gwei + 1.24e9 wei L1 fee =
-# 1.49e-7 ETH total, ~$0.00045 at $3,000/ETH).
-# A dispute neighbour is a separate append-only signed record
-# BESIDE the settlement, never an edit to it
-# (settlement_unchanged: true is required). Intake is strict:
-# unknown fields rejected, hash chain per call_id, signature
-# verified per hand, tight rate limits.
 CKPT_VERSION = "x402-registry-checkpoint/v1"
 CKPT_LEAF_FIELDS = (
     "call_id", "rail", "network", "resource",
@@ -594,7 +543,6 @@ _HASH64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ISO_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _EVM_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
-
 def ckpt_canonical(obj):
     """Canonical JSON bytes; floats rejected so 1.0 vs 1 can never
     split a leaf/entry hash."""
@@ -611,7 +559,6 @@ def ckpt_canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False).encode("utf-8")
 
-
 def ckpt_strict_loads(raw):
     """Parse JSON rejecting duplicate keys (parse-ambiguity gate)."""
     def no_dupes(pairs):
@@ -623,7 +570,6 @@ def ckpt_strict_loads(raw):
         return obj
     return json.loads(raw.decode("utf-8"),
                       object_pairs_hook=no_dupes)
-
 
 def ckpt_leaf(row):
     """Project a stored record row onto the public leaf allowlist.
@@ -657,11 +603,9 @@ def ckpt_leaf(row):
         "asset": s(row.get("asset")),
     }
 
-
 def ckpt_leaf_hash(leaf):
     return hashlib.sha256(
         b"\x00" + ckpt_canonical(leaf)).digest()
-
 
 def ckpt_merkle_root(leaf_hashes):
     """RFC 6962 domain separation; odd node promoted, never
@@ -677,7 +621,6 @@ def ckpt_merkle_root(leaf_hashes):
             nxt.append(level[-1])
         level = nxt
     return level[0]
-
 
 def ckpt_inclusion_proof(leaf_hashes, index):
     proof, level, idx = [], list(leaf_hashes), index
@@ -696,19 +639,16 @@ def ckpt_inclusion_proof(leaf_hashes, index):
         level, idx = nxt, idx // 2
     return proof
 
-
 def ckpt_chain_head(leaf_hashes):
     head = CKPT_CHAIN_GENESIS
     for lh in leaf_hashes:
         head = hashlib.sha256(head + lh).digest()
     return head
 
-
 def ckpt_anchor_payload(checkpoint):
     return (f"x402ckpt:v1:{checkpoint['checkpoint_hash']}"
             f":{checkpoint['checkpoint_seq']}"
             f":{checkpoint['record_count']}").encode("ascii")
-
 
 def dispute_genesis(call_id, settlement_leaf_hash):
     return hashlib.sha256(
@@ -716,13 +656,11 @@ def dispute_genesis(call_id, settlement_leaf_hash):
         + call_id.encode() + b":"
         + settlement_leaf_hash.encode()).hexdigest()
 
-
 def dispute_entry_hash(entry):
     body = {k: v for k, v in entry.items()
             if k not in ("entry_hash", "signature")}
     return hashlib.sha256(
         b"\x02" + ckpt_canonical(body)).hexdigest()
-
 
 def dispute_signing_payload(entry):
     return (f"x402 dispute neighbour {DISPUTE_VERSION}\n"
@@ -730,7 +668,6 @@ def dispute_signing_payload(entry):
             f"kind: {entry['kind']}\n"
             f"date: {entry['date']}\n"
             f"entry_hash: {dispute_entry_hash(entry)}\n").encode()
-
 
 def dispute_validate_entry(entry):
     """Strict structural validation; unknown fields rejected so
@@ -822,7 +759,6 @@ def dispute_validate_entry(entry):
             problems.append("entry_hash could not be recomputed")
     return problems
 
-
 def dispute_state(entries):
     """Derived from the chain, never stored on the settlement."""
     state = "none"
@@ -836,7 +772,6 @@ def dispute_state(entries):
                 and state == "open":
             state = "resolved"
     return state
-
 
 def dispute_render_lines(leaf, entries):
     """Same-size rule as text: settlement line, then one dated
@@ -857,9 +792,7 @@ def dispute_render_lines(leaf, entries):
             f"settlement unchanged · {e['statement']}")
     return lines
 
-
 _OPERATOR_KEY = None
-
 
 def _operator_signing_key():
     """Ed25519 key for operator dispute countersignatures,
@@ -883,11 +816,9 @@ def _operator_signing_key():
     _OPERATOR_KEY = (pub, a, h[32:])
     return _OPERATOR_KEY
 
-
 def operator_public_key_b64():
     key = _operator_signing_key()
     return base64.b64encode(key[0]).decode() if key else None
-
 
 def _operator_sign(message):
     """Ed25519-sign bytes with the operator key. Returns
@@ -909,7 +840,6 @@ def _operator_sign(message):
     s = (r + k * a) % _ED_L
     return (pub, r_enc + s.to_bytes(32, "little"))
 
-
 def operator_countersign(entry):
     if _operator_signing_key() is None:
         return None  # before payload build, as before
@@ -922,19 +852,8 @@ def operator_countersign(entry):
             "key_id": OPERATOR_SIGNER,
             "public_key": base64.b64encode(pub).decode()}
 
-
 # --- Central bug-report intake (Dec 25, 2026) ---
 # One free intake for all five rails: each rail exposes its own
-# free POST /bug-report and forwards here (setting source_rail
-# and X-Forwarded-For to the original client IP), so reports
-# land in one append-only table with one signed ack scheme
-# instead of five per-rail inboxes. Direct filing here works
-# too. Report content is UNTRUSTED text: it is stored as text
-# only, never rendered as HTML by this service, never executed,
-# and evidence_url is never fetched. Unknown fields are ignored
-# (and named back in ignored_fields) rather than rejected, so
-# rails can add forwarding metadata without breaking intake;
-# the honeypot field is deliberately not documented publicly.
 BUG_RAILS = ("base", "solana", "xrpl", "cardano", "polygon")
 BUG_MAX_BODY = 8192
 BUG_RATE_LIMIT = 5            # per client-IP hash and per contact
@@ -946,16 +865,13 @@ BUG_KNOWN_FIELDS = frozenset({
     "website", "test", "client_ip_hash"})
 _BUG_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
-
 def _bug_sanitize(value):
     """Strip control chars (keep \\n and \\t) from report text."""
     return _BUG_CTRL_RE.sub("", value)
 
-
 def _iso_z(epoch):
     return datetime.fromtimestamp(
         epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
 
 def _bug_parse_iso(value):
     """Parse an ISO-8601 timestamp to epoch seconds, or None.
@@ -974,7 +890,6 @@ def _bug_parse_iso(value):
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.timestamp()
 
-
 def bug_content_hash(endpoint, rail, observed, expected):
     """sha256 hex of the canonical JSON of the dedupe fields
     (sorted keys, compact separators; expected/rail default
@@ -985,7 +900,6 @@ def bug_content_hash(endpoint, rail, observed, expected):
         sort_keys=True, separators=(",", ":"),
         ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
 
 def bug_ack(report_id, content_hash, received_at):
     """Signed acknowledgement for a stored (or duplicate)
@@ -1014,7 +928,6 @@ def bug_ack(report_id, content_hash, received_at):
             "public_key": base64.b64encode(pub).decode(),
             "signature": base64.b64encode(sig).decode(),
             "signed_payload": payload}
-
 
 def bug_validate(obj):
     """Validate one bug-report body. Returns (clean, problems,
@@ -1135,7 +1048,6 @@ def bug_validate(obj):
     clean["test"] = test
     return clean, problems, ignored
 
-
 def bug_report_info():
     """Public GET /bug-reports body: schema + how to file."""
     return {
@@ -1219,7 +1131,6 @@ def bug_report_info():
                     "contents are not public.",
     }
 
-
 def dispute_signature_valid(store, entry, payer):
     """Verify an entry's signature for its hand. Returns
     (ok, detail). Payer hand must recover to the settlement's
@@ -1277,7 +1188,6 @@ def dispute_signature_valid(store, entry, payer):
         return (False, "operator countersignature invalid")
     return (False, "unknown hand")
 
-
 def ots_submit(checkpoint):
     """Submit checkpoint_hash to free OpenTimestamps calendars.
     Returns the anchor.ots dict. A calendar response is a
@@ -1322,7 +1232,6 @@ def ots_submit(checkpoint):
                 "block header with a standard OTS client.",
     }
 
-
 def ckpt_default_anchor(checkpoint):
     return {
         "ots": {"status": "not_submitted",
@@ -1345,14 +1254,8 @@ def ckpt_default_anchor(checkpoint):
         },
     }
 
-
 # --- Task 3/7 verify verdict one-liner (Dec 23, 2026) ---
 # One honest line distinguishing what was actually checked.
-# "not checked" = no settlement lookup was attempted;
-# "unknown" = a lookup ran (or timed out) and did not confirm;
-# recorded/confirmed wording only when a registry record was
-# found. This service never checks settlement on-chain, so no
-# verdict here claims on-chain confirmation.
 def _verdict_line(document, settlement_check):
     doc = {"verified": "Document verified.",
            "not_verified": "Document not verified.",
@@ -1376,7 +1279,6 @@ def _verdict_line(document, settlement_check):
     }[settlement_check]
     return (doc + " " + settle) if doc else settle
 
-
 def _lookup_failure_check(exc):
     msg = str(exc).lower()
     if "locked" in msg or "timeout" in msg or "timed out" in msg:
@@ -1384,15 +1286,12 @@ def _lookup_failure_check(exc):
     return "lookup_failed"
 # --- end Task 3/7 verdict helper ---
 
-
 # --- Dec 25, 2026 feature-ask helpers ---
 RETRIEVAL_REASONS = ("lost_header", "dispute", "audit")
-
 
 def _iso_now():
     return datetime.now(timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ")
-
 
 def _iso_of(epoch):
     if not epoch:
@@ -1401,30 +1300,14 @@ def _iso_of(epoch):
         float(epoch), tz=timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
 
-
 def _key_fingerprint(public_key_b64):
     raw = _b64_any(public_key_b64 or "")
     if not raw:
         return None
     return hashlib.sha256(raw).hexdigest()
 
-
-
 # --- Verified anchor overlay (Dec 25, 2026) ---
 # Checkpoints #1-#3 upgraded to Bitcoin attestations via
-# OpenTimestamps (heights recorded Dec 25, 2026); detached .ots
-# proofs (alice + finney calendars) embedded base64 below, keyed
-# by checkpoint_hash so the overlay can only ever attach to the
-# exact checkpoint it was verified for. Checkpoint #4 Base anchor:
-# Alex-approved ONE-OFF treasury exception Dec 25, 2026 (treasury
-# self-transfer carrying the checkpoint payload as calldata) --
-# not a standing anchor wallet or automation; future checkpoints
-# still publish OTS-pending / Base not_anchored until separately
-# approved/upgraded. The overlay is presentation-only: the DB
-# anchor column and checkpoint_hash are untouched (anchor data is
-# outside checkpoint_hash by design), and the secret-authed
-# POST /checkpoints/{seq}/anchor endpoint remains the way to
-# persist anchor info in the DB.
 KNOWN_CHECKPOINT_ANCHORS = {
     "4e9615358e13b2695773f09e3c12560d81b435d8dd0843e8795b6d5dd0af9805": {
         "ots_heights": [981467, 981479],
@@ -1514,7 +1397,6 @@ KNOWN_CHECKPOINT_ANCHORS = {
         },
     },
 }
-
 
 def apply_known_anchor(cp):
     """Overlay verified anchor metadata (above) onto a copy of
@@ -1647,7 +1529,6 @@ def anchoring_status(cp):
             "reverse a settlement."],
     }
 
-
 def not_built_yet_lines():
     return [
         {"as_of": "2026-12-25",
@@ -1674,7 +1555,6 @@ def not_built_yet_lines():
                  "dispute beside the settlement; the "
                  "settlement itself is unchanged."}]
 
-
 def receipt_not_found_exact():
     return {"http_status": 404,
             "body": _unknown_lookup_body(
@@ -1683,7 +1563,6 @@ def receipt_not_found_exact():
             "note": "Exact live shape (Dec 23, 2026; "
                     "republished Dec 25): not found is "
                     "unknown, never a denial of payment."}
-
 
 def _payment_response_tx(value):
     """Extract tx from a PAYMENT-RESPONSE value: dict,
@@ -1706,7 +1585,6 @@ def _payment_response_tx(value):
         return value.strip()[:256]
     return None
 
-
 def _field_check(receipt_val, other_val, other_label):
     if other_val is None:
         return {"receipt": receipt_val, "compared_to": None,
@@ -1723,36 +1601,8 @@ def _field_check(receipt_val, other_val, other_label):
             "status": "match" if match else "mismatch"}
 # --- end Dec 25 helpers ---
 
-
-
 # --- Settlement finality / reorg status (Dec 23, 2026, Task 1/7) ---
 # Per-record chain status, exposed by call_id (/public/status, the
-# lookup page, MCP settlement_status_preview) with its transition
-# history. Honest states, never inferred from age alone:
-#   observed  - the rail reported the settlement, or a chain check
-#               saw the tx in a block that is not yet finalized.
-#   finalized - chain evidence only: Base/Polygon receipt block <=
-#               the RPC "finalized" block tag; Solana signature
-#               status confirmationStatus == "finalized"; XRPL tx
-#               in a validated ledger (validated == final on XRPL);
-#               Cardano >= 2160 confirmations via Koios (the
-#               Ouroboros security parameter k).
-#   reorged   - a tx previously SEEN in a block (block recorded)
-#               is now absent from the chain. A never-seen hash
-#               that is not found is "unknown", not "reorged":
-#               absence alone cannot distinguish reorg from a
-#               hash that never existed or RPC lag.
-#   unknown   - not yet checked (pre-feature records), unsupported
-#               rail, invalid/missing hash, tx failed on-chain, or
-#               the RPC check itself failed. An RPC failure never
-#               downgrades a previously established status.
-# Re-checks: a background sweeper (main()) re-checks non-finalized
-# records oldest-checked-first, and /public/status re-checks a
-# stale (>120s) non-finalized record on lookup (?refresh=1 lowers
-# that to 30s). Finalized is terminal: it is not re-checked.
-# RPC endpoints are public defaults, overridable by env
-# (BASE_RPC_URL, POLYGON_RPC_URL, SOLANA_RPC_URL, XRPL_RPC_URL,
-# CARDANO_API_URL). FINALITY_SWEEP_DISABLED=1 stops the sweeper.
 
 FINALITY_STATES = ("observed", "finalized", "reorged", "unknown")
 _FINALITY_RPC_DEFAULTS = {
@@ -1765,7 +1615,6 @@ _FINALITY_RPC_DEFAULTS = {
     "cardano": ("CARDANO_API_URL", "https://api.koios.rest/api/v1"),
 }
 _CARDANO_FINALITY_CONFIRMATIONS = 2160
-
 
 def _finality_post(url, payload, timeout=6):
     last = None
@@ -1786,17 +1635,14 @@ def _finality_post(url, payload, timeout=6):
             last = exc
     raise last
 
-
 def _finality_rpc(rail, payload, transport=None):
     env_name, default = _FINALITY_RPC_DEFAULTS[rail]
     url = os.environ.get(env_name, "").strip() or default
     return (transport or _finality_post)(url, payload)
 
-
 def _fin(status, detail, block=None, block_hash=None):
     return {"status": status, "detail": detail, "block": block,
             "block_hash": block_hash}
-
 
 def check_finality(rail, settlement_hash, prior_block=None,
                    prior_block_hash=None, transport=None):
@@ -1926,7 +1772,6 @@ def check_finality(rail, settlement_hash, prior_block=None,
     except Exception:
         return _fin("unknown", "rpc_unavailable")
 
-
 def _finality_view(status, detail, checked_epoch, block, block_hash,
                    transitions_json):
     """Public shape. NULL status = pre-feature record: unknown,
@@ -1953,7 +1798,6 @@ def _finality_view(status, detail, checked_epoch, block, block_hash,
                       "now absent. Finalized is terminal."),
     }
 
-
 def _reference_text(value):
     """Signed-reference field: string kept verbatim (capped),
     object stored as canonical JSON, anything else dropped."""
@@ -1964,7 +1808,6 @@ def _reference_text(value):
                           separators=(",", ":"))[:1024]
     return None
 
-
 def _reference_value(text):
     if not text:
         return None
@@ -1973,7 +1816,6 @@ def _reference_value(text):
         return obj if isinstance(obj, dict) else text
     except Exception:
         return text
-
 
 COUNTS_UNITS = {
     "exercised": "unique attempt fingerprints (records)",
@@ -1989,7 +1831,6 @@ COUNTS_UNITS = {
                           "only, never settlement count",
     "receipts_verified": "null: not observable here",
 }
-
 
 def dedup_count_units(rows):
     """Offline dedup units (arquia f0262257)."""
@@ -2032,7 +1873,6 @@ def dedup_count_units(rows):
             "records_with_payer": with_payer,
             "payer_coverage": f"{with_payer}/{len(uniq)}"}
 
-
 class Store:
     def __init__(self, path):
         os.makedirs(os.path.dirname(os.path.abspath(path)),
@@ -2058,11 +1898,6 @@ class Store:
                 pass  # column already exists
         # Observability (Dec 21, 2026, digest follow-up):
         # received_epoch is stamped when a record is FIRST stored
-        # here, so write-through lag = received_epoch -
-        # settlement_time epoch. Before this column existed no
-        # write-through timestamp was kept anywhere, so no lag
-        # could be computed; rows stored earlier keep NULL and are
-        # excluded from lag stats, never estimated.
         try:
             self._db.execute(
                 "ALTER TABLE records ADD COLUMN received_epoch REAL")
@@ -2224,11 +2059,6 @@ class Store:
             " PRIMARY KEY (tenant, fingerprint))")
         # Tenant receipt-signing public keys (Dec 22, 2026):
         # tenants store their own receipts; registering the
-        # Ed25519 public key lets anyone verify those receipts
-        # against the namespace (public verify route) instead of
-        # only Manteclaw receipts verifying on the lookup page.
-        # Public keys are public by design; registration and
-        # revocation require the tenant API key.
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS tenant_receipt_keys ("
             " tenant TEXT, key_id TEXT, public_key TEXT,"
@@ -2236,16 +2066,6 @@ class Store:
             " PRIMARY KEY (tenant, key_id))")
         # Free-tier anti-farming (Dec 22, 2026, Alex approved):
         # the free 100 records unlock only when a wallet binds
-        # (SIWE), and one wallet claims free exactly once across
-        # all namespaces — extra namespaces on a wallet that
-        # already claimed start at 0 free (paid top-up only).
-        # free_records is per-tenant; free_claims is the atomic
-        # one-claim-per-wallet ledger (insert-or-ignore on the
-        # wallet primary key). Pre-rule tenants (free_records
-        # NULL) are grandfathered at the old 100 so existing
-        # test namespaces are unaffected, and already-bound
-        # wallets are seeded into free_claims so they cannot
-        # farm a second free namespace.
         try:
             self._db.execute(
                 "ALTER TABLE tenants ADD COLUMN"
@@ -2268,11 +2088,6 @@ class Store:
             " ORDER BY created_epoch")
         # Free-claim binding record (Dec 23, 2026): each claim
         # row also stores root (binding hash over namespace +
-        # wallet + records + epoch; see free_claim_root),
-        # records granted, and source ('bind' = recorded at
-        # claim time; 'legacy' = pre-existing row, root
-        # backfilled below from its stored fields — epoch for
-        # grandfathered seeds is the tenant creation epoch).
         for _col, _decl in (("root", "TEXT"),
                             ("records", "INTEGER"),
                             ("source", "TEXT")):
@@ -2302,11 +2117,6 @@ class Store:
             " payload TEXT, updated_epoch REAL)")
         # Weekly dataset subscription (Dec 23, 2026):
         # payments are single-use by fingerprint (mirrors
-        # tenant_topups); entitlements themselves are
-        # settlement rows in `records`. Tokens/challenges
-        # are stored hashed/nonce-keyed and consumed
-        # atomically; downloads counts completed downloads
-        # per payer per drop (cap 5).
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS dataset_payments ("
             " fingerprint TEXT PRIMARY KEY, payer TEXT,"
@@ -2328,12 +2138,6 @@ class Store:
             " PRIMARY KEY (payer, week))")
         # Endpoint SLA probe samples (Dec 23, 2026, Task 5):
         # one row per rail per recorded /health probe (the same
-        # probes /uptime serves; background sampler every 5 min
-        # plus page-triggered probes throttled in
-        # record_uptime_probes). Windows on /sla are computed
-        # from these rows only -- sampling starts when this
-        # version first runs, nothing is backfilled, and rows
-        # older than 31 days are pruned on write.
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS uptime_probes ("
             " epoch REAL, rail TEXT, status TEXT,"
@@ -2343,11 +2147,6 @@ class Store:
             " ON uptime_probes(rail, epoch)")
         # Checkpoint + dispute neighbours (Dec 24, 2026):
         # records.seq is the monotonic insert order checkpoints
-        # commit to; backfilled deterministically for pre-feature
-        # rows (received_epoch, then settlement_time/ts, then
-        # fingerprint). checkpoints/dispute_neighbours are
-        # append-only in code (no UPDATE/DELETE paths except the
-        # checkpoint anchor column, outside checkpoint_hash).
         try:
             self._db.execute(
                 "ALTER TABLE records ADD COLUMN seq INTEGER")
@@ -2386,11 +2185,6 @@ class Store:
             " ON dispute_neighbours(call_id, seq)")
         # Central bug-report intake (Dec 25, 2026):
         # append-only content; the only UPDATE path anywhere
-        # is status -> 'void' for test reports. client IPs
-        # are stored as sha256 hashes only, never raw.
-        # content_hash is indexed, not UNIQUE: the same
-        # content may legitimately recur after the 7-day
-        # dedupe window (or after a void).
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS bug_reports ("
             " id TEXT PRIMARY KEY, created_at TEXT,"
@@ -3373,7 +3167,6 @@ class Store:
             self._db.commit()
             return True
 
-
     # --- Weekly dataset subscription (Dec 23, 2026) ---
     def dataset_claim_payment(self, fingerprint, payer,
                               resource, amount):
@@ -3516,7 +3309,6 @@ class Store:
             return "ok", {"payer": payer, "week": week,
                           "call_id": call_id,
                           "downloads_used": count + 1}
-
 
     def tenant_status(self, tenant, call_id):
         with self._lock:
@@ -4398,13 +4190,6 @@ class Store:
 
     # Test-like namespaces (Dec 22, 2026 tenant analytics): our
     # own smoke/signup/quota/keys/sdk probes (smoke-test-dec22,
-    # topup-test-dec22, signup-test-*, quota100-*, keys-test-*,
-    # sdk-test-*, ...) plus manteclaw's own namespace. Everything
-    # else counts as a real tenant. A real tenant who names
-    # their namespace with a "test" token or one of these
-    # prefixes would be excluded — accepted, documented in the
-    # digest line; widen/narrow here only, the digest trusts
-    # this split.
     _TEST_NS_RE = re.compile(
         r"(^|-)test(-|$)"
         r"|^(smoke|quota|quota100|signup|topup|keys|sdk|probe"
@@ -5446,10 +5231,8 @@ class Store:
             },
         }
 
-
 STORE = None
 SECRET = os.environ.get("REGISTRY_SECRET", "").strip()
-
 
 LOOKUP_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -5622,7 +5405,6 @@ $("statusBtn").onclick=async()=>{
 </body>
 </html>
 """
-
 
 DOCS_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -5881,7 +5663,6 @@ document.getElementById("signupBtn").onclick=async()=>{
 </html>
 """
 
-
 # --- SIWE verification (stdlib only): pure-Python Keccak-256 +
 # secp256k1 public-key recovery for EIP-191 personal_sign. ---
 _KECCAK_RC = [0x0000000000000001,0x0000000000008082,0x800000000000808A,
@@ -5895,10 +5676,8 @@ _KECCAK_R = [[0,36,3,41,18],[1,44,10,45,2],[62,6,43,15,61],
 [28,55,25,21,56],[27,20,39,8,14]]
 _MASK64 = (1 << 64) - 1
 
-
 def _rol(x, n):
     return ((x << n) | (x >> (64 - n))) & _MASK64 if n else x
-
 
 def keccak256(data):
     rate = 136
@@ -5936,12 +5715,10 @@ def keccak256(data):
         out += st[i % 5][i // 5].to_bytes(8, "little")
     return out[:32]
 
-
 _P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 _N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 _G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
       0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
-
 
 def _pt_add(a, b):
     if a is None:
@@ -5957,7 +5734,6 @@ def _pt_add(a, b):
     x = (m * m - a[0] - b[0]) % _P
     return (x, (m * (a[0] - x) - a[1]) % _P)
 
-
 def _pt_mul(k, pt):
     r = None
     while k:
@@ -5966,7 +5742,6 @@ def _pt_mul(k, pt):
         pt = _pt_add(pt, pt)
         k >>= 1
     return r
-
 
 def recover_address(message, signature_hex):
     """EIP-191 personal_sign recovery; None on any defect."""
@@ -6002,11 +5777,9 @@ def recover_address(message, signature_hex):
     except Exception:
         return None
 
-
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
 SERVICE_VERSION = "2026-12-26.27"
 STARTED_EPOCH = time.time()
-
 
 def siwe_message(namespace, address, purpose, nonce, issued,
                  expires):
@@ -6027,19 +5800,12 @@ def siwe_message(namespace, address, purpose, nonce, issued,
 
 SIGNUP_PAGE = '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>Manteclaw Receipt Registry — Interactive Signup</title>\n<meta name="description" content="Interactive signup for the hosted Manteclaw x402 receipt registry: namespace, API key, wallet sign-in, test records, allowance and x402 top-up.">\n<style>\n:root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--line:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#3fb950;--bad:#f85149;--link:#58a6ff;--warn:#d29922}\n*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}\nmain{max-width:880px;margin:0 auto;padding:32px 18px 64px}h1{font-size:28px;margin:0 0 6px}h2{font-size:19px;margin:0 0 10px}\n.sub{color:var(--mut);margin:0 0 24px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;margin:0 0 18px}\ninput,textarea{width:100%;background:#0d1117;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:10px;font:14px ui-monospace,Menlo,Consolas,monospace;margin:4px 0}\ntextarea{min-height:74px}button{background:var(--acc);color:#04150a;border:0;border-radius:8px;padding:10px 16px;font-weight:600;cursor:pointer;margin:8px 8px 0 0}\nbutton.secondary{background:#21262d;color:var(--tx);border:1px solid var(--line)}\na{color:var(--link)}code{font:13px ui-monospace,Menlo,Consolas,monospace;background:#0d1117;padding:1px 5px;border-radius:4px;word-break:break-all}\n.out{margin-top:12px;white-space:pre-wrap;word-break:break-word;font:13px ui-monospace,Menlo,Consolas,monospace}\n.ok{color:var(--acc);font-weight:700}.err{color:var(--bad);font-weight:700}.warn{color:var(--warn);font-weight:700}.mut{color:var(--mut);font-size:14px}\n.meter{height:14px;background:#0d1117;border:1px solid var(--line);border-radius:7px;overflow:hidden;margin:8px 0}.meter>div{height:100%;background:var(--acc);width:0%}\n.step{display:inline-block;background:#21262d;border:1px solid var(--line);border-radius:999px;padding:1px 10px;font-size:13px;color:var(--mut);margin-bottom:8px}\n</style></head><body><main>\n<h1>Receipt Registry — Interactive Signup</h1>\n<p class="sub">Hosted settlement registry for x402 services, by Manteclaw (1,100+ endpoints across Base, Solana, XRPL, Cardano and Polygon). Everything here runs against the live registry. Your API key stays in this browser tab — sent only as the <code>X-Tenant-Key</code> header to this domain, never in a URL; only its SHA-256 hash is stored server-side. <a href="/docs">API docs</a> · <a href="/receipts/lookup">Receipt lookup</a> · <a href="/demo">See the demo tenant first</a></p>\n\n<section class="card"><span class="step">Signup → first write</span>\n<h2>Checklist: namespace to verified test record</h2>\n<ol class="mut" style="margin:0;padding-left:20px">\n<li id="ck1" data-label="Create your namespace + save the API key (Step 1)">☐ Create your namespace + save the API key (Step 1 below) — free, no email, no card.</li>\n<li id="ck2" data-label="Bind a wallet to unlock 100 free records (Step 3)">☐ Bind a wallet (Step 3) — unlocks <strong>100 free records</strong> (one free claim per wallet).</li>\n<li id="ck3" data-label="Write a test record (Step 2 console)">☐ Write a test record (Step 2 console) — uses 1 of your free records.</li>\n<li id="ck4" data-label="Verify: read it back + replay check (Step 2)">☐ Verify: read it back + replay check (Step 2) — then wire your service via the <a href="/docs">API docs</a>.</li>\n</ol>\n<p class="warn" id="ckNext">Next: Create your namespace + save the API key (Step 1). Order matters: bind the wallet before the test write — an unbound namespace has 0 allowance, so a test write before Step 3 is refused.</p>\n<p class="mut">Not sure yet? <a href="/demo">Open the demo tenant</a> — example records and a verifiable example receipt, no signup needed.</p></section>\n\n<section class="card"><span class="step">Step 1 · Namespace + API key</span>\n<h2>Create your namespace</h2>\n<p class="mut">3–32 chars, lowercase letters, digits, hyphens. Availability checks as you type. <strong>Pricing:</strong> <strong>100 records free</strong> once you bind a wallet (Step 3; one free claim per wallet — extra namespaces on a wallet that already claimed start at 0 free), then <strong>$1.00 USDC per 1,000 records</strong> via x402 top-up (Step 4). Creating a namespace is free; unbound namespaces start with 0 records until wallet bind or top-up.</p>\n<input id="ns" placeholder="your-namespace" autocomplete="off" spellcheck="false">\n<div class="out" id="availOut"></div>\n<button id="signupBtn">Create namespace + API key</button>\n<div class="out" id="signupOut"></div>\n<div id="keyBox" style="display:none">\n<p class="warn">API key — shown once. Save it now; only its hash is stored.</p>\n<input id="apiKey" readonly>\n<button id="copyKey" class="secondary">Copy key</button>\n<button id="downloadKey" class="secondary">Download .txt</button></div></section>\n\n<section class="card"><span class="step">Step 2 · Console</span>\n<h2>Allowance, test write, read, replay check</h2>\n<p class="mut">Already have a namespace? Paste it and your key here. The key lives only in this tab\'s memory.</p>\n<input id="cNs" placeholder="namespace" autocomplete="off" spellcheck="false">\n<input id="cKey" type="password" placeholder="mcr_live_… (API key)" autocomplete="off">\n<button id="countsBtn">Load allowance + counts</button>\n<div class="meter"><div id="meterFill"></div></div>\n<div class="out" id="countsOut"></div>\n<button id="testWriteBtn" class="secondary">Write test record</button>\n<button id="testReadBtn" class="secondary">Read it back</button>\n<button id="testUsedBtn" class="secondary">Replay check (used?)</button>\n<div class="out" id="testOut"></div></section>\n\n<section class="card"><span class="step">Step 3 · Wallet sign-in (SIWE)</span>\n<h2>Bind a wallet — sign in, recover, rotate</h2>\n<p class="mut">Bind an Ethereum wallet to your namespace (needs your API key above, once) — <strong>binding unlocks your 100 free records</strong> (one free claim per wallet; if this wallet already claimed free on another namespace, this namespace stays at 0 free and runs on top-ups). After that, Sign-In-With-Ethereum (EIP-4361, domain-bound, single-use nonce, 10-minute expiry) lets that wallet view allowance/counts, top up, and <strong>rotate/recover the API key</strong> if you lose it — recovery is only via the bound wallet. Signing is free; no transaction, no gas.</p>\n<button id="connectBtn">Connect wallet</button><span class="out" id="walletOut"></span><br>\n<button id="bindBtn" class="secondary">Bind wallet to namespace</button>\n<button id="signinBtn" class="secondary">Sign in with wallet</button>\n<button id="rotateBtn" class="secondary">Rotate / recover API key</button>\n<div class="out" id="siweOut"></div></section>\n\n<section class="card"><span class="step">Step 4 · Top up</span>\n<h2>+$1.00 USDC → +1,000 records (x402, Base)</h2>\n<p class="mut">Pay from the connected browser wallet: sign an EIP-3009 <code>TransferWithAuthorization</code> for exactly <strong>1.00 USDC on Base</strong> to <code>0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175</code> (Manteclaw main wallet). The facilitator settles it — you pay no gas. Allowance credits +1,000 exactly once; replay is refused. Auth: API key above, or wallet sign-in (Step 3).</p>\n<button id="challengeBtn" class="secondary">1. Get payment terms (402)</button>\n<button id="payBtn">2. Sign + pay $1.00 USDC</button>\n<div class="out" id="payOut"></div>\n<p class="mut">No browser wallet? Any x402 client works: <code>POST /v1/tenants/{ns}/topup</code> with <code>X-Tenant-Key</code> returns the 402 terms; retry with <code>PAYMENT-SIGNATURE</code> — or paste one here:</p>\n<textarea id="pasteSig" placeholder="Paste PAYMENT-SIGNATURE header value (base64)"></textarea>\n<button id="pastePayBtn" class="secondary">Submit pasted payment</button></section>\n\n<section class="card"><h2>Limits &amp; safety</h2>\n<ul class="mut">\n<li>Free beta: 100 records per bound wallet (one namespace, unlocked on wallet bind; unbound = 0 free, extra namespaces on a claimed wallet = 0 free); top-ups $1.00 USDC per 1,000 records, credited exactly once per settlement.</li>\n<li>60 writes/min, 120 reads/min per namespace; signups limited per IP.</li>\n<li>Keys hashed at rest (SHA-256), shown once. Wallet sessions expire in 1 hour; SIWE nonces are single-use.</li>\n<li>Never put your API key in client-side code or a URL. This page keeps it in tab memory only.</li>\n<li>No uptime guarantee in beta — keep your local registry as the fast path, as our rails do.</li></ul>\n<p class="mut">Questions: manteclaw@proton.me</p></section>\n</main>\n<script>\n"use strict";\nconst $=id=>document.getElementById(id);\nconst esc=s=>String(s).replace(/</g,"&lt;");\nconst suggHtml=d=>(d&&d.suggestions&&d.suggestions.length)?" — try: "+d.suggestions.map(x=>\'<button type="button" class="secondary sugg" data-ns=\"\'+esc(x)+\'\">\'+esc(x)+"</button>").join(" "):"";\nconst bindSugg=el=>el.querySelectorAll(".sugg").forEach(b=>b.onclick=()=>{$("ns").value=b.dataset.ns;$("ns").dispatchEvent(new Event("input"));});\nlet sessionToken=null,walletAddr=null,lastChallenge=null,lastTest=null;\nconst nsVal=()=>($("cNs").value.trim()||$("ns").value.trim());\nconst keyVal=()=>($("cKey").value.trim()||$("apiKey").value.trim());\nfunction authHeaders(){const h={"Content-Type":"application/json"};const k=keyVal();if(k)h["X-Tenant-Key"]=k;else if(sessionToken)h["X-Tenant-Session"]=sessionToken;return h;}\nasync function jfetch(url,opts){const r=await fetch(url,opts);let d=null;try{d=await r.json();}catch(e){}return{r,d};}\nconst ckDone={};function markCheck(n){ckDone[n]=true;const el=$("ck"+n);if(el){el.innerHTML="✓ "+el.dataset.label;el.className="ok";}const nxt=[1,2,3,4].find(i=>!ckDone[i]);const nx=$("ckNext");if(nx)nx.textContent=nxt?("Next: "+$("ck"+nxt).dataset.label+(nxt===2?" — bind before the test write; unbound namespaces have 0 allowance.":"")):"All four done — your namespace is live. Wire your service via the API docs; top up in Step 4 when you need more than the free 100.";}\nlet availTimer=null;\n$("ns").addEventListener("input",()=>{clearTimeout(availTimer);const ns=$("ns").value.trim();const out=$("availOut");\n if(!ns){out.textContent="";return;}\n availTimer=setTimeout(async()=>{try{const{r,d}=await jfetch("/v1/namespaces/"+encodeURIComponent(ns)+"/availability");\n  out.innerHTML=d&&d.available?\'<span class="ok">Available</span>\':\'<span class="err">Not available</span> \'+esc((d&&d.reason)||r.status)+suggHtml(d);bindSugg(out);\n }catch(e){out.textContent="Check failed: "+e.message;}},350);});\n$("signupBtn").onclick=async()=>{const out=$("signupOut");const ns=$("ns").value.trim();\n if(!ns){out.textContent="Enter a namespace.";return;}out.textContent="Creating…";\n try{const{r,d}=await jfetch("/v1/signup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({namespace:ns})});\n  if(!r.ok){out.innerHTML=\'<span class="err">\'+esc((d&&d.error)||r.status)+"</span>"+suggHtml(d);bindSugg(out);return;}\n  $("apiKey").value=d.api_key;$("keyBox").style.display="block";$("cNs").value=d.namespace;$("cKey").value=d.api_key;\n  out.innerHTML=\'<span class="ok">Namespace created:</span> \'+esc(d.namespace)+"\\nPricing: "+esc(d.pricing)+"\\n"+esc(d.free_unlock)+"\\nConsole below is pre-filled — bind a wallet in Step 3 to unlock the free 100.";markCheck(1);loadCounts();\n }catch(e){out.textContent="Error: "+e.message;}};\n$("copyKey").onclick=async()=>{try{await navigator.clipboard.writeText($("apiKey").value);$("copyKey").textContent="Copied ✓";}catch(e){$("apiKey").select();document.execCommand("copy");}};\n$("downloadKey").onclick=()=>{const blob=new Blob(["namespace: "+nsVal()+"\\napi_key: "+$("apiKey").value+"\\nregistry: https://manteclaw-x402-registry.fly.dev\\n"],{type:"text/plain"});\n const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="manteclaw-registry-"+nsVal()+".txt";a.click();URL.revokeObjectURL(a.href);};\nasync function loadCounts(){const out=$("countsOut");const ns=nsVal();\n if(!ns){out.textContent="Enter a namespace first.";return;}out.textContent="Loading…";\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(ns)+"/counts",{headers:authHeaders()});\n  if(!r.ok){out.innerHTML=\'<span class="err">\'+esc((d&&d.error)||r.status)+"</span> — check namespace/key, or sign in with wallet (Step 3).";return;}\n  const a=d.allowance,pct=a.allowance_records?Math.min(100,100*a.records_used/a.allowance_records):0;\n  $("meterFill").style.width=pct+"%";markCheck(1);if(a.free_beta_records>0)markCheck(2);const ob=a.onboarding;if(ob){if(ob.steps.wallet_bound)markCheck(2);if(ob.steps.first_record_written)markCheck(3);const nx=$("ckNext");if(nx)nx.textContent="Next: "+ob.next_step.prompt;}\n  out.textContent="allowance: "+a.records_used+" used / "+a.allowance_records+" total ("+a.records_remaining+" remaining; free "+a.free_beta_records+" + paid "+a.paid_records+")"\n   +(ob?"\\nnext step: "+ob.next_step.prompt:"")+"\\nsettled all-time: "+d.windows.all_time.settled+" · 24h: "+d.windows.last_24h.settled+" · exercised all-time: "+d.windows.all_time.exercised;\n }catch(e){out.textContent="Error: "+e.message;}}\n$("countsBtn").onclick=loadCounts;\nfunction needKey(out){if(!keyVal()){out.innerHTML=\'<span class="err">API key required for record write/read</span> — wallet sessions cover counts/top-up/rotate only.\';return true;}return false;}\n$("testWriteBtn").onclick=async()=>{const out=$("testOut");if(needKey(out))return;\n const fp="test-"+crypto.randomUUID(),cid=crypto.randomUUID();lastTest={fingerprint:fp,call_id:cid};\n out.textContent="Writing test record…";\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/records",{method:"POST",headers:authHeaders(),\n  body:JSON.stringify({fingerprint:fp,call_id:cid,settlement_hash:"0x"+"00".repeat(32),ts:new Date().toISOString().replace(/\\.\\d+Z$/,"Z"),network:"eip155:8453",resource:"/signup/test",payer:walletAddr||"0x0000000000000000000000000000000000000000",receipt:""})});\n  out.textContent="POST records -> HTTP "+r.status+" "+JSON.stringify(d)+"\\nfingerprint: "+fp+"\\ncall_id: "+cid;if(r.ok){markCheck(3);loadCounts();}\n }catch(e){out.textContent="Error: "+e.message;}};\n$("testReadBtn").onclick=async()=>{const out=$("testOut");if(needKey(out))return;\n if(!lastTest){out.textContent="Write a test record first.";return;}\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/records?key="+encodeURIComponent(lastTest.call_id),{headers:authHeaders()});\n  out.textContent="GET records?key=call_id -> HTTP "+r.status+"\\n"+JSON.stringify(d,null,2);if(r.ok)markCheck(4);\n }catch(e){out.textContent="Error: "+e.message;}};\n$("testUsedBtn").onclick=async()=>{const out=$("testOut");if(needKey(out))return;\n if(!lastTest){out.textContent="Write a test record first.";return;}\n try{const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/used?fingerprint="+encodeURIComponent(lastTest.fingerprint),{headers:authHeaders()});\n  out.textContent="GET used -> HTTP "+r.status+" "+JSON.stringify(d)+"  (true = replay would be refused)";if(r.ok)markCheck(4);\n }catch(e){out.textContent="Error: "+e.message;}};\nasync function connectWallet(){\n if(!window.ethereum)throw new Error("No browser wallet found (window.ethereum). Install MetaMask/Rabby, or use the API/paste fallbacks.");\n const accts=await window.ethereum.request({method:"eth_requestAccounts"});walletAddr=accts[0];\n try{await window.ethereum.request({method:"wallet_switchEthereumChain",params:[{chainId:"0x2105"}]});}catch(e){}\n $("walletOut").textContent=" "+walletAddr;return walletAddr;}\n$("connectBtn").onclick=async()=>{try{await connectWallet();}catch(e){$("siweOut").innerHTML=\'<span class="err">\'+esc(e.message)+"</span>";}};\nasync function siwe(purpose){const out=$("siweOut");const ns=nsVal();\n if(!ns){out.textContent="Enter your namespace first (Step 1/2).";return;}out.textContent="Requesting nonce…";\n try{const addr=walletAddr||await connectWallet();\n  const{r,d}=await jfetch("/v1/siwe/nonce",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({namespace:ns,address:addr,purpose:purpose})});\n  if(!r.ok)throw new Error((d&&d.error)||("HTTP "+r.status));\n  out.textContent="Sign the message in your wallet…\\n\\n"+d.message;\n  const sig=await window.ethereum.request({method:"personal_sign",params:[d.message,addr]});\n  const headers={"Content-Type":"application/json"};const k=keyVal();if(k)headers["X-Tenant-Key"]=k;\n  const v=await jfetch("/v1/siwe/verify",{method:"POST",headers:headers,body:JSON.stringify({namespace:ns,address:addr,message:d.message,signature:sig})});\n  if(!v.r.ok)throw new Error((v.d&&v.d.error)||("HTTP "+v.r.status));\n  if(purpose==="bind"){out.innerHTML=\'<span class="ok">Wallet bound</span> to \'+esc(ns)+": "+esc(addr)+"\\n"+esc(v.d.note||"")+"\\nYou can now sign in / recover with this wallet alone."+(v.d.next_step?"\\nNext: "+v.d.next_step.prompt:"");markCheck(1);markCheck(2);loadCounts();const tw=$("testWriteBtn");if(tw)tw.focus();}\n  if(purpose==="signin"){sessionToken=v.d.session_token;out.innerHTML=\'<span class="ok">Signed in</span> as \'+esc(addr)+" (session 1h). Loading allowance…";loadCounts();}\n  if(purpose==="rotate"){$("apiKey").value=v.d.api_key;$("keyBox").style.display="block";$("cKey").value=v.d.api_key;sessionToken=null;\n   out.innerHTML=\'<span class="ok">API key rotated.</span> New key shown in Step 1 box (once); the old key is invalidated.\';}\n }catch(e){out.innerHTML=\'<span class="err">\'+esc(e.message||e)+"</span>";}}\n$("bindBtn").onclick=()=>siwe("bind");$("signinBtn").onclick=()=>siwe("signin");$("rotateBtn").onclick=()=>siwe("rotate");\nasync function getChallenge(){const ns=nsVal();if(!ns)throw new Error("Enter your namespace first.");\n const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(ns)+"/topup",{method:"POST",headers:authHeaders(),body:"{}"});\n if(r.status!==402)throw new Error("Expected 402, got HTTP "+r.status+": "+JSON.stringify(d));\n lastChallenge=d;return d;}\n$("challengeBtn").onclick=async()=>{const out=$("payOut");out.textContent="Fetching terms…";\n try{const d=await getChallenge();const a=d.accepts[0];\n  out.textContent="402 terms: "+(Number(a.amount)/1e6).toFixed(2)+" USDC on Base ("+a.network+")\\nasset: "+a.asset+"\\npayTo: "+a.payTo+"\\nallowance now: "+JSON.stringify(d.allowance);\n }catch(e){out.innerHTML=\'<span class="err">\'+esc(e.message)+"</span>";}};\nasync function submitPayment(sigHeader){const out=$("payOut");\n const h=authHeaders();h["PAYMENT-SIGNATURE"]=sigHeader;\n const{r,d}=await jfetch("/v1/tenants/"+encodeURIComponent(nsVal())+"/topup",{method:"POST",headers:h,body:"{}"});\n if(!r.ok){out.innerHTML=\'<span class="err">HTTP \'+r.status+": "+esc(JSON.stringify(d))+"</span>";return;}\n out.innerHTML=\'<span class="ok">Topped up +\'+d.records_credited+\' records.</span>\\nsettlement: \'+esc(d.settlement_hash)+"\\nallowance: "+esc(JSON.stringify(d.allowance));loadCounts();}\n$("payBtn").onclick=async()=>{const out=$("payOut");\n try{const addr=walletAddr||await connectWallet();\n  const d=lastChallenge||await getChallenge();const a=d.accepts[0];\n  const now=Math.floor(Date.now()/1000);\n  const nonce="0x"+Array.from(crypto.getRandomValues(new Uint8Array(32))).map(b=>b.toString(16).padStart(2,"0")).join("");\n  const auth={from:addr,to:a.payTo,value:String(a.amount),validAfter:String(now-60),validBefore:String(now+300),nonce:nonce};\n  const typed={types:{EIP712Domain:[{name:"name",type:"string"},{name:"version",type:"string"},{name:"chainId",type:"uint256"},{name:"verifyingContract",type:"address"}],\n   TransferWithAuthorization:[{name:"from",type:"address"},{name:"to",type:"address"},{name:"value",type:"uint256"},{name:"validAfter",type:"uint256"},{name:"validBefore",type:"uint256"},{name:"nonce",type:"bytes32"}]},\n   primaryType:"TransferWithAuthorization",\n   domain:{name:(a.extra&&a.extra.name)||"USD Coin",version:(a.extra&&a.extra.version)||"2",chainId:8453,verifyingContract:a.asset},message:auth};\n  out.textContent="Sign the $1.00 USDC authorization in your wallet (no gas — facilitator settles)…";\n  const sig=await window.ethereum.request({method:"eth_signTypedData_v4",params:[addr,JSON.stringify(typed)]});\n  const payload={x402Version:2,accepted:a,payload:{signature:sig,authorization:auth}};\n  out.textContent="Submitting payment for settlement…";await submitPayment(btoa(JSON.stringify(payload)));\n }catch(e){out.innerHTML=\'<span class="err">\'+esc(e.message||e)+"</span>";}};\n$("pastePayBtn").onclick=async()=>{const v=$("pasteSig").value.trim();\n if(!v){$("payOut").textContent="Paste a PAYMENT-SIGNATURE value first.";return;}\n try{await submitPayment(v);}catch(e){$("payOut").innerHTML=\'<span class="err">\'+esc(e.message)+"</span>";}};\nconst _preNs=new URLSearchParams(location.search).get(\'namespace\');if(_preNs&&/^[a-z0-9][a-z0-9-]{2,31}$/.test(_preNs)){$(\'ns\').value=_preNs;$(\'ns\').dispatchEvent(new Event(\'input\'));}\n</script></body></html>\n'
 
-
 # Treasury audit weakness 2 (Dec 25, 2026): TOPUP_PAY_TO is
 # env-overridable, so a stray/poisoned env value would silently
-# redirect top-up (and dataset-subscription) USDC away from
-# Alex's main wallet. Pin the expected recipient in code and
-# fail closed -- at import/startup and again at payment-quote
-# time -- on any mismatch. Changing the payout wallet is a
-# deliberate code change, never an env tweak.
 EXPECTED_TOPUP_PAY_TO = (
     "0xea0aad6dfa33d6ea4aec842c24d2015e3a4b3175")
 TOPUP_PAY_TO = os.environ.get(
     "TOPUP_PAY_TO", EXPECTED_TOPUP_PAY_TO).strip()
-
 
 def assert_topup_pay_to():
     """Fail closed unless TOPUP_PAY_TO is the main wallet.
@@ -6053,12 +5819,10 @@ def assert_topup_pay_to():
             f"(got {TOPUP_PAY_TO!r}, expected "
             f"{EXPECTED_TOPUP_PAY_TO!r})")
 
-
 assert_topup_pay_to()
 TOPUP_FACILITATOR = os.environ.get(
     "TOPUP_FACILITATOR_URL",
     "https://facilitator.payai.network").rstrip("/")
-
 
 def topup_requirements(namespace):
     assert_topup_pay_to()
@@ -6069,7 +5833,6 @@ def topup_requirements(namespace):
         "payTo": TOPUP_PAY_TO, "maxTimeoutSeconds": 300,
         "extra": {"name": "USD Coin", "version": "2"},
     }
-
 
 def facilitator_call(path, payload, requirements):
     body = json.dumps({
@@ -6093,30 +5856,8 @@ def facilitator_call(path, payload, requirements):
         return {"success": False, "isValid": False,
                 "errorReason": f"facilitator_unreachable: {e}"}
 
-
-
 # --- Weekly dataset subscription (Dec 23, 2026; Alex approved
 # $4.00/drop, $12.00 4-week pass, no auto-renewal) ---
-# Entitlement = Ed25519-signed receipt + settlement record in
-# this registry's records table (resource
-# /datasets/weekly/drop/<week> or /datasets/weekly/pass-4w,
-# payer-bound) -- NOT tenant allowance, NOT per-buyer
-# namespaces. Payment is x402 exact-scheme Base USDC through
-# the same facilitator as tenant top-ups, payTo the main
-# wallet. Delivery: single-use 15-minute download token ->
-# ZIP (CSV+JSON+README watermarked with the buyer's call_id);
-# max 5 completed downloads per payer per drop; 25-row sample
-# free. Re-downloads require a fresh EIP-191 personal_sign
-# challenge from the payer wallet (call_id alone never
-# releases a download). Drops are embedded gzip+base64 so the
-# single-file deploy carries the data; each weekly drop is a
-# redeploy of this file with a new DATASET_DROPS entry.
-# Receipt signing key: Ed25519 seed derived from
-# REGISTRY_SECRET with a domain separator, so no new secret
-# exists to store; the public key is published in the catalog
-# and buyers can verify receipts offline. Rotating
-# REGISTRY_SECRET rotates this key (old receipts then verify
-# against the previously published public key only).
 
 DATASET_DROP_PRICE_ATOMIC = "4000000"    # $4.00 USDC
 DATASET_PASS_PRICE_ATOMIC = "12000000"   # $12.00 USDC
@@ -7759,15 +7500,8 @@ DATASET_DROPS = {
     },
 }
 
-
 # --- Next-drop preview sample (Dec 23, 2026) ---
 # Sample-only preview of the upcoming 2026-W53 drop: 25 free
-# synthetic rows, same schema/formulas, distinct preview seed
-# 20265300. NOT a subset of the full drop and NOT purchasable:
-# the full ~1,800-row W53 drop is generated fresh (different
-# seed) by the weekly-dataset-drop job on Mon Dec 28, 2026 and
-# added to DATASET_DROPS then. A week present in DATASET_DROPS
-# always supersedes its preview entry below.
 DATASET_PREVIEWS = {
     "2026-W53": {
         "title": "Synthetic Agent Endpoint Pricing and Conversion Benchmarks — Weekly Drop 02 (2026-W53) free preview sample",
@@ -7845,11 +7579,9 @@ DATASET_PREVIEWS = {
 def dataset_latest_week():
     return max(DATASET_DROPS) if DATASET_DROPS else None
 
-
 def _dataset_blob(drop, name):
     return gzip.decompress(
         base64.b64decode(drop["files"][name]))
-
 
 def dataset_requirements(kind, week=None):
     assert_topup_pay_to()
@@ -7862,16 +7594,13 @@ def dataset_requirements(kind, week=None):
         "extra": {"name": "USD Coin", "version": "2"},
     }
 
-
 def _ed_encode_point(ext):
     x = ext[0] * pow(ext[2], _ED_Q - 2, _ED_Q) % _ED_Q
     y = ext[1] * pow(ext[2], _ED_Q - 2, _ED_Q) % _ED_Q
     bits = y | ((x & 1) << 255)
     return bits.to_bytes(32, "little")
 
-
 _DATASET_KEY = None
-
 
 def _dataset_signing_key():
     """(public_key_bytes, clamped_scalar, hash_prefix) or None
@@ -7893,12 +7622,10 @@ def _dataset_signing_key():
     _DATASET_KEY = (pub, a, h[32:])
     return _DATASET_KEY
 
-
 def dataset_receipt_public_key_b64():
     key = _dataset_signing_key()
     return (base64.b64encode(key[0]).decode()
             if key else None)
-
 
 def _ed25519_sign(message):
     key = _dataset_signing_key()
@@ -7915,13 +7642,11 @@ def _ed25519_sign(message):
     s = (r + k * a) % _ED_L
     return r_enc + s.to_bytes(32, "little")
 
-
 def dataset_sign_receipt(receipt):
     sig = _ed25519_sign(canonical_receipt(receipt))
     receipt["signature"] = (
         base64.b64encode(sig).decode() if sig else None)
     return receipt
-
 
 def dataset_entitlement(records, payer, week,
                         downloads_used=0, now=None):
@@ -7961,7 +7686,6 @@ def dataset_entitlement(records, payer, week,
     return {"ok": False, "reason": "no_entitlement",
             "action": "return 402 with drop + pass offers"}
 
-
 def dataset_zip_bytes(week, watermark_lines):
     drop = DATASET_DROPS[week]
     readme = _dataset_blob(drop, "README.md").decode()
@@ -7978,7 +7702,6 @@ def dataset_zip_bytes(week, watermark_lines):
         info.compress_type = zipfile.ZIP_DEFLATED
         z.writestr(info, readme.encode())
     return buf.getvalue()
-
 
 def dataset_sample_zip_bytes(week):
     preview = week not in DATASET_DROPS
@@ -8025,7 +7748,6 @@ def dataset_sample_zip_bytes(week):
         info.compress_type = zipfile.ZIP_DEFLATED
         z.writestr(info, readme.encode())
     return buf.getvalue()
-
 
 def dataset_catalog():
     drops = []
@@ -8124,7 +7846,6 @@ def dataset_catalog():
         "contact": "manteclaw@proton.me",
     }
 
-
 # --- OpenAPI 3.1 spec (Dec 22, 2026): machine-readable contract
 # for agents/client generators. Tenant + public surface only;
 # internal rail routes (shared-secret) are deliberately omitted.
@@ -8149,7 +7870,6 @@ RATE_LIMITS = {
                             "contact (rolling 24h, "
                             "DB-backed)"},
 }
-
 
 def openapi_spec():
     err = {"$ref": "#/components/schemas/Error"}
@@ -8902,19 +8622,8 @@ def openapi_spec():
             }},
     }
 
-
-
 # --- Seller badge + verify page + payer leaderboard
 # (Dec 23, 2026, Alex approved items 2 + 4) ---
-# Badge trust model: the SVG is served live from this domain
-# and is bound to one namespace — it renders that namespace's
-# real record count from the registry DB, or "not found".
-# Anyone can paste/copy a badge image, so a static copy proves
-# nothing; the proof is (a) the <img> src is this domain +
-# /badge/{namespace}.svg and (b) the click lands on
-# /verify/{namespace} here, showing the same namespace live.
-# Copying another seller's badge points at THEIR namespace,
-# which the verify page names in plain text.
 
 _PAGE_CSS = (
     ":root{color-scheme:dark;--bg:#0d1117;--card:#161b22;"
@@ -8953,7 +8662,6 @@ _PAGE_CSS = (
     "th,td{border-bottom:1px solid var(--line);padding:7px 8px;"
     "text-align:right}th:first-child,td:first-child,"
     "th:nth-child(2),td:nth-child(2){text-align:left}")
-
 
 def badge_svg(namespace, info):
     """Shields-style two-segment SVG. info=None -> static
@@ -8994,7 +8702,6 @@ def badge_svg(namespace, info):
         f'<text x="{lw / 2}" y="14">{e(left)}</text>'
         f'<text x="{lw + rw / 2}" y="14">{e(right)}</text>'
         f'</g></svg>')
-
 
 def verify_page(namespace, info):
     e = _html.escape
@@ -9160,17 +8867,8 @@ document.getElementById("verifyBtn").onclick=async()=>{{
         ' · <a href="/payers">Payer leaderboard</a></p>'
         f'{body}</main></body></html>')
 
-
 # --- Demo tenant page (Dec 23, 2026, Alex approved task 6/7) ---
 # Static and illustrative ONLY: "demo-example" is not a real
-# tenant, its records are not stored in the DB and are not
-# counted in any registry total, and no tenant count is claimed
-# here. The example receipt IS cryptographically valid against
-# the embedded demo public key below (throwaway key generated
-# for this page; its private seed was discarded and it is not
-# a tenant/rail key), so visitors can watch verify pass and a
-# tampered copy fail. Settlement hash / payer are zero values:
-# no real payment is represented.
 
 DEMO_NAMESPACE = "demo-example"
 DEMO_PUBLIC_KEY_B64 = "O9d4G0iFzxfD/kl4rJboy7h63AxgZ+qSnLZVpFChFtY="
@@ -9198,7 +8896,6 @@ DEMO_RECORDS = [
      "amount": "0.01 USDC",
      "state": "replay refused (example) - same fingerprint"},
 ]
-
 
 def demo_verify(receipt):
     """Verdict for the demo receipt only; never touches the DB."""
@@ -9234,7 +8931,6 @@ def demo_verify(receipt):
                            "exactly what a tampered real "
                            "receipt gets.")
     return verdict
-
 
 def demo_page():
     e = _html.escape
@@ -9331,7 +9027,6 @@ document.getElementById("verifyBtn").onclick=async()=>{{
   }}catch(e){{out.textContent="Error: "+e.message;}}
 }};
 </script></main></body></html>"""
-
 
 def leaderboard_page(snap):
     e = _html.escape
@@ -9436,19 +9131,8 @@ ${float(ex.get('usd') or 0):,.2f}. {e(str(ex.get('note') or ''))}</p>
 </section>
 </main></body></html>"""
 
-
 # --- Paid-call proof wall (Dec 23, 2026, Task 5/8) ---
 # One public feed of every settlement the earnings digest
-# counts, each with its honest evidence label, amount, rail
-# and an explorer link — plus a clearly separate own-wallet
-# test section that is excluded from every total. Counted rows
-# arrive inside the same secret-authed snapshot push as
-# /payers (x402-payer-leaderboard-publish.py, from the digest
-# ledgers), so /proof and /payers totals cannot drift apart.
-# Own-wallet rows are read live from this registry's records
-# (payer in OWN_WALLETS, the digest's SELF_PAYERS_* set plus
-# rail merchant/buyer wallets). No full payer address, receipt,
-# fingerprint or call_id is ever served here.
 
 OWN_WALLETS = {
     # EVM (digest SELF_PAYERS_EVM + Polygon merchant)
@@ -9489,12 +9173,10 @@ _TX_URL = {
 PROOF_LABELS = ("prober", "unknown", "incentivized", "buyer",
                 "crawler", "directory")
 
-
 def _tx_url(rail, tx):
     if tx and rail in _TX_URL:
         return _TX_URL[rail].format(tx)
     return None
-
 
 def proof_snapshot(snap, own):
     """JSON shape for /public/proof.json; also feeds the page.
@@ -9552,13 +9234,11 @@ def proof_snapshot(snap, own):
         ],
     }
 
-
 def _fmt_usd(v):
     if v is None:
         return "—"
     s = f"{float(v):.4f}".rstrip("0").rstrip(".")
     return "$" + (s if "." in s else s + ".00")
-
 
 def _tx_cell(r):
     e = _html.escape
@@ -9570,7 +9250,6 @@ def _tx_cell(r):
     if url:
         return (f'<a href="{e(url)}"><code>{e(short)}</code></a>')
     return f"<code>{e(short)}</code>"
-
 
 def proof_page(snap, own, label_filter="all", page=1):
     e = _html.escape
@@ -9729,26 +9408,8 @@ USD-denominated assets.</p>
 </section>
 </main></body></html>"""
 
-
 # --- Public uptime + free MCP server (Dec 23, 2026, items 1+7) --
 # Uptime: live GET /health probes of the five rails (parallel,
-# 8s timeout, result cached 60s so page views never hammer the
-# rails); the registry row is read in-process from the same data
-# /status serves. Current status only -- no historical uptime
-# percentage is claimed, because none is persisted here.
-# MCP: stateless streamable-HTTP JSON-RPC, stdlib only, no auth
-# and NO tenant-key handling (keys are never accepted, so none
-# can leak). Tools wrap only already-public registry reads.
-# Overlap guard: the paid rails sell full receipt verification
-# (any issuer, strict parse, response/request/payment digest
-# checks, GET /receipts/verify) and full settlement status
-# (sync status + registry proof, GET /receipts/status/{call_id}).
-# The free tools below are the narrower public versions that the
-# registry already serves free on the web: tenant-key receipt
-# verification (registered keys only, no digest checks) and the
-# minimal /public/status preview. Every such tool names its paid
-# counterpart. No record reads/writes, replay checks, signup,
-# SIWE or top-up over MCP -- those stay on the authed API.
 
 RAILS = (
     {"rail": "base", "label": "Base",
@@ -9766,11 +9427,9 @@ UPTIME_CACHE_TTL = 60
 _uptime_cache = {"epoch": 0.0, "data": None}
 _uptime_lock = threading.Lock()
 
-
 def _iso(epoch):
     return datetime.fromtimestamp(
         epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
 
 def _probe_rail(spec):
     out = {"rail": spec["rail"], "label": spec["label"],
@@ -9813,7 +9472,6 @@ def _probe_rail(spec):
         out["latency_ms"] = int((time.time() - started) * 1000)
         out["error"] = type(e).__name__
     return out
-
 
 def uptime_snapshot():
     now = time.time()
@@ -9871,7 +9529,6 @@ def uptime_snapshot():
         _uptime_cache["epoch"] = now
         _uptime_cache["data"] = data
     return data
-
 
 def uptime_page(snap):
     esc = html.escape
@@ -9943,20 +9600,11 @@ def uptime_page(snap):
         "<a href=\"/docs#status-widget\">docs</a>).</p>"
         "</main></body></html>")
 
-
 # --- Endpoint SLA (Dec 23, 2026, Task 5) ---
 # Measured availability, not a contractual SLA: no guarantee,
-# credits or remedy are promised anywhere on this page (the
-# registry terms already say no uptime guarantee in beta).
-# Windows are probe-sample success rates from uptime_probes
-# (background sampler every 5 min + page-triggered probes,
-# throttled to >=50s/rail). Sampling began when v2026-12-23.16
-# first ran; earlier history does not exist and is not
-# backfilled or estimated. Partial windows are labelled.
 
 SLA_WINDOWS = (("1h", 3600), ("24h", 86400),
                ("7d", 7 * 86400), ("30d", 30 * 86400))
-
 
 def sla_data():
     now = time.time()
@@ -10059,7 +9707,6 @@ def sla_data():
                   "docs": "/docs"},
     }
 
-
 def sla_page(data):
     esc = html.escape
     dot = {"operational": "#3fb950", "degraded": "#d29922",
@@ -10148,16 +9795,8 @@ def sla_page(data):
         "<a href=\"/docs\">registry docs</a>.</p>"
         "</main></body></html>")
 
-
 # --- Status widget (Dec 23, 2026, Task 4/8) ---
 # Embeddable live card for catalogs/docs: HTML iframe twin,
-# SVG image twin, JSON twin, all from the same numbers.
-# Honesty rules, same as /uptime + badge: services-operational
-# is the 60s-cached live probe snapshot; registry uptime is
-# the CURRENT process only (no historical % persisted or
-# claimed); finalized counts chain evidence only, unchecked
-# records stay unknown. A copied/static image proves nothing;
-# the proof is loading live from this domain.
 
 def _fmt_uptime(seconds):
     seconds = max(0, int(seconds))
@@ -10171,7 +9810,6 @@ def _fmt_uptime(seconds):
     if m:
         return f"{m}m {s}s"
     return f"{s}s"
-
 
 def status_widget_data():
     now = time.time()
@@ -10243,7 +9881,6 @@ def status_widget_data():
         },
     }
 
-
 def status_widget_page(data, theme="dark"):
     esc = html.escape
     light = theme == "light"
@@ -10309,7 +9946,6 @@ def status_widget_page(data, theme="dark"):
         f"rel=\"noopener\">embed this</a></p>"
         "</div></body></html>")
 
-
 def status_widget_svg(data):
     e = _html.escape
     fin = data["finality"]
@@ -10360,7 +9996,6 @@ def status_widget_svg(data):
           'current process, no historical % claimed</text>'
           '</g></svg>')
 
-
 def _tool(name, description, properties, required):
     return {
         "name": name, "description": description,
@@ -10373,7 +10008,6 @@ def _tool(name, description, properties, required):
                         "idempotentHint": True,
                         "openWorldHint": True},
     }
-
 
 _NS_ARG = {"type": "string",
            "pattern": "^[a-z0-9][a-z0-9-]{2,31}$",
@@ -10487,9 +10121,7 @@ MCP_INSTRUCTIONS = (
     "there. Registry docs: "
     "https://manteclaw-x402-registry.fly.dev/docs")
 
-
 REGISTRY_BASE_URL = "https://manteclaw-x402-registry.fly.dev"
-
 
 def llms_txt():
     return (
@@ -10563,12 +10195,10 @@ def llms_txt():
         "the rail hosts, e.g. https://manteclaw-x402.fly.dev"
         "/llms.txt\n")
 
-
 def robots_txt():
     return ("User-agent: *\nAllow: /\n\n"
             f"# Discovery: {REGISTRY_BASE_URL}/llms.txt\n"
             f"# Docs: {REGISTRY_BASE_URL}/docs\n")
-
 
 def ai_catalog():
     """ARD / AI-catalog discovery document (same shape as the
@@ -10656,7 +10286,6 @@ def ai_catalog():
         "version": SERVICE_VERSION,
     }
 
-
 def mcp_server_card():
     return {
         "name": "io.github.manteclaw/x402-receipt-registry",
@@ -10676,7 +10305,6 @@ def mcp_server_card():
                             ".fly.dev/mcp"}],
         "tools": [t["name"] for t in MCP_TOOLS],
     }
-
 
 def _mcp_call(name, args):
     """Returns (result_dict, is_error). Public reads only."""
@@ -10817,7 +10445,6 @@ def _mcp_call(name, args):
                     "never accepted over MCP."}, False
     return {"error": "unknown_tool", "tool": name}, True
 
-
 def mcp_handle(obj):
     """One JSON-RPC message -> (http_status, response|None)."""
     if not isinstance(obj, dict):
@@ -10868,7 +10495,6 @@ def mcp_handle(obj):
         "code": -32601,
         "message": f"Method not found: {method}"}}
 
-
 MCP_INFO_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10893,8 +10519,6 @@ MCP_INFO_PAGE = """<!DOCTYPE html>
 <pre>{"mcpServers": {"manteclaw-x402-registry": {"url": "https://manteclaw-x402-registry.fly.dev/mcp"}}}</pre>
 <p class="mut">More free tools: <a href="https://manteclaw-mcp-lite.fly.dev/mcp">Manteclaw MCP Lite</a> (100 discovery tools). Paid APIs: 1,100+ endpoints across the five rail catalogs, linked from <a href="/uptime">/uptime</a>.</p>
 </main></body></html>"""
-
-
 
 # --- Task 6/7 bundle comparison page (Dec 23, 2026) ---
 # SWARM pocketback ask 7829, Alex approved. Prices verified
@@ -11058,7 +10682,6 @@ FEATURE_ASKS_DATA["receipt_not_found_exact"] = \
     receipt_not_found_exact()
 FEATURE_ASKS_DATA["not_built_yet"] = not_built_yet_lines()
 
-
 def feature_asks_page():
     d = FEATURE_ASKS_DATA
     badge = {'shipped': '#1a7f37', 'partial': '#9a6700',
@@ -11116,7 +10739,6 @@ def feature_asks_page():
             d['updated'], trs)
 # --- end Task 6/7 bundle comparison page ---
 
-
 # --- Changelog (Dec 23, 2026) --------------------------------------
 # Derived at request time from FEATURE_ASKS_DATA shipped/partial
 # entries, so the changelog can never drift from the public backlog:
@@ -11126,7 +10748,6 @@ def feature_asks_page():
 _MONTHS = {m: i + 1 for i, m in enumerate(
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep",
      "Oct", "Nov", "Dec"])}
-
 
 def changelog_data():
     entries = []
@@ -11173,7 +10794,6 @@ def changelog_data():
         },
         "entries": entries,
     }
-
 
 def changelog_page():
     d = changelog_data()
@@ -11237,7 +10857,6 @@ def changelog_page():
             d["counts"]["shipped"], d["counts"]["partial"],
             d["updated"], "".join(parts))
 # --- end changelog ---
-
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -11565,7 +11184,6 @@ class Handler(BaseHTTPRequestHandler):
             "settlement_hash": tx,
             "payer": settle.get("payer") or payer,
             "allowance": STORE.tenant_allowance(namespace)})
-
 
     # --- Weekly dataset subscription (Dec 23, 2026) ---
     def _send_bytes(self, code, body, content_type, filename):
@@ -12050,7 +11668,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._dataset_download_issue(week)
         return True
-
 
     # -- checkpoint + dispute neighbours (Dec 24, 2026) --
 
@@ -14195,7 +13812,6 @@ class Handler(BaseHTTPRequestHandler):
                     obj.get("rail"), obj.get("fingerprint"))})
         return self._send(404, {"error": "not_found"})
 
-
     def do_DELETE(self):
         self._rate_headers = None
         self._last_retry = 0
@@ -14220,7 +13836,6 @@ class Handler(BaseHTTPRequestHandler):
             "revoked": STORE.tenant_revoke_receipt_key(
                 _ns, key_id),
             "namespace": _ns, "key_id": key_id})
-
 
 def main():
     assert_topup_pay_to()
@@ -14266,7 +13881,6 @@ def main():
     print(f"shared registry listening on :{port} (db {db_path})",
           flush=True)
     server.serve_forever()
-
 
 if __name__ == "__main__":
     main()
