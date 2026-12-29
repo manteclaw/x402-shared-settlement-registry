@@ -1414,6 +1414,21 @@ def _verdict_line(document, settlement_check):
     }[settlement_check]
     return (doc + " " + settle) if doc else settle
 
+def _verdict_label(receipt):
+    # Native-vs-backfilled provenance label (Dec 29, 2026,
+    # kerrigan ask): "native" only when the signed receipt
+    # itself carries verdict_label="native" (bound in the
+    # signature at issuance). A receipt lacking the field --
+    # every record stored before the label existed -- reads
+    # as "backfilled": provenance not attested at issuance,
+    # not a validity failure. Existing stored records are
+    # never rewritten to claim native.
+    if isinstance(receipt, dict):
+        label = receipt.get("verdict_label")
+        if label in ("native", "backfilled"):
+            return label
+    return "backfilled"
+
 def _lookup_failure_check(exc):
     msg = str(exc).lower()
     if "locked" in msg or "timeout" in msg or "timed out" in msg:
@@ -3870,6 +3885,7 @@ class Store:
         expected = expected if isinstance(expected, dict) \
             else {}
         verdict = {"valid": False, "namespace": tenant,
+                   "verdict_label": _verdict_label(receipt),
                    "settlement_check": "not_checked",
                    "verdict": _verdict_line("not_verified",
                                             "not_checked")}
@@ -11515,6 +11531,7 @@ def demo_verify(receipt):
     """Verdict for the demo receipt only; never touches the DB."""
     verdict = {"valid": False, "demo": True,
                "namespace": DEMO_NAMESPACE,
+               "verdict_label": _verdict_label(receipt),
                "settlement_check": "not_checked",
                "verdict": _verdict_line("not_verified",
                                         "not_checked")}
