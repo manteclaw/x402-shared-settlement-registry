@@ -741,6 +741,18 @@ class TestCheckpointDispute(unittest.TestCase):
         self.assertGreaterEqual(cp["record_count"], 2)
         self.assertEqual(cp["anchor"]["base"]["status"],
                          "not_anchored")
+        # flat hemeis form present even when unanchored
+        self.assertEqual(cp["anchor"]["status"], "unanchored")
+        self.assertEqual(cp["anchor"]["expected_root"],
+                         cp["merkle_root"])
+        self.assertEqual(
+            cp["anchor"]["payload_ascii"],
+            body["anchor_payload_ascii"])
+        self.assertEqual(body["anchoring_status"]["status"],
+                         "unanchored")
+        self.assertEqual(
+            body["anchoring_status"]["expected_root"],
+            cp["merkle_root"])
         self.assertIn("neighbour_root", cp)
         code, export = req(
             "GET", "/public/records.json?checkpoint_seq="
@@ -762,6 +774,13 @@ class TestCheckpointDispute(unittest.TestCase):
                     separators=(",", ":")).encode()).digest())
         self.assertEqual(self._merkle(leaf_hashes),
                          cp["merkle_root"])
+        self.assertEqual(export["anchor"]["status"],
+                         "unanchored")
+        self.assertEqual(export["anchor"]["expected_root"],
+                         cp["merkle_root"])
+        self.assertEqual(
+            export["anchor"]["payload_ascii"],
+            cp["anchor"]["payload_ascii"])
         code, status = req(
             "GET", "/public/status?call_id=ckpt-call-1&proof=1",
             secret=None)
@@ -775,6 +794,13 @@ class TestCheckpointDispute(unittest.TestCase):
                 b"\x01" + (sib + node if step["side"] == "left"
                            else node + sib)).digest()
         self.assertEqual(node.hex(), proof["merkle_root"])
+        self.assertEqual(proof["anchor"]["status"],
+                         "unanchored")
+        self.assertEqual(proof["anchor"]["expected_root"],
+                         proof["merkle_root"])
+        self.assertEqual(
+            proof["anchor"]["payload_ascii"],
+            cp["anchor"]["payload_ascii"])
         self.assertEqual(
             status["dispute_neighbours"]["lines"][-1],
             "Dispute neighbour: none recorded.")

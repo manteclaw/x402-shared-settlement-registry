@@ -236,6 +236,16 @@ sits beside a settlement without ever editing it:
   `x402ckpt:v1:<checkpoint_hash>:<seq>:<count>` is published and
   anyone may anchor it (measured Dec 24, 2026: 24,619 gas at
   0.006 gwei + L1 fee = 1.49e-7 ETH, ~$0.00045 at $3,000/ETH).
+  Every checkpoint / records-export / inclusion-proof `anchor`
+  always carries the flat form `{status: "unanchored"|"anchored",
+  payload_ascii, expected_root}` beside the nested `base`/`ots`
+  detail (Dec 29, 2026): `status` is `anchored` only when a leg
+  is verifiably anchored (Base tx attached or OTS upgraded to a
+  Bitcoin attestation; pending OTS reads `unanchored`),
+  `payload_ascii` is the exact payload above, and
+  `expected_root` is the checkpoint `merkle_root` to recompute
+  from the records export (the payload binds `checkpoint_hash`,
+  which commits that root).
 - `GET /public/disputes/{call_id}` — dispute-neighbour chain:
   dated entries with hand/signer and `settlement_unchanged: true`,
   rendered at the same size as the settlement line (absence prints

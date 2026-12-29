@@ -77,7 +77,11 @@ Endpoints (JSON in/out):
        #4 Base-anchored as an Alex-approved one-off treasury
        exception Dec 25, 2026, OTS still pending; future
        checkpoints publish pending/not_anchored until separately
-       approved/upgraded). Builds at most
+       approved/upgraded). anchor always carries the flat form
+       {status: unanchored|anchored, payload_ascii,
+       expected_root=merkle_root} beside nested base/ots detail
+       (Dec 29, 2026); same anchor shape on the records export
+       and inclusion proofs. Builds at most
        hourly on public reads when state changed.
        GET /public/checkpoint/{seq}, HTML /checkpoint.
   GET  /public/records.json        -> leaf-fields-only records
@@ -1291,11 +1295,30 @@ def ckpt_normalize_anchor(anchor, checkpoint=None):
     Reconciled onto live 2026-12-28.1: known-anchor overlays
     (apply_known_anchor) run first; setdefault-only here, and a
     known Bitcoin-anchored OTS status fills bitcoin.block_height
-    instead of reading not_anchored."""
+    instead of reading not_anchored.
+    Flat hemeis form (Dec 29, 2026): anchor.status is always
+    present -- "anchored" only when a nested leg is verifiably
+    anchored (Base calldata tx attached, or OTS upgraded to a
+    Bitcoin attestation), else "unanchored" (pending OTS calendar
+    attestation is unanchored, never upgraded by labelling) --
+    beside anchor.payload_ascii (the exact Base-calldata payload,
+    x402ckpt:v1:<checkpoint_hash>:<seq>:<count>) and
+    anchor.expected_root (the checkpoint merkle_root a verifier
+    recomputes from the records export; payload_ascii binds the
+    checkpoint_hash, which commits that root). The flat fields
+    are derived here on every read, never trusted from storage,
+    so a stale stored status cannot claim anchored. Nested
+    base/ots detail is unchanged for existing verifiers."""
     anchor = dict(anchor or {})
     base = dict(anchor.get("base") or {})
-    payload = base.get("payload_ascii")
-    if payload is None and checkpoint is not None:
+    payload = (base.get("payload_ascii")
+               or anchor.get("payload_ascii"))
+    if checkpoint is not None and all(
+            k in checkpoint for k in (
+                "checkpoint_hash", "checkpoint_seq",
+                "record_count")):
+        # Canonical for this checkpoint; a stored payload that
+        # disagrees is stale and must not be republished.
         payload = ckpt_anchor_payload(checkpoint).decode()
     base.setdefault("type", "base_calldata")
     base.setdefault("status", "not_anchored")
@@ -1306,9 +1329,7 @@ def ckpt_normalize_anchor(anchor, checkpoint=None):
         base.setdefault(k, None)
     if payload is not None:
         base["payload_ascii"] = payload
-        base.setdefault(
-            "payload_hex",
-            "0x" + payload.encode().hex())
+        base["payload_hex"] = "0x" + payload.encode().hex()
     anchor["base"] = base
     ots = dict(anchor.get("ots") or {})
     ots.setdefault("status", "not_submitted")
@@ -1330,6 +1351,21 @@ def ckpt_normalize_anchor(anchor, checkpoint=None):
         btc.setdefault(k, None)
     ots["bitcoin"] = btc
     anchor["ots"] = ots
+    # Flat hemeis form, derived (see docstring): present even
+    # when unanchored, so absence is never ambiguous.
+    flat_anchored = bool(
+        base.get("status") == "anchored"
+        or anchored
+        or btc.get("status") == "anchored")
+    anchor["status"] = ("anchored" if flat_anchored
+                        else "unanchored")
+    anchor["payload_ascii"] = (
+        payload if payload is not None
+        else anchor.get("payload_ascii"))
+    anchor["expected_root"] = (
+        checkpoint.get("merkle_root")
+        if checkpoint is not None
+        else anchor.get("expected_root"))
     return anchor
 
 
@@ -1545,14 +1581,16 @@ def anchoring_status(cp):
     treasury exception (Dec 25, 2026); no standing anchor
     automation, other checkpoints stay not_anchored."""
     cp = apply_known_anchor(cp)
-    anchor = (cp or {}).get("anchor") or {}
+    anchor = ckpt_normalize_anchor(
+        (cp or {}).get("anchor"), cp)
     ots = anchor.get("ots") or {}
     base = anchor.get("base") or {}
-    btc = bool(ots.get("bitcoin_anchored")
-               or ots.get("status") == "bitcoin_anchored")
     heights = ots.get("bitcoin_heights") or (
         [ots["bitcoin_height"]]
         if ots.get("bitcoin_height") else [])
+    btc = bool(ots.get("bitcoin_anchored")
+               or ots.get("status") == "bitcoin_anchored"
+               or heights)
     if btc:
         ots_note = (
             "Bitcoin-anchored via OpenTimestamps at block "
@@ -1589,6 +1627,10 @@ def anchoring_status(cp):
     return {
         "checkpoint_seq": (cp or {}).get("checkpoint_seq"),
         "checkpoint_hash": (cp or {}).get("checkpoint_hash"),
+        # Flat hemeis form, same derivation as checkpoint.anchor.
+        "status": anchor.get("status", "unanchored"),
+        "payload_ascii": anchor.get("payload_ascii"),
+        "expected_root": anchor.get("expected_root"),
         "opentimestamps": {
             "status": ots.get("status", "not_submitted"),
             "bitcoin_anchored": btc,
@@ -5212,7 +5254,9 @@ class Store:
             "leaf_hash": hashes[idx].hex(),
             "proof": ckpt_inclusion_proof(hashes, idx),
             "merkle_root": checkpoint["merkle_root"],
-            "anchor": checkpoint.get("anchor"),
+            "anchor": ckpt_normalize_anchor(
+                apply_known_anchor(
+                    checkpoint).get("anchor"), checkpoint),
         }
 
     def dispute_record_for(self, call_id):
@@ -5832,6 +5876,38 @@ class Store:
                       "correlation window; not proof of causation"),
         }
 
+
+    _EXERCISED_KINDS = ("paid_success", "paid_200_no_settle_header",
+                        "paid_attempt_failed")
+
+    def endpoint_exercised(self, rail):
+        """Per-endpoint exercised counts for one rail, all time
+        (worker C item 4, Dec 28, 2026). Secret-authed; returns
+        {endpoint, kind, count} rows only — no payer/src/amount.
+        Raw hits plus the daily rollup (pruned anonymous hits), so
+        the ranking does not decay when retention prunes raw rows.
+        Endpoint paths are concrete here; the front proxy MUST
+        normalise them (address/id segments -> {}) before public
+        republication and does so in aggregate_exercised()."""
+        rail = str(rail or "")[:32]
+        marks = ",".join("?" * len(self._EXERCISED_KINDS))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT endpoint, kind, COUNT(*) FROM hits"
+                " WHERE rail = ? AND kind IN (%s)"
+                " GROUP BY endpoint, kind" % marks,
+                (rail,) + self._EXERCISED_KINDS).fetchall()
+            try:
+                rows += self._db.execute(
+                    "SELECT endpoint, kind, SUM(hits)"
+                    " FROM hits_daily_rollup"
+                    " WHERE rail = ? AND kind IN (%s)"
+                    " GROUP BY endpoint, kind" % marks,
+                    (rail,) + self._EXERCISED_KINDS).fetchall()
+            except Exception:
+                pass  # rollup table absent on very old DBs
+        return [{"endpoint": e, "kind": k, "count": int(n)}
+                for e, k, n in rows if e and n]
 
     def usage_report(self, hours, limit=500):
         """Which x402 endpoints get used when (Dec 27, 2026).
@@ -6753,7 +6829,7 @@ def recover_address(message, signature_hex):
         return None
 
 SIWE_DOMAIN = "manteclaw-x402-registry.fly.dev"
-SERVICE_VERSION = "2026-12-28.2"
+SERVICE_VERSION = "2026-12-29.1"
 STARTED_EPOCH = time.time()
 
 def siwe_message(namespace, address, purpose, nonce, issued,
@@ -14356,12 +14432,18 @@ class Handler(BaseHTTPRequestHandler):
                 "Recompute checkpoint_hash as sha256 of the "
                 "canonical checkpoint without checkpoint_hash "
                 "and anchor.",
-                "Check anchor: anchoring_status for this "
-                "checkpoint (OpenTimestamps detached .ots "
-                "proofs + Bitcoin heights when anchored, "
-                "pending labelled pending otherwise; Base "
-                "calldata tx carrying anchor_payload_ascii "
-                "when anchored).",
+                "Check anchor: checkpoint.anchor.status is "
+                "unanchored|anchored (present either way), "
+                "anchor.payload_ascii is the exact payload "
+                "and anchor.expected_root is the merkle_root "
+                "to recompute from records_export; "
+                "anchoring_status carries the same flat "
+                "fields plus nested detail (OpenTimestamps "
+                "detached .ots proofs + Bitcoin heights when "
+                "anchored, pending labelled pending and "
+                "unanchored otherwise; Base calldata tx "
+                "carrying anchor_payload_ascii when "
+                "anchored).",
                 "A checkpoint proves the record set existed "
                 "in this form by anchor time; it does not "
                 "prove a settlement happened on-chain (that "
@@ -15647,7 +15729,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "writes are idempotent."})
                 return self._send(200, _ret)
             return self._send(404, {"error": "not_found"})
-        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/funnel","/usage","/hits-retention","/sample-claims","/observability","/tenant-attribution","/tenant-stats"}
+        _AUTHED_GET = {"/records","/used","/settlements","/attempts-map","/counts","/attribution","/funnel","/usage","/endpoint-exercised","/hits-retention","/sample-claims","/observability","/tenant-attribution","/tenant-stats"}
         if path not in _AUTHED_GET:
             return self._send(404, {"error": "not_found", "discovery": ["/llms.txt","/.well-known/agent.json","/.well-known/mcp.json","/openapi.json","/docs","/status"]})
         if not self._authed():
@@ -15718,6 +15800,22 @@ class Handler(BaseHTTPRequestHandler):
                 time.time(), tz=timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
             return self._send(200, out)
+        if path == "/endpoint-exercised":
+            rail = (qs.get("rail") or [None])[0]
+            if not rail:
+                return self._send(400, {"error": "rail_required"})
+            return self._send(200, {
+                "service": ("Manteclaw x402 endpoint exercised counts"
+                            " (shared registry, secret-authed)"),
+                "rail": rail,
+                "generated_at": datetime.fromtimestamp(
+                    time.time(), tz=timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"),
+                "rows": STORE.endpoint_exercised(rail),
+                "note": ("paid attempts only; concrete paths -- the"
+                         " front proxy normalises before public"
+                         " republication, counts only"),
+            })
         if path == "/usage":
             try:
                 hours = float((qs.get("hours") or ["168"])[0])
