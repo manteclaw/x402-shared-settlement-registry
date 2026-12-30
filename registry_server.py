@@ -13470,7 +13470,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in merged.items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def _send_402_topup(self, namespace, error="Payment required"):
         # Every 402 issues a fresh tenant-bound challenge nonce;
@@ -13528,7 +13529,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def _send_html_frameable(self, html):
         """Status-widget card: the ONE page meant to be
@@ -13549,7 +13551,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def _send_text(self, text):
         body = text.encode("utf-8")
@@ -13560,7 +13563,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "public, max-age=300")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def _send_svg(self, svg, cache="public, max-age=300"):
         body = svg.encode("utf-8")
@@ -13574,7 +13578,8 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Security-Policy", "default-src 'none'; "
             "style-src 'unsafe-inline'; sandbox")
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def _send_empty(self, code, extra_headers=None):
         self.send_response(code)
@@ -13926,7 +13931,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in merged.items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def _dataset_issue_token(self, payer, week, call_id):
         token = _secrets.token_urlsafe(32)
@@ -14951,6 +14957,10 @@ class Handler(BaseHTTPRequestHandler):
             "note": "Status only; report content is "
                     "append-only and unchanged."})
 
+    def do_HEAD(self):
+        self._head_only = True
+        self.do_GET()
+
     def do_GET(self):
         self._rate_headers = None
         self._last_retry = 0
@@ -15016,7 +15026,7 @@ class Handler(BaseHTTPRequestHandler):
             if self._dataset_get(path):
                 return
             return self._send(404, {"error": "not_found"})
-        if path == "/status":
+        if path in ("/status", "/status.html"):
             if not self._public_rate_ok():
                 return self._send_rate_limited(
                         "public", self._last_retry)
@@ -15025,18 +15035,29 @@ class Handler(BaseHTTPRequestHandler):
                 t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             counts = STORE.service_status()
             uptime = int(now - STARTED_EPOCH)
-            if "text/html" in (self.headers.get("Accept") or ""):
+            if (path == "/status.html"
+                    or "text/html" in
+                    (self.headers.get("Accept") or "")):
                 rows = "".join(
                     f"<tr><td>{k}</td><td>{v}</td></tr>"
                     for k, v in counts.items())
                 return self._send_html(
                     "<!DOCTYPE html><html lang=\"en\"><head>"
-                    "<meta charset=\"utf-8\"><title>Registry "
-                    "status</title></head><body style=\"font:"
+                    "<meta charset=\"utf-8\">"
+                    "<meta name=\"viewport\" content=\"width="
+                    "device-width, initial-scale=1\">"
+                    "<meta name=\"description\" content=\"Live "
+                    "status page for the Manteclaw x402 receipt "
+                    "registry: operational state, record counts "
+                    "and uptime.\">"
+                    "<title>Manteclaw x402 receipt registry — "
+                    "Status</title></head><body style=\"font:"
                     "16px/1.55 sans-serif;max-width:640px;margin:"
                     "40px auto;padding:0 18px\">"
                     "<h1>Manteclaw x402 receipt registry — "
                     "status</h1>"
+                    "<p><strong>All systems operational</strong>"
+                    "</p>"
                     f"<p>OK · version {SERVICE_VERSION} · "
                     f"uptime {uptime}s since {fmt(STARTED_EPOCH)}"
                     f" · generated {fmt(now)}</p>"
@@ -15047,6 +15068,8 @@ class Handler(BaseHTTPRequestHandler):
                     "top-up.</p>"
                     '<p><a href="/signup">Signup</a> · '
                     '<a href="/docs">Docs</a> · '
+                    '<a href="/uptime">Rail uptime</a> · '
+                    '<a href="/changelog">Changelog</a> · '
                     '<a href="/openapi.json">OpenAPI</a> · '
                     '<a href="/public/counts">Counts JSON</a>'
                     "</p></body></html>",
